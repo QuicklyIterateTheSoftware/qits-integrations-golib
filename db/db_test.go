@@ -190,3 +190,46 @@ func TestPlan(t *testing.T) {
 }
 
 func withRank(h historyRow, rank int) historyRow { h.rank = rank; return h }
+
+func TestErrorsNeverShowThePassword(t *testing.T) {
+	const secret = "Sup3rS3cret"
+	bad := []string{
+		"jdbc:mysql://u:" + secret + "@db/x",
+		"jdbc:postgresql://u:" + secret + "@db:99999999/x%zz",
+		"jdbc:postgresql://u:" + secret + "@/x",
+		"jdbc:postgresql://db/x?password=" + secret + "&prepareThreshold=0",
+		"jdbc:postgresql://db/x?" + secret,
+		"jdbc:postgresql://u:" + secret + "@db/x?sslpassword=" + secret + "&bogus=1",
+		"postgres://u:" + secret + "@db:notaport/x",
+	}
+	for _, raw := range bad {
+		_, err := ConnString(raw, "", "")
+		if err == nil {
+			t.Errorf("accepted %q", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("ConnString error shows the password: %v", err)
+		}
+		t.Setenv("QITS_RESOURCE_DB_URL", raw)
+		t.Setenv("QITS_RESOURCE_DB_PASSWORD", secret)
+		if _, err := ConfigFromEnv(); err != nil && strings.Contains(err.Error(), secret) {
+			t.Errorf("ConfigFromEnv error shows the password: %v", err)
+		}
+	}
+	// A URL that parses here but that pgx refuses (a bad port) goes through
+	// pgx's ParseConfig: its error must not show the password either.
+	t.Setenv("QITS_RESOURCE_DB_URL", "jdbc:postgresql://db:70000/x")
+	t.Setenv("QITS_RESOURCE_DB_USERNAME", "u")
+	t.Setenv("QITS_RESOURCE_DB_PASSWORD", secret)
+	if _, err := ConfigFromEnv(); err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("ConfigFromEnv: %v", err)
+	}
+}
+
+func TestRedact(t *testing.T) {
+	got := Redact("jdbc:postgresql://u:pw@db:5432/x?password=pw&sslkey=/k&sslpassword=pw&sslmode=require")
+	if strings.Contains(got, "pw") || strings.Contains(got, "/k") || !strings.HasPrefix(got, "jdbc:postgresql://db:5432/x?") || !strings.Contains(got, "sslmode=require") {
+		t.Fatalf("Redact = %s", got)
+	}
+}

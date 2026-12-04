@@ -22,6 +22,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -51,7 +52,15 @@ func AnchorsURL() string {
 }
 
 // Anchors holds the platform's CA bundle. Create it with NewAnchors.
+//
+// The bearer goes only where BearerAllowed admits the anchors URL (https
+// under qits.$QITS_DOMAIN, or an origin in AllowedHosts), and never across a
+// redirect to another host.
 type Anchors struct {
+	// AllowedHosts are further origins that may get the bearer, such as the
+	// wire alias http://dev-qits-certificates:8080. Set before the first Poll.
+	AllowedHosts []string
+
 	url    string
 	tokens TokenSource
 	client *http.Client
@@ -69,7 +78,11 @@ func NewAnchors(url string, tokens TokenSource) *Anchors {
 	if url == "" {
 		url = AnchorsURL()
 	}
-	return &Anchors{url: url, tokens: tokens, client: &http.Client{Timeout: 10 * time.Second}, log: slog.Default()}
+	a := &Anchors{url: url, tokens: tokens, log: slog.Default()}
+	a.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return keepBearerOnRedirect("", a.AllowedHosts)(req, via)
+	}}
+	return a
 }
 
 // PEM returns the bundle held, or nil before the first good fetch.
@@ -111,13 +124,18 @@ func (a *Anchors) Poll(ctx context.Context) error {
 		return errors.New("trust: no anchors URL (QITS_TRUST_ANCHORS_URL or QITS_DOMAIN)")
 	}
 	status, err := a.fetch(ctx)
-	if status == http.StatusUnauthorized && a.tokens != nil {
+	if status == http.StatusUnauthorized && a.tokens != nil && a.bearerAllowed() {
 		if inv, ok := a.tokens.(invalidator); ok {
 			inv.Invalidate()
 			_, err = a.fetch(ctx)
 		}
 	}
 	return err
+}
+
+func (a *Anchors) bearerAllowed() bool {
+	u, err := url.Parse(a.url)
+	return err == nil && BearerAllowed(u, "", a.AllowedHosts)
 }
 
 // Run polls until ctx ends: every initialRetry (30 s) until a bundle is held,
@@ -150,21 +168,21 @@ func (a *Anchors) report(err error) {
 	switch {
 	case err == nil && a.failing:
 		a.failing = false
-		a.log.Info("trust anchors are reachable again", "url", a.url)
+		a.log.Info("trust anchors are reachable again", "url", redactURL(a.url))
 	case err != nil && !a.failing:
 		a.failing = true
 		a.log.Warn("trust anchors could not be fetched; keeping what is held. Said once until a fetch succeeds.",
-			"url", a.url, "error", err, "held", a.pem != nil)
+			"url", redactURL(a.url), "error", err, "held", a.pem != nil)
 	}
 }
 
 func (a *Anchors) fetch(ctx context.Context) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url, nil)
 	if err != nil {
-		return 0, fmt.Errorf("trust: %w", err)
+		return 0, fmt.Errorf("trust: the anchors address %s is not usable", redactURL(a.url))
 	}
 	req.Header.Set("Accept", PEMType)
-	if a.tokens != nil {
+	if a.tokens != nil && BearerAllowed(req.URL, "", a.AllowedHosts) {
 		tok, err := a.tokens.Token(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("trust: no bearer: %w", err)
@@ -179,7 +197,7 @@ func (a *Anchors) fetch(ctx context.Context) (int, error) {
 	}
 	res, err := a.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("trust: GET %s: %w", a.url, err)
+		return 0, fmt.Errorf("trust: GET %s: %w", redactURL(a.url), err)
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
@@ -190,7 +208,7 @@ func (a *Anchors) fetch(ctx context.Context) (int, error) {
 		return res.StatusCode, nil
 	case http.StatusOK:
 	default:
-		return res.StatusCode, fmt.Errorf("trust: GET %s answered %d", a.url, res.StatusCode)
+		return res.StatusCode, fmt.Errorf("trust: GET %s answered %d", redactURL(a.url), res.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 	if err != nil {
@@ -204,7 +222,7 @@ func (a *Anchors) fetch(ctx context.Context) (int, error) {
 	a.pem, a.etag = body, res.Header.Get("ETag")
 	a.mu.Unlock()
 	if changed {
-		a.log.Info("trust anchors taken", "url", a.url, "bytes", len(body), "etag", a.etag)
+		a.log.Info("trust anchors taken", "url", redactURL(a.url), "bytes", len(body), "etag", a.etag)
 	}
 	return res.StatusCode, nil
 }
@@ -237,4 +255,13 @@ func CheckBundle(body []byte) error {
 		return errors.New("trust: the body holds no PEM certificate")
 	}
 	return nil
+}
+
+// redactURL prints a URL without its user information.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(an address that does not parse)"
+	}
+	return u.Redacted()
 }

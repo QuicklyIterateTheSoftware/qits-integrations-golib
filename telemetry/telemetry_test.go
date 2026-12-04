@@ -38,6 +38,7 @@ func TestExportsAllSignalsWithTheBearer(t *testing.T) {
 		Endpoint:       srv.URL + "/observability/api/otel/",
 		Tokens:         staticTokens("svc-token"),
 		MetricInterval: time.Hour,
+		AllowedHosts:   []string{srv.URL},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,5 +86,42 @@ func TestNoEndpointIsNoExport(t *testing.T) {
 	shutdown, err := Setup(context.Background(), Options{})
 	if !errors.Is(err, ErrNoEndpoint) || shutdown(context.Background()) != nil {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+type countingTokens struct{ n int }
+
+func (c *countingTokens) Token(context.Context) (string, error) { c.n++; return "svc-token", nil }
+
+func TestNoBearerToAnEndpointOutsideThePlatform(t *testing.T) {
+	t.Setenv("QITS_DOMAIN", "example.org")
+	var auth []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer srv.Close()
+	tokens := &countingTokens{}
+	shutdown, err := Setup(context.Background(), Options{Endpoint: srv.URL, Tokens: tokens, MetricInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, span := otel.Tracer("test").Start(context.Background(), "work")
+	span.End()
+	_ = shutdown(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auth) == 0 {
+		t.Fatal("nothing was exported")
+	}
+	for _, a := range auth {
+		if a != "" {
+			t.Fatalf("an endpoint outside the platform got %q", a)
+		}
+	}
+	if tokens.n != 0 {
+		t.Fatalf("a token was fetched %d times for nothing", tokens.n)
 	}
 }

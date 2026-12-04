@@ -24,6 +24,12 @@ type invalidator interface{ Invalidate() }
 // Transport is an http.RoundTripper that sends the platform headers and,
 // with Tokens set, the service's own bearer. It never overwrites a header the
 // request already has.
+//
+// The bearer is the service's qits:system credential, so it goes only where
+// BearerAllowed says: https hosts under qits.$QITS_DOMAIN and the origins in
+// AllowedHosts. A request to any other URL goes out without it, and so does
+// a request that follows a redirect to another host. Do not add outside
+// hosts to AllowedHosts; call outside URLs with a plain http.Client.
 type Transport struct {
 	// Base does the actual request; http.DefaultTransport when nil.
 	Base http.RoundTripper
@@ -33,12 +39,20 @@ type Transport struct {
 	Caller string
 	// Environment is sent as X-Qits-Environment; Environment() when empty.
 	Environment string
+	// Domain is the platform domain for BearerAllowed; QITS_DOMAIN when empty.
+	Domain string
+	// AllowedHosts are further origins ("http://dev-qits-idp:8080") that may
+	// get the bearer, for example wire aliases inside the platform.
+	AllowedHosts []string
 }
 
 // NewClient returns an http.Client whose every request carries the platform
-// headers and the bearer from tokens. tokens may be nil.
+// headers, and the bearer from tokens where BearerAllowed admits the
+// destination. tokens may be nil. A redirect to another host never carries
+// an Authorization header, not even one the caller set.
 func NewClient(tokens TokenSource) *http.Client {
-	return &http.Client{Transport: &Transport{Tokens: tokens}, Timeout: 30 * time.Second}
+	t := &Transport{Tokens: tokens}
+	return &http.Client{Transport: t, Timeout: 30 * time.Second, CheckRedirect: keepBearerOnRedirect(t.Domain, t.AllowedHosts)}
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -105,10 +119,15 @@ func (t *Transport) decorate(ctx context.Context, req *http.Request) {
 	setIfAbsent(req.Header, HeaderOnBehalfOf, in.OnBehalfOf)
 }
 
-// authorize sets the bearer unless the request has its own Authorization.
-// It reports whether it set one.
+// authorize sets the bearer unless the request has its own Authorization or
+// goes where the bearer is not allowed. On a redirect that changed the host
+// it sends none, and removes one the caller set. It reports whether it set one.
 func (t *Transport) authorize(ctx context.Context, req *http.Request) (bool, error) {
-	if t.Tokens == nil || req.Header.Get("Authorization") != "" {
+	if crossHostRedirect(req) {
+		req.Header.Del("Authorization")
+		return false, nil
+	}
+	if t.Tokens == nil || req.Header.Get("Authorization") != "" || !BearerAllowed(req.URL, t.Domain, t.AllowedHosts) {
 		return false, nil
 	}
 	tok, err := t.Tokens.Token(ctx)
@@ -145,6 +164,16 @@ func (t *Transport) retryWithNewToken(ctx context.Context, orig *http.Request, r
 		}
 		return t.base().RoundTrip(req)
 	}, true
+}
+
+// crossHostRedirect reports whether req follows a redirect from another
+// scheme or host. The client sets req.Response on every redirected request.
+func crossHostRedirect(req *http.Request) bool {
+	if req.Response == nil || req.Response.Request == nil {
+		return false
+	}
+	from := req.Response.Request.URL
+	return normaliseOrigin(from.Scheme, from.Host) != normaliseOrigin(req.URL.Scheme, req.URL.Host)
 }
 
 func setIfAbsent(h http.Header, name, value string) {

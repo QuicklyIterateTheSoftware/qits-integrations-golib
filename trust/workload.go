@@ -34,8 +34,10 @@ func WorkloadURL() string {
 
 // IssueWorkload makes an EC P-256 key, sends only its CSR to qits-certificates
 // with the service's bearer, and returns the certificate and key. The CSR has
-// an empty subject: the CA names the certificate from the bearer.
-func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens TokenSource) (tls.Certificate, error) {
+// an empty subject: the CA names the certificate from the bearer. It refuses
+// a URL where BearerAllowed does not admit the bearer (allowedHosts adds
+// origins), and a redirect to another host carries no bearer.
+func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens TokenSource, allowedHosts ...string) (tls.Certificate, error) {
 	if url == "" {
 		return tls.Certificate{}, errors.New("trust: no workload certificate URL")
 	}
@@ -44,6 +46,11 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	if client.CheckRedirect == nil {
+		c := *client
+		c.CheckRedirect = keepBearerOnRedirect("", allowedHosts)
+		client = &c
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -56,25 +63,28 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 	csr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 	body, _ := json.Marshal(map[string]string{"csr": string(csr)})
 
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("trust: the workload address %s is not usable", redactURL(url))
+	}
+	if !BearerAllowed(req.URL, "", allowedHosts) {
+		return tls.Certificate{}, fmt.Errorf("trust: %s is not a platform host; the bearer is not sent there", req.URL.Redacted())
+	}
 	tok, err := tokens.Token(ctx)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("trust: no bearer: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return tls.Certificate{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := client.Do(req)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("trust: POST %s: %w", url, err)
+		return tls.Certificate{}, fmt.Errorf("trust: POST %s: %w", redactURL(url), err)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
-		return tls.Certificate{}, fmt.Errorf("trust: POST %s answered %d", url, res.StatusCode)
+		return tls.Certificate{}, fmt.Errorf("trust: POST %s answered %d", redactURL(url), res.StatusCode)
 	}
 	var answer struct {
 		Certificate string `json:"certificate"`
@@ -104,6 +114,8 @@ type Workload struct {
 	URL    string
 	Tokens TokenSource
 	Client *http.Client
+	// AllowedHosts are further origins that may get the bearer (BearerAllowed).
+	AllowedHosts []string
 
 	mu   sync.RWMutex
 	cert *tls.Certificate
@@ -127,7 +139,7 @@ func (w *Workload) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certi
 
 // Renew issues a new certificate now.
 func (w *Workload) Renew(ctx context.Context) error {
-	cert, err := IssueWorkload(ctx, w.Client, w.URL, w.Tokens)
+	cert, err := IssueWorkload(ctx, w.Client, w.URL, w.Tokens, w.AllowedHosts...)
 	if err != nil {
 		return err
 	}

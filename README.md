@@ -104,6 +104,17 @@ the trace, the caller, the causation id and the user headers go with it.
   headers from the context. It never overwrites a header the request already
   has. With a token source it sends the bearer and, after a 401, gets a new
   token and tries once more when the body can be replayed.
+- **The bearer goes only to platform hosts.** It is the service's qits:system
+  credential, so `Transport` attaches it only where `BearerAllowed` says: https
+  on the default port to `qits.$QITS_DOMAIN` or a host ending in
+  `.qits.$QITS_DOMAIN`, plus the origins in `Transport.AllowedHosts` (for
+  example `http://dev-qits-idp:8080`). Look-alikes (`qits.<domain>.evil.com`,
+  `evilqits.<domain>`), plain http and other ports get none, and no token is
+  fetched for them. A redirect to another host carries no Authorization header,
+  not even one the caller set. Do not use this client for outside URLs except
+  through the allowlist; never add an outside host to it. `telemetry` and
+  `trust` apply the same rule (`Options.AllowedHosts`, `Anchors.AllowedHosts`,
+  `Workload.AllowedHosts`).
 - `WithCausation(ctx, id)` sets the causation id for calls made outside a
   request, for example while handling an event.
 - The user headers are information only. They never authorize: a service
@@ -135,7 +146,9 @@ is a `*slog.Logger` whose records are exported as OTLP logs.
 - `ConnString` turns `jdbc:postgresql://host:port/db?…` plus user and password
   into a pgx connection string. It maps `sslmode`, `ssl=true`, `currentSchema`,
   `ApplicationName`, `connectTimeout` and the `ssl*` files, and refuses any
-  other parameter rather than dropping it.
+  other parameter rather than dropping it. Its errors never repeat the URL, which may
+  hold a password; `Redact` prints one without user information and without
+  `password`, `sslpassword` and `sslkey`.
 - `Pool` embeds `*pgxpool.Pool`. Its `Acquire`, `Exec`, `Query`, `QueryRow`,
   `Begin`, `BeginTx` and `Ping` wait while a connection cannot be made: SQLState
   class `08`, `57P03` (starting up), or a refused or dropped connection, for up

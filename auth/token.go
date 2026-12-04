@@ -110,7 +110,7 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 	form := url.Values{"grant_type": {"client_credentials"}, "audience": {audience}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("auth: token request: %w", err)
+		return "", time.Time{}, fmt.Errorf("auth: the token address %s is not usable", redactURL(c.TokenURL))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -123,7 +123,7 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 	issued := c.now()
 	res, err := client.Do(req)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("auth: token request to %s: %w", c.TokenURL, err)
+		return "", time.Time{}, fmt.Errorf("auth: token request to %s: %w", redactURL(c.TokenURL), err)
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -131,11 +131,11 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 		return "", time.Time{}, fmt.Errorf("auth: token response: %w", err)
 	}
 	if res.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("auth: token request to %s answered %d: %s", c.TokenURL, res.StatusCode, truncate(body))
+		return "", time.Time{}, fmt.Errorf("auth: token request to %s answered %d%s", redactURL(c.TokenURL), res.StatusCode, oauthError(body))
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil || tr.AccessToken == "" {
-		return "", time.Time{}, fmt.Errorf("auth: token response from %s holds no access_token", c.TokenURL)
+		return "", time.Time{}, fmt.Errorf("auth: token response from %s holds no access_token", redactURL(c.TokenURL))
 	}
 	expires := issued.Add(time.Duration(tr.ExpiresIn) * time.Second)
 	// The JWT's own exp wins: it is what a resource server checks.
@@ -145,10 +145,28 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 	return tr.AccessToken, expires, nil
 }
 
-func truncate(b []byte) string {
-	const max = 200
-	if len(b) > max {
-		return string(b[:max]) + "…"
+// oauthError returns ": <error>" from an OAuth error body, and nothing else
+// of the body: an error answer is never printed whole.
+func oauthError(body []byte) string {
+	var e struct {
+		Error string `json:"error"`
 	}
-	return string(b)
+	if json.Unmarshal(body, &e) != nil || e.Error == "" || len(e.Error) > 64 {
+		return ""
+	}
+	for _, r := range e.Error {
+		if !(r == '_' || r >= 'a' && r <= 'z') {
+			return ""
+		}
+	}
+	return ": " + e.Error
+}
+
+// redactURL prints a URL without its user information.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(an address that does not parse)"
+	}
+	return u.Redacted()
 }

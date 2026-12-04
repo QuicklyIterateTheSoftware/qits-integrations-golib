@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,6 +104,7 @@ func TestAnchorsFetchRevalidateAndRefreshBearer(t *testing.T) {
 	defer srv.Close()
 
 	a := NewAnchors(srv.URL+"/certificates/api/anchors", &tokens{})
+	a.AllowedHosts = []string{srv.URL}
 	ctx := context.Background()
 	if err := a.Poll(ctx); err != nil {
 		t.Fatal(err)
@@ -197,7 +199,7 @@ func TestWorkloadCertificate(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	wl := &Workload{URL: srv.URL, Tokens: &tokens{}}
+	wl := &Workload{URL: srv.URL, Tokens: &tokens{}, AllowedHosts: []string{srv.URL}}
 	if err := wl.Renew(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -207,5 +209,53 @@ func TestWorkloadCertificate(t *testing.T) {
 	}
 	if d := renewAfter(c, time.Now()); d < 30*time.Minute || d > 41*time.Minute {
 		t.Fatalf("renewal in %v, want about two thirds of an hour", d)
+	}
+}
+
+func TestNoBearerOutsideThePlatform(t *testing.T) {
+	t.Setenv("QITS_DOMAIN", "example.org")
+	ca := newCA(t)
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		_, _ = w.Write(ca.pem)
+	}))
+	defer srv.Close()
+	if err := NewAnchors(srv.URL, &tokens{}).Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if auth != "" {
+		t.Fatalf("anchors outside the platform got %q", auth)
+	}
+	if _, err := IssueWorkload(context.Background(), nil, srv.URL, &tokens{}); err == nil {
+		t.Fatal("a workload certificate was requested from outside the platform")
+	}
+	if auth != "" {
+		t.Fatalf("the workload request carried %q", auth)
+	}
+}
+
+func TestAnchorsRedirectToAnotherHostCarriesNoBearer(t *testing.T) {
+	ca := newCA(t)
+	var outside string
+	hit := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		outside = r.Header.Get("Authorization")
+		_, _ = w.Write(ca.pem)
+	}))
+	defer other.Close()
+	// Same scheme and IP, another host: localhost vs 127.0.0.1.
+	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	platform := httptest.NewServer(http.RedirectHandler(otherURL, http.StatusFound))
+	defer platform.Close()
+	a := NewAnchors(platform.URL, &tokens{})
+	a.AllowedHosts = []string{platform.URL, otherURL}
+	_ = a.Poll(context.Background())
+	if !hit {
+		t.Fatal("the redirect was not followed")
+	}
+	if outside != "" {
+		t.Fatalf("the redirect target got %q", outside)
 	}
 }

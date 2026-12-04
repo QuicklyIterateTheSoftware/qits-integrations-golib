@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,5 +262,21 @@ func TestMiddlewareAnswers503WhenTheIdpIsDown(t *testing.T) {
 	v.Middleware()(http.NotFoundHandler()).ServeHTTP(w, r)
 	if w.Code != 503 {
 		t.Fatalf("code = %d, want 503", w.Code)
+	}
+}
+
+func TestTokenErrorsShowNoSecrets(t *testing.T) {
+	const secret = "Sup3rS3cret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"bad secret ` + secret + `"}`))
+	}))
+	defer srv.Close()
+	for _, tokenURL := range []string{srv.URL + "/idp/token", "http://user:" + secret + "@127.0.0.1:1/idp/token", "http://u:" + secret + "@bad host/"} {
+		cc := &ClientCredentials{TokenURL: tokenURL, ClientID: "c", ClientSecret: secret}
+		_, err := cc.Token(context.Background())
+		if err == nil || strings.Contains(err.Error(), secret) {
+			t.Errorf("error shows a secret: %v", err)
+		}
 	}
 }

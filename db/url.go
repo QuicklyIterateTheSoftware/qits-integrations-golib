@@ -13,9 +13,11 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -40,17 +42,20 @@ var jdbcParams = map[string]string{
 // postgres:// or postgresql:// URL is also accepted; user and password, when
 // not empty, replace the ones it has.
 func ConnString(jdbcURL, user, password string) (string, error) {
+	// Errors never repeat the URL: it may hold a password. They name the
+	// part that is wrong, and at most the scheme, host and database.
 	raw := strings.TrimSpace(jdbcURL)
 	raw = strings.TrimPrefix(raw, "jdbc:")
 	if !strings.HasPrefix(raw, "postgresql://") && !strings.HasPrefix(raw, "postgres://") {
-		return "", fmt.Errorf("db: %q is not a jdbc:postgresql:// or postgres:// URL", jdbcURL)
+		return "", errors.New("db: the database URL does not start with jdbc:postgresql:// or postgres://")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("db: %q does not parse: %w", jdbcURL, err)
+		// url.Error repeats the whole input; drop it.
+		return "", errors.New("db: the database URL does not parse")
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("db: %q names no host", jdbcURL)
+		return "", errors.New("db: the database URL names no host")
 	}
 	in := u.Query()
 	out := url.Values{}
@@ -73,7 +78,7 @@ func ConnString(jdbcURL, user, password string) (string, error) {
 		case jdbcParams[key] != "":
 			out.Set(jdbcParams[key], value)
 		default:
-			return "", fmt.Errorf("db: the URL parameter %q is not supported", key)
+			return "", fmt.Errorf("db: the database URL parameter %s is not supported", paramName(key, strings.Contains(u.RawQuery, url.QueryEscape(key)+"=")))
 		}
 	}
 	switch {
@@ -104,5 +109,48 @@ func ConfigFromPrefix(prefix string) (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pgxpool.ParseConfig(conn)
+	cfg, err := pgxpool.ParseConfig(conn)
+	if err != nil {
+		// pgx redacts the password itself; say only which URL, redacted.
+		return nil, fmt.Errorf("db: %s_URL (%s) is not usable", prefix, Redact(raw))
+	}
+	return cfg, nil
+}
+
+var plainName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,39}$`)
+
+// paramName quotes a parameter name for an error, unless it has no "=" or
+// does not look like a name: then it could be a value, a password even.
+func paramName(key string, hasValue bool) string {
+	if !hasValue || secretParams[strings.ToLower(key)] || !plainName.MatchString(key) {
+		return "(not shown)"
+	}
+	return fmt.Sprintf("%q", key)
+}
+
+// secretParams are URL parameters that are never printed.
+var secretParams = map[string]bool{"password": true, "sslpassword": true, "sslkey": true}
+
+// Redact returns a database URL safe to print: no user information and no
+// password, sslpassword or sslkey parameter. A URL that does not parse is
+// replaced entirely.
+func Redact(raw string) string {
+	prefix := ""
+	if strings.HasPrefix(raw, "jdbc:") {
+		prefix, raw = "jdbc:", strings.TrimPrefix(raw, "jdbc:")
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "(a database URL that does not parse)"
+	}
+	u.User = nil
+	q := u.Query()
+	for key := range q {
+		if secretParams[strings.ToLower(key)] {
+			q.Set(key, "redacted")
+		}
+	}
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return prefix + u.String()
 }

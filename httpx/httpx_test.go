@@ -44,7 +44,7 @@ func TestHeadersPassThrough(t *testing.T) {
 	defer down.Close()
 
 	tokens := &fakeTokens{}
-	client := NewClient(tokens)
+	client := &http.Client{Transport: &Transport{Tokens: tokens, AllowedHosts: []string{down.URL}}}
 	var seen Incoming
 	svc := httptest.NewServer(Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = From(r.Context())
@@ -152,7 +152,7 @@ func TestRetriesOnceWithANewTokenAfter401(t *testing.T) {
 	defer srv.Close()
 	tokens := &fakeTokens{}
 	req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("payload"))
-	res, err := NewClient(tokens).Do(req)
+	res, err := allowing(tokens, srv.URL).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestTokenErrorFailsTheRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
-	if _, err := NewClient(&fakeTokens{err: errors.New("idp down")}).Do(req); err == nil {
+	if _, err := allowing(&fakeTokens{err: errors.New("idp down")}, srv.URL).Do(req); err == nil {
 		t.Fatal("no error")
 	}
 }
@@ -182,4 +182,9 @@ func TestServiceNameFromResourceAttributes(t *testing.T) {
 	if got := ServiceName(); got != "qits-x" {
 		t.Fatalf("ServiceName = %q", got)
 	}
+}
+
+// allowing is a client whose bearer may go to the given test server origins.
+func allowing(tokens TokenSource, origins ...string) *http.Client {
+	return &http.Client{Transport: &Transport{Tokens: tokens, AllowedHosts: origins}}
 }

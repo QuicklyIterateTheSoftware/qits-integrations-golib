@@ -188,19 +188,19 @@ func (v *Validator) lookup(kid string) (*rsa.PublicKey, bool) {
 func (v *Validator) getJSON(ctx context.Context, url string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("auth: %w", err)
+		return fmt.Errorf("auth: GET %s: the address is not usable", redactURL(url))
 	}
 	req.Header.Set("Accept", "application/json")
 	res, err := v.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("auth: GET %s: %w", url, err)
+		return fmt.Errorf("auth: GET %s: %w", redactURL(url), err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth: GET %s answered %d", url, res.StatusCode)
+		return fmt.Errorf("auth: GET %s answered %d", redactURL(url), res.StatusCode)
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(out); err != nil {
-		return fmt.Errorf("auth: GET %s: %w", url, err)
+		return fmt.Errorf("auth: GET %s: %w", redactURL(url), err)
 	}
 	return nil
 }

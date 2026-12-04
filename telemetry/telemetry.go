@@ -53,6 +53,10 @@ type Options struct {
 	// Client does the export requests; a plain http.Client when nil. Its
 	// transport gets the bearer added.
 	Client *http.Client
+	// AllowedHosts are further origins that may get the bearer, as in
+	// BearerAllowed. By default only https hosts under qits.$QITS_DOMAIN get
+	// it, so an endpoint elsewhere receives exports without the bearer.
+	AllowedHosts []string
 }
 
 // ErrNoEndpoint means neither QITS_TELEMETRY_ENDPOINT nor QITS_DOMAIN is set.
@@ -97,7 +101,10 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		client = &c
 	}
 	if opts.Tokens != nil {
-		client.Transport = &bearerTransport{base: client.Transport, tokens: opts.Tokens}
+		client.Transport = &bearerTransport{base: client.Transport, tokens: opts.Tokens, allowed: opts.AllowedHosts}
+		if client.CheckRedirect == nil {
+			client.CheckRedirect = keepBearerOnRedirect("", opts.AllowedHosts)
+		}
 	}
 
 	res, err := resource.New(ctx,
@@ -153,13 +160,22 @@ func Logger(name string) *slog.Logger {
 }
 
 // bearerTransport adds the bearer at send time, so a renewed token is used
-// on the next export without rebuilding the exporter.
+// on the next export without rebuilding the exporter. It adds it only where
+// BearerAllowed admits the destination, and never after a redirect.
 type bearerTransport struct {
-	base   http.RoundTripper
-	tokens TokenSource
+	base    http.RoundTripper
+	tokens  TokenSource
+	allowed []string
 }
 
 func (b *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if r.Response != nil || !BearerAllowed(r.URL, "", b.allowed) {
+		return base.RoundTrip(r)
+	}
 	tok, err := b.tokens.Token(r.Context())
 	if err != nil {
 		if r.Body != nil {
@@ -169,9 +185,5 @@ func (b *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	req := r.Clone(r.Context())
 	req.Header.Set("Authorization", "Bearer "+tok)
-	base := b.base
-	if base == nil {
-		base = http.DefaultTransport
-	}
 	return base.RoundTrip(req)
 }

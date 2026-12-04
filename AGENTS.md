@@ -31,6 +31,14 @@ says how to run them. Run them after any change to `db/`.
   db, id cores) and qits-eventstream-javalib's causation header. When a
   contract there changes, change it here too.
 - **The X-Qits-User headers never authorize.** Decide on the bearer.
+- **The bearer goes only to platform hosts** (`BearerAllowed`: https under
+  `qits.$QITS_DOMAIN`, plus explicit `AllowedHosts` origins), and never across
+  a redirect to another host. Check before fetching a token, also on a retry.
+  `bearerhost.go` is copied in httpx, telemetry and trust; edit all three
+  (`bearerhost_test.go` holds them equal).
+- **No secret in an error or log line**: no token, client secret, key, or
+  database URL with its password. Print `Redact`ed or `Redacted()` URLs, and
+  never wrap a `url.Error` from parsing a secret-bearing URL.
 - **`qits:system` passes every role check** (owner ruling, qits-3092).
 - **Patience is only for "not there yet".** `db.Retryable` admits SQLState
   class 08, 57P03 and connection failures. Widening it makes a wrong password
