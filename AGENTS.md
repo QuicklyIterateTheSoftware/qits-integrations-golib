@@ -54,6 +54,15 @@ skips because of its environment: a test runs or fails (owner ruling).
   database (owner ruling). File names are `V<4 digits>__<name>.sql`,
   zero-padded, `V0001` to `V9999` (owner ruling: sqlc reads the folder in name
   order, and CI looks for the naming). `V0001` is version 1 in the history. Never edit an applied migration; add a new V file.
+- **Contract tooling is the platform's, here.** A Go service declares its
+  contracts and calls `contracts`; it keeps no contract logic. Behaviour
+  follows the Java tooling (qits-pact-consumer, the githost recorders'
+  Freezer, OpenApiSchemaExportTest, the call-guard tests): pact file names,
+  `comments.references`, normalisation, the freeze rules, `QITS_GOLDEN_UPDATE`.
+  A library call gets a kit here (`kits.go`), a probe in the library that
+  runs its real request code, and an entry in `Libraries` (`guard.go`).
+- **`contracts` is test-only; `apidocs` is not.** `contracts` links pact-go
+  (CGO); never import it from code a binary links. Serving belongs in `apidocs`.
 - **The pact report is per interaction.** `contracts` verifies each
   interaction alone, filtered by `^<quoted description>$`, and writes
   `go-<provider>.json` in Pact-JVM's report shape. Keep that shape in step with

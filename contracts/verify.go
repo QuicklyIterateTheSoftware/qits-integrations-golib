@@ -12,7 +12,11 @@ import (
 // Options of a verification.
 type Options struct {
 	// Provider is the provider's name in the pacts: its repository name, such
-	// as "qits-foo-service". Required.
+	// as "qits-foo-service". Leave it empty in a service: Verify then reads
+	// contracts.provider from .config/qits/release.yml, verifies the pacts
+	// the consumers PUBLISHED (deployed and rollback versions, fetched with
+	// the qits CLI when QITS_DEPLOYED_PACTS_DIR is not set) and fails when
+	// there is none.
 	Provider string
 
 	// Request is the pact-go request every interaction is verified with:
@@ -22,7 +26,9 @@ type Options struct {
 	Request provider.VerifyRequest
 
 	// PactDirs are the directories whose <consumer>_<provider>.json files are
-	// verified. Relative paths are from the test's package directory.
+	// verified. Relative paths are from the test's package directory. For
+	// this library's own tests: a service verifies published pacts, never
+	// pinned copies.
 	PactDirs []string
 
 	// DeployedPactsDir is walked for <consumer>_<provider>.json too; when
@@ -60,6 +66,20 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 	deployed := opts.DeployedPactsDir
 	if deployed == "" {
 		deployed = os.Getenv(DeployedPactsDirEnv)
+	}
+	if opts.Provider == "" {
+		d, err := ReadDeclaration(RepositoryRoot("."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.ProviderDeclared {
+			t.Fatalf("contracts: %s declares no contracts.provider, so this repository is no pact provider; declare the name its consumers pact against", ReleaseConfig)
+		}
+		opts.Provider = d.Provider
+		opts.Required = true
+		if deployed == "" {
+			deployed = FetchDeployedPacts(t, opts.Provider)
+		}
 	}
 	files, err := FindPacts(opts.Provider, opts.PactDirs, deployed)
 	if err != nil {

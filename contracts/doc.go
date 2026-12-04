@@ -1,21 +1,34 @@
-// Package contracts verifies the consumer pacts against a Go provider, with
-// pact-go (the official library: CGO and libpact_ffi 0.5.x), and writes the
-// verification report the platform reads.
+// Package contracts is a Go service's contract tooling, the same as the Java
+// and JS services have, with pact-go (the official library: CGO and
+// libpact_ffi 0.5.x). A service declares its contracts in the contracts
+// section of .config/qits/release.yml (ReadDeclaration) and calls:
+//
+//   - Verify: the provider verifies the pacts its consumers PUBLISHED, for
+//     every deployed and rollback version, and writes the verification report.
+//   - ConsumerPact.Run, IdpPact, EventsPact: the service's own pacts, written
+//     by tests to pacts/ and published by the release as the same maven
+//     packages a Java consumer publishes.
+//   - Guard: fails when an outbound call has no pact (the Java call-guard
+//     tests, the JS lint rule).
+//   - CheckGoldenMasters: replays golden-masters/ against the provider.
+//   - CheckOpenAPI: holds docs/openapi.yml to the routes.
+//
+// Golden masters and pacts are rewritten with QITS_GOLDEN_UPDATE=true.
 //
 // One call in a provider test:
 //
 //	func TestConsumerPacts(t *testing.T) {
 //		srv := httptest.NewServer(handler)
 //		defer srv.Close()
-//		contracts.Verify(t, contracts.Options{
-//			Provider: "qits-foo-service", // the repository name
-//			Request: provider.VerifyRequest{
-//				ProviderBaseURL: srv.URL,
-//				StateHandlers:   states,
-//			},
-//			PactDirs: []string{"testdata/pacts"},
-//		})
+//		contracts.Verify(t, contracts.Options{Request: provider.VerifyRequest{
+//			ProviderBaseURL: srv.URL,
+//			StateHandlers:   states,
+//		}})
 //	}
+//
+// With Options.Provider empty, Verify reads contracts.provider (the name the
+// consumers pact against) and fetches the published pacts with the qits CLI
+// (FetchDeployedPacts) unless QITS_DEPLOYED_PACTS_DIR names them.
 //
 // # Which pacts
 //
@@ -30,8 +43,8 @@
 //     directory that is named but missing fails the test: a gate told to verify
 //     deployed pacts and given none must not pass.
 //
-// No pact at all skips the test, or fails it when Options.Required is set. Set
-// Required once the first consumer pins a pact against the provider.
+// No pact at all skips the test, or fails it when Options.Required is set.
+// A declared provider is always required: it has consumers.
 //
 // # The report
 //

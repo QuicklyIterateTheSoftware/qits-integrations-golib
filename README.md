@@ -14,7 +14,8 @@ std-lib-first packages.
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
-| `contracts` | Pact provider verification with pact-go, one subtest per interaction, and the `go-<provider>.json` report in Pact-JVM's shape. | pact-jvm's junit5 provider, the services' `ClasspathPactLoader` |
+| `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
+| `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON. | SmallRye OpenAPI's `/q/openapi` |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
 repository alone must build. `contracts` links libpact_ffi 0.5.x (see
@@ -235,44 +236,115 @@ any version.
 
 ## contracts
 
-A provider test verifies every consumer pact with one call:
+A Go service's contract tooling, the same as the Java and JS services have.
+The service declares its contracts in `.config/qits/release.yml` and calls
+the package from one test package; it keeps no contract logic of its own.
 
-```go
-func TestConsumerPacts(t *testing.T) {
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-	contracts.Verify(t, contracts.Options{
-		Provider: "qits-foo-service", // the repository name
-		Request:  provider.VerifyRequest{ProviderBaseURL: srv.URL, StateHandlers: states},
-		PactDirs: []string{"testdata/pacts"},
-	})
-}
-```
+### Adopting it in a new Go service
 
-- **Which pacts.** Files named `<consumer>_<provider>.json` (repository names):
-  directly in each of `PactDirs`, and anywhere under `QITS_DEPLOYED_PACTS_DIR`
-  (`<dir>/<consumer-repo>/<pactVersion>/…`, filled by the release gate). The
-  same sources as a Java provider's `ClasspathPactLoader`. A deployed-pacts
-  directory that is set but missing fails. No pact skips the test; set
-  `Required` once the first consumer pins one.
-- **One subtest per interaction.** pact-go writes no report and tells only
-  whether the whole run passed, so each interaction is verified on its own:
-  its pact file alone, `FilterDescription` set to `^<quoted description>$`
-  (libpact_ffi reads the filter as an unanchored regular expression, so
-  `get a thing` would also run `get a thing (missing)`). Two interactions of one
-  file with the same description run together and share a result.
-- **The report.** `<repository root>/.qits-reports/pact-verification/go-<provider>.json`
-  (root: nearest `.git`, else `go.mod`), in Pact-JVM's JsonReporter shape, one
-  execution per interaction with `verification.result` `OK` or `failed`. It is
-  appended to, as Pact-JVM does. `qits ci report submit` reads it
-  (PactGoVerificationReportParser in qits-platform-access-monorepo).
+1. Declare the contracts in `.config/qits/release.yml`:
+
+   ```yaml
+   artifacts:
+     - { type: docs, name: "@apidocs/<application>", path: docs/openapi.yml }
+   contracts:
+     application: <application>              # names the golden-master packages
+     provider: <repository>                   # only for a provider: the name its consumers pact against
+     golden-masters: { from: golden-masters/, packages: [maven, npm] }
+     pacts:
+       qits-idp-service: { packages: [maven] }    # one entry per provider this service calls
+       qits-events-service: { packages: [maven] }
+   ```
+
+   qits-ci packs `pacts/*_<provider>.json` into the maven package
+   `eu.wohlben.qits:<repository>-pacts-<provider>`, the package a Java consumer
+   publishes, so a Java provider verifies it as it verifies any consumer (it
+   pins the package in its pom). Golden masters become
+   `eu.wohlben.qits:<application>-golden-masters` and
+   `@qits/<application without qits->-golden-masters`. Each is published only
+   when its content changed.
+2. Serve the OpenAPI document at `<prefix>/q/openapi`: embed
+   `docs/openapi.yml` and register `apidocs.Handler(doc)` on the health mux.
+3. Register the routes on an interface (`Handle`, `HandleFunc`), so the OpenAPI
+   check can record them.
+4. Write one test package (see qits-githost-goservice `internal/contracts`):
+
+   ```go
+   func TestConsumerPacts(t *testing.T) {   // a provider only
+   	contracts.Verify(t, contracts.Options{Request: provider.VerifyRequest{
+   		ProviderBaseURL: srv.URL, StateHandlers: states}})
+   }
+   func TestGoldenMasters(t *testing.T) {   // a provider only
+   	contracts.CheckGoldenMasters(t, contracts.GoldenOptions{BaseURL: srv.URL, Setup: setUp, Prepare: bearer})
+   }
+   func TestOpenAPI(t *testing.T) {
+   	contracts.CheckOpenAPI(t, contracts.OpenAPIOptions{Register: registerRoutes})
+   }
+   func ownPacts(t *testing.T) []contracts.ConsumerPact {
+   	return []contracts.ConsumerPact{
+   		contracts.IdpPact(t, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
+   		contracts.EventsPact(t, contracts.EventsCalls{Publish: eventstream.PactPublish, Body: eventstream.PactEventBody}),
+   		// and a ConsumerPact of the service's own for each client it has
+   	}
+   }
+   func TestOwnPacts(t *testing.T) { for _, p := range ownPacts(t) { p.Run(t) } }
+   func TestEveryCallHasAPact(t *testing.T) { contracts.Guard(t, contracts.GuardOptions{Pacts: ownPacts(t)}) }
+   ```
+
+5. Run `QITS_GOLDEN_UPDATE=true go test ./...` once, review and commit
+   `pacts/` and `golden-masters/`.
+
+### What each part does
+
+- **Provider verification (`Verify`).** With `Options.Provider` empty it reads
+  `contracts.provider` and verifies the pacts the consumers PUBLISHED, for
+  every deployed and rollback version: `QITS_DEPLOYED_PACTS_DIR` when set, else
+  it runs `qits artifacts fetch deployed-pacts --provider <name>` itself (the
+  go-service recipe's QA step has the CLI; on a workstation the signed-in CLI
+  answers). A service never pins pact copies. Files are named by repository,
+  `<consumer>_<provider>.json`, and found anywhere under the fetched directory.
+  Each interaction is verified on its own (pact-go tells only whether the whole
+  run passed): its pact file alone, `FilterDescription` set to
+  `^<quoted description>$`. The report goes to
+  `<repository root>/.qits-reports/pact-verification/go-<provider>.json`, in
+  Pact-JVM's JsonReporter shape, one execution per interaction with
+  `verification.result` `OK` or `failed` (PactGoVerificationReportParser in
+  qits-platform-access-monorepo reads it).
+- **Consumer pacts (`ConsumerPact`, `Row`).** One row per call: the trigger,
+  the provider state and its params (as the provider's golden masters record
+  them), the operationId, the request and answer (pact-go's V4 builder), and
+  the call through the service's real client. Each row runs against a mock
+  server of its own; the pact gets the `qits-call`, `qits-trigger` and, for a
+  library's call, `qits-via` references the platform reads. The normalised pact
+  is compared with `pacts/<file>`; a difference only in the library version is
+  rewritten in place, as in the Java kit. `IdpPact` and `EventsPact` are the
+  kits of the calls `auth` and qits-eventstream-golib make for a service; their
+  probes (`auth.PactDiscover`, `auth.PactJWKS`, `auth.PactMint`,
+  `eventstream.PactPublish`) run the libraries' real request code.
+- **Call guard (`Guard`).** Reads the repository's non-test Go files. A function
+  that builds a request with `net/http` is a call site
+  (`<package dir>.<Func>` or `<package dir>.<Type>.<Method>`) and needs a row
+  whose `Client` names it; a use of a library entry point in `Libraries` needs a
+  pact holding its operations; every pact's provider must be under
+  `contracts.pacts`. A file importing `testing` is test support and not read.
+  Exclusions need a reason. A library that gains a call adds its entry to
+  `Libraries` with its kit.
+- **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
+  every recorded interaction (state, request, status, response headers, answer
+  file). Each is replayed with the provider's own state handlers, the answer
+  frozen as the Java recorders freeze it (ids, shas, instants; the
+  `listFilteredTo` array reduced to the state's entries) and compared with the
+  committed file. The index is the declaration and is not rewritten.
+- **OpenAPI (`CheckOpenAPI`, `apidocs`).** Every documented operation is routed,
+  every route with a method is documented, and every operation has an
+  operationId. A pattern without a method is a subtree the service serves
+  itself.
 - **pact-go v2.9.1** and the ci-slot image both pin libpact_ffi 0.5.12.
 - **libpact_ffi.** The package links it, so its tests need it: the ci-slot
   image has it in `/usr/local/lib`. Elsewhere download
   `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of
   [pact_ffi-v0.5.12](https://github.com/pact-foundation/pact-reference/releases/tag/pact_ffi-v0.5.12)
-  and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`. The tests run a real
-  verification against a small provider in `contracts/testdata/pacts`.
+  and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`.
 
 ## Release
 
