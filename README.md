@@ -13,6 +13,7 @@ std-lib-first packages.
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
+| `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | Pact provider verification with pact-go, one subtest per interaction, and the `go-<provider>.json` report in Pact-JVM's shape. | pact-jvm's junit5 provider, the services' `ClasspathPactLoader` |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
@@ -52,6 +53,8 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_ENVIRONMENT` | `httpx` (sent as `X-Qits-Environment`) | `platform` |
 | `QITS_TRUST_ANCHORS_URL` | `trust.NewAnchors` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/anchors` |
 | `QITS_TRUST_ANCHORS` | `trust` pools (a PEM bundle handed to a container) | none |
+| `QITS_MAVEN_CENTRAL_URL` | `pgtest` (where the Postgres binaries come from) | `https://mirror.qits.$QITS_DOMAIN/mirror/maven/central` |
+| `QITS_TOKEN`, else the `NETRC` / `~/.netrc` entry of that host | `pgtest` (the credential for qits-mirror) | none |
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 
@@ -174,12 +177,42 @@ is a `*slog.Logger` whose records are exported as OTLP logs.
   naming the expected form; non-transactional statements (such as
   `CREATE INDEX CONCURRENTLY`) are not supported.
 
-The postgres tests run only with `QITS_TEST_DATABASE_URL` set, for example:
+The postgres tests use the package's embedded Postgres (a test-only copy of
+`pgtest`, see below), so they need only what `pgtest` needs.
 
-```sh
-docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
-QITS_TEST_DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/postgres?sslmode=disable' go test ./db/
+## pgtest
+
+For tests only. It starts one embedded Postgres per test package, as the Java
+services' tests do with zonky's embedded-postgres: the same binaries
+(`io.zonky.test.postgres`, version `pgtest.Version`, the Java poms'
+`zonky.postgres-binaries.version`), fetched from Maven Central through
+qits-mirror with `github.com/fergusstrange/embedded-postgres`.
+
+```go
+func TestMain(m *testing.M) { os.Exit(pgtest.Run(m)) }
+
+func TestSomething(t *testing.T) {
+	dsn := pgtest.DSN(t) // postgres://postgres:postgres@127.0.0.1:<port>/postgres
+	…
+}
 ```
+
+- **A test never skips for its database.** `DSN` fails the test when Postgres
+  cannot start, and also when `Run` is not in `TestMain` (the server would
+  outlive the tests).
+- **One server per package**, started on the first `DSN`, stopped by `Run`.
+  Give each test its own schema or database if tests must not see each other.
+- **The binaries come through qits-mirror** (`QITS_MAVEN_CENTRAL_URL`, else
+  built from `QITS_DOMAIN`). The library sends no credential, so `pgtest` puts
+  a local proxy in front that adds one: `QITS_TOKEN` as a bearer (a CI step has
+  it), else the netrc entry of the mirror host (what `go` uses for GOPROXY on a
+  workstation). The credential goes only to https hosts under
+  `qits.$QITS_DOMAIN`. The extracted archive is cached in
+  `~/.embedded-postgres-go`.
+- **The process runs as a normal user.** initdb refuses root, as with zonky;
+  the ci-slot image runs steps as uid 1001.
+- `db` carries a test-only copy (`db/pgtest_test.go`), because no package of
+  this module imports another; `pgtestcopy_test.go` holds the two equal.
 
 ## health
 

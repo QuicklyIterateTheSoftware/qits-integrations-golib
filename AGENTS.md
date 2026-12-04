@@ -11,8 +11,9 @@ The `go` directive in `go.mod` follows the platform's ci-slot Go: raise it when
 the ci-slot image moves, never above it. `contracts` links libpact_ffi 0.5.x;
 README.md says how to get it outside the ci-slot image.
 
-The postgres tests in `db/` skip without `QITS_TEST_DATABASE_URL`; README.md
-says how to run them. Run them after any change to `db/`.
+The postgres tests in `db/` and `pgtest/` start an embedded Postgres; they need
+`QITS_DOMAIN` and a credential for qits-mirror (README.md, "pgtest"). No test
+skips because of its environment: a test runs or fails (owner ruling).
 
 ## Rules (the traps are load-bearing)
 
@@ -24,7 +25,8 @@ says how to run them. Run them after any change to `db/`.
   and addresses are built from `QITS_DOMAIN` at run time. `modulepath_test.go`
   fails on any other occurrence, docs included.
 - **Std lib first.** Third-party only where it earns its place: pgx, otel-go,
-  golang-jwt, pact-go (owner ruling: the official pact-go). Keep pact-go on the libpact_ffi minor the ci-slot
+  golang-jwt, pact-go (owner ruling: the official pact-go), fergusstrange/embedded-postgres
+  (tests only, in `pgtest`). Keep pact-go on the libpact_ffi minor the ci-slot
   image installs (0.5.x). Dependency bumps move internal modules only, never third-party
   ones (owner ruling); a third-party upgrade is a deliberate, separate change.
 - **Behaviour follows the Java libraries**, not their structure:
@@ -36,7 +38,10 @@ says how to run them. Run them after any change to `db/`.
   `qits.$QITS_DOMAIN`, plus explicit `AllowedHosts` origins), and never across
   a redirect to another host. Check before fetching a token, also on a retry.
   `bearerhost.go` is copied in httpx, telemetry and trust; edit all three
-  (`bearerhost_test.go` holds them equal).
+  (`bearerhost_test.go` holds them equal). `pgtest/pgtest.go` is copied as
+  `db/pgtest_test.go` (`pgtestcopy_test.go` holds them equal).
+- **`pgtest.Version` follows the Java services' embedded Postgres**
+  (`zonky.postgres-binaries.version` in their poms).
 - **No secret in an error or log line**: no token, client secret, key, or
   database URL with its password. Print `Redact`ed or `Redacted()` URLs, and
   never wrap a `url.Error` from parsing a secret-bearing URL.
