@@ -1,0 +1,22 @@
+{
+  "consumer": {"name": "qits-test-consumer"},
+  "provider": {"name": "qits-test-service"},
+  "interactions": [
+    {
+      "description": "get a thing",
+      "providerStates": [{"name": "a thing exists"}],
+      "request": {"method": "GET", "path": "/things/1"},
+      "response": {
+        "status": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": {"id": "1", "name": "one"}
+      }
+    },
+    {
+      "description": "get a thing (missing)",
+      "request": {"method": "GET", "path": "/things/2"},
+      "response": {"status": 200}
+    }
+  ],
+  "metadata": {"pactSpecification": {"version": "3.0.0"}}
+}

@@ -1,0 +1,138 @@
+package contracts
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"testing"
+
+	"github.com/pact-foundation/pact-go/v2/provider"
+)
+
+// Options of a verification.
+type Options struct {
+	// Provider is the provider's name in the pacts: its repository name, such
+	// as "qits-foo-service". Required.
+	Provider string
+
+	// Request is the pact-go request every interaction is verified with:
+	// ProviderBaseURL, StateHandlers, BeforeEach, RequestFilter and so on.
+	// Verify sets Provider, PactFiles and FilterDescription itself and clears
+	// the other pact sources and filters.
+	Request provider.VerifyRequest
+
+	// PactDirs are the directories whose <consumer>_<provider>.json files are
+	// verified. Relative paths are from the test's package directory.
+	PactDirs []string
+
+	// DeployedPactsDir is walked for <consumer>_<provider>.json too; when
+	// empty, QITS_DEPLOYED_PACTS_DIR is.
+	DeployedPactsDir string
+
+	// Required fails the test when there is no pact to verify, instead of
+	// skipping it.
+	Required bool
+
+	// ReportDir is where go-<provider>.json goes; when empty,
+	// <repository root>/.qits-reports/pact-verification.
+	ReportDir string
+}
+
+// VerifyFunc verifies one request in a test, as pact-go's
+// Verifier.VerifyProvider does.
+type VerifyFunc func(t *testing.T, request provider.VerifyRequest) error
+
+// Verify verifies every pact against opts.Provider, each interaction in its
+// own subtest, and writes the report. It returns what it wrote.
+func Verify(t *testing.T, opts Options) []Execution {
+	t.Helper()
+	return VerifyWith(t, opts, func(t *testing.T, request provider.VerifyRequest) error {
+		// A verifier's native handle is shut down after one run, so each
+		// interaction gets its own.
+		return provider.NewVerifier().VerifyProvider(t, request)
+	})
+}
+
+// VerifyWith is Verify with the verifier given: the seam for tests of this
+// package, and for a provider that needs to wrap pact-go's call.
+func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
+	t.Helper()
+	deployed := opts.DeployedPactsDir
+	if deployed == "" {
+		deployed = os.Getenv(DeployedPactsDirEnv)
+	}
+	files, err := FindPacts(opts.Provider, opts.PactDirs, deployed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		if opts.Required {
+			t.Fatalf("contracts: no consumer pact against %s (looked for *_%s.json in %v and %s=%q)",
+				opts.Provider, opts.Provider, opts.PactDirs, DeployedPactsDirEnv, deployed)
+		}
+		t.Skipf("contracts: no consumer pact against %s yet: nothing to verify", opts.Provider)
+	}
+	// pact_ffi reports usage over the network unless told not to; a test never should.
+	if os.Getenv("PACT_DO_NOT_TRACK") == "" {
+		_ = os.Setenv("PACT_DO_NOT_TRACK", "true")
+	}
+
+	executions := []Execution{}
+	for _, file := range files {
+		pact, err := ReadPact(file)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		for _, interaction := range pact.Interactions {
+			result := ResultFailed
+			t.Run(pact.Consumer+"/"+interaction.Description, func(t *testing.T) {
+				if interaction.Description == "" {
+					t.Errorf("contracts: an interaction in %s has no description, so it cannot be verified on its own", file)
+					return
+				}
+				request := opts.Request
+				request.Provider = opts.Provider
+				request.PactFiles = []string{file}
+				request.PactDirs = nil
+				request.PactURLs = nil
+				request.BrokerURL = ""
+				request.FilterConsumers = nil
+				request.FilterState = ""
+				request.FilterNoState = false
+				request.FilterDescription = DescriptionFilter(interaction.Description)
+				err := verify(t, request)
+				if err == nil && !t.Failed() {
+					result = ResultOK
+					return
+				}
+				if err != nil && !t.Failed() {
+					t.Error(err)
+				}
+			})
+			executions = append(executions, Execution{
+				Consumer:     Name{pact.Consumer},
+				Interactions: []Verified{{Interaction: interaction.Raw, Verification: Verification{result}}},
+			})
+		}
+	}
+
+	dir := opts.ReportDir
+	if dir == "" {
+		dir = filepath.Join(RepositoryRoot("."), ReportSubdir)
+	}
+	path, err := WriteReport(dir, opts.Provider, executions)
+	if err != nil {
+		t.Error(err)
+	} else {
+		t.Logf("contracts: %d interactions verified, report in %s", len(executions), path)
+	}
+	return executions
+}
+
+// DescriptionFilter is the verifier's filter for exactly this description.
+// libpact_ffi reads the filter as a regular expression and matches it anywhere
+// in a description, so it is quoted and anchored.
+func DescriptionFilter(description string) string {
+	return "^" + regexp.QuoteMeta(description) + "$"
+}

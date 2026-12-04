@@ -13,11 +13,11 @@ std-lib-first packages.
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
-
-Pact provider verification (`contracts`, with pact-go) is a later task.
+| `contracts` | Pact provider verification with pact-go, one subtest per interaction, and the `go-<provider>.json` report in Pact-JVM's shape. | pact-jvm's junit5 provider, the services' `ClasspathPactLoader` |
 
 Build and test: `go vet ./... && go test ./...` with Go 1.25. A clone of this
-repository alone must build.
+repository alone must build. `contracts` links libpact_ffi 0.5.x (see
+[contracts](#contracts)).
 
 ## Module path
 
@@ -52,6 +52,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_ENVIRONMENT` | `httpx` (sent as `X-Qits-Environment`) | `platform` |
 | `QITS_TRUST_ANCHORS_URL` | `trust.NewAnchors` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/anchors` |
 | `QITS_TRUST_ANCHORS` | `trust` pools (a PEM bundle handed to a container) | none |
+| `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 
 ## A service, start to finish
@@ -194,6 +195,48 @@ traffic, not a reason to restart.
 12-bit counter within the millisecond, 62 random bits. Ids from one process
 sort in the order they were made, as UUIDs and as strings. `ids.Parse` reads
 any version.
+
+## contracts
+
+A provider test verifies every consumer pact with one call:
+
+```go
+func TestConsumerPacts(t *testing.T) {
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	contracts.Verify(t, contracts.Options{
+		Provider: "qits-foo-service", // the repository name
+		Request:  provider.VerifyRequest{ProviderBaseURL: srv.URL, StateHandlers: states},
+		PactDirs: []string{"testdata/pacts"},
+	})
+}
+```
+
+- **Which pacts.** Files named `<consumer>_<provider>.json` (repository names):
+  directly in each of `PactDirs`, and anywhere under `QITS_DEPLOYED_PACTS_DIR`
+  (`<dir>/<consumer-repo>/<pactVersion>/…`, filled by the release gate). The
+  same sources as a Java provider's `ClasspathPactLoader`. A deployed-pacts
+  directory that is set but missing fails. No pact skips the test; set
+  `Required` once the first consumer pins one.
+- **One subtest per interaction.** pact-go writes no report and tells only
+  whether the whole run passed, so each interaction is verified on its own:
+  its pact file alone, `FilterDescription` set to `^<quoted description>$`
+  (libpact_ffi reads the filter as an unanchored regular expression, so
+  `get a thing` would also run `get a thing (missing)`). Two interactions of one
+  file with the same description run together and share a result.
+- **The report.** `<repository root>/.qits-reports/pact-verification/go-<provider>.json`
+  (root: nearest `.git`, else `go.mod`), in Pact-JVM's JsonReporter shape, one
+  execution per interaction with `verification.result` `OK` or `failed`. It is
+  appended to, as Pact-JVM does. `qits ci report submit` reads it
+  (PactGoVerificationReportParser in qits-platform-access-monorepo).
+- **pact-go v2.9.0**, not v2.9.1: v2.9.1 needs Go 1.26, this module and the
+  ci-slot image are on Go 1.25. Both pin libpact_ffi 0.5.12.
+- **libpact_ffi.** The package links it, so its tests need it: the ci-slot
+  image has it in `/usr/local/lib`. Elsewhere download
+  `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of
+  [pact_ffi-v0.5.12](https://github.com/pact-foundation/pact-reference/releases/tag/pact_ffi-v0.5.12)
+  and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`. The tests run a real
+  verification against a small provider in `contracts/testdata/pacts`.
 
 ## Release
 
