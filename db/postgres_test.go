@@ -14,16 +14,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// These tests need a real postgres. Set QITS_TEST_DATABASE_URL to a
-// postgres:// or jdbc:postgresql:// URL of a database the test may write to;
-// without it they are skipped.
+// These tests need a real postgres: the package's embedded one (pgtest).
+func TestMain(m *testing.M) { os.Exit(Run(m)) }
+
 func testConfig(t *testing.T) *pgxpool.Config {
 	t.Helper()
-	raw := os.Getenv("QITS_TEST_DATABASE_URL")
-	if raw == "" {
-		t.Skip("QITS_TEST_DATABASE_URL is not set")
-	}
-	conn, err := ConnString(raw, "", "")
+	conn, err := ConnString(DSN(t), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
