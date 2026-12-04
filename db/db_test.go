@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
-	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -104,27 +106,13 @@ func TestWaitHoldsUntilTheDatabaseIsBack(t *testing.T) {
 	}
 }
 
-// The expected values were computed with Flyway 11.7.2's ChecksumCalculator.
-// V1 has a byte order mark, CRLF, CR and LF line breaks and non-ASCII text.
-func TestChecksumMatchesFlyway(t *testing.T) {
-	migrations, err := Load(os.DirFS("testdata/flyway"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]int32{"V1__a.sql": 311126466, "V2__b.sql": 1693853988}
-	for _, m := range migrations {
-		if m.Checksum != want[m.Script] {
-			t.Errorf("%s: checksum %d, Flyway says %d", m.Script, m.Checksum, want[m.Script])
-		}
-	}
-}
-
 func TestLoadOrdersVersionsNumerically(t *testing.T) {
 	fsys := fstest.MapFS{
-		"V10__ten.sql":        {Data: []byte("SELECT 10;")},
-		"V2__two.sql":         {Data: []byte("SELECT 2;")},
-		"V2_1__two_point.sql": {Data: []byte("SELECT 21;")},
-		"README.md":           {Data: []byte("not a migration")},
+		"V10__ten.sql":  {Data: []byte("SELECT 10;")},
+		"V2__two.sql":   {Data: []byte("SELECT 2;")},
+		"V3__three.sql": {Data: []byte("SELECT 3;")},
+		"README.md":     {Data: []byte("not a migration")},
+		"seed_data.sql": {Data: []byte("not a migration either")},
 	}
 	ms, err := Load(fsys)
 	if err != nil {
@@ -132,20 +120,28 @@ func TestLoadOrdersVersionsNumerically(t *testing.T) {
 	}
 	var got []string
 	for _, m := range ms {
-		got = append(got, m.Version+"/"+m.Description)
+		got = append(got, fmt.Sprintf("%d/%s", m.Version, m.Name))
 	}
-	if strings.Join(got, ",") != "2/two,2.1/two point,10/ten" {
+	if strings.Join(got, ",") != "2/two,3/three,10/ten" {
 		t.Fatalf("order: %v", got)
 	}
-	if _, err := Load(fstest.MapFS{"R__view.sql": {Data: []byte("x")}}); err == nil {
-		t.Fatal("a repeatable script was accepted")
+	if ms[0].SHA256 != sha("SELECT 2;") {
+		t.Fatalf("sha256 = %s", ms[0].SHA256)
 	}
-	if _, err := Load(fstest.MapFS{"V1__a.sql": {}, "V1.0__b.sql": {}}); err == nil {
-		t.Fatal("two scripts with one version were accepted")
+	for _, bad := range []string{"R__view.sql", "V1.1__x.sql", "V1_1__x.sql", "U1__undo.sql"} {
+		if _, err := Load(fstest.MapFS{bad: {Data: []byte("x")}}); err == nil {
+			t.Errorf("%s was accepted", bad)
+		}
+	}
+	if _, err := Load(fstest.MapFS{"V1__a.sql": {}, "V01__b.sql": {}}); err == nil {
+		t.Fatal("two files with one version were accepted")
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
+func sha(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 func TestPlan(t *testing.T) {
 	ms, _ := Load(fstest.MapFS{
@@ -153,43 +149,26 @@ func TestPlan(t *testing.T) {
 		"V2__b.sql": {Data: []byte("b")},
 		"V3__c.sql": {Data: []byte("c")},
 	})
-	ok := func(v string, sum int32) historyRow {
-		return historyRow{version: ptr(v), kind: "SQL", checksum: ptr(sum), success: true}
-	}
-	pending, rank, err := plan(ms, []historyRow{
-		{rank: 1, version: nil, kind: "SCHEMA", success: true}, // Flyway's schema creation row
-		withRank(ok("1", ms[0].Checksum), 2),
-	})
-	if err != nil || len(pending) != 2 || rank != 2 {
-		t.Fatalf("pending %d, rank %d, %v", len(pending), rank, err)
-	}
+	ok := func(v int64) applied { return applied{version: v, sha256: ms[v-1].SHA256} }
 
-	if _, _, err := plan(ms, []historyRow{ok("1", 42)}); err == nil {
-		t.Fatal("a changed script was accepted")
+	pending, err := plan(ms, []applied{ok(1)})
+	if err != nil || len(pending) != 2 || pending[0].Version != 2 {
+		t.Fatalf("pending %+v, %v", pending, err)
 	}
-	if _, _, err := plan(ms, []historyRow{ok("1", ms[0].Checksum), ok("3", ms[2].Checksum)}); err == nil {
-		t.Fatal("an out-of-order script was accepted")
+	if _, err := plan(ms, []applied{{version: 1, sha256: sha("changed")}}); err == nil {
+		t.Fatal("a changed file was accepted")
 	}
-	failed := ok("2", ms[1].Checksum)
-	failed.success = false
-	if _, _, err := plan(ms, []historyRow{failed}); err == nil {
-		t.Fatal("a failed migration was ignored")
+	if _, err := plan(ms, []applied{ok(1), ok(3)}); err == nil {
+		t.Fatal("a file older than the newest applied version was accepted")
 	}
-	if _, _, err := plan(ms[1:], []historyRow{ok("1", ms[0].Checksum)}); err == nil {
-		t.Fatal("an applied version without a script was accepted")
+	if _, err := plan(ms[1:], []applied{ok(1), ok(2)}); err == nil {
+		t.Fatal("an applied version without a file was accepted")
 	}
-	// A version newer than every script is someone else's future: fine.
-	if p, _, err := plan(ms, []historyRow{ok("1", ms[0].Checksum), ok("2", ms[1].Checksum), ok("3", ms[2].Checksum), ok("4", 1)}); err != nil || len(p) != 0 {
+	// A newer release of the service already applied version 4: fine.
+	if p, err := plan(ms, []applied{ok(1), ok(2), ok(3), {version: 4, sha256: sha("d")}}); err != nil || len(p) != 0 {
 		t.Fatalf("future version: %v, %d pending", err, len(p))
 	}
-	// Everything up to a baseline counts as applied.
-	base := historyRow{version: ptr("2"), kind: "BASELINE", success: true}
-	if p, _, err := plan(ms, []historyRow{base}); err != nil || len(p) != 1 || p[0].Version != "3" {
-		t.Fatalf("baseline: %v, %+v", err, p)
-	}
 }
-
-func withRank(h historyRow, rank int) historyRow { h.rank = rank; return h }
 
 func TestErrorsNeverShowThePassword(t *testing.T) {
 	const secret = "Sup3rS3cret"

@@ -43,9 +43,10 @@ says how to run them. Run them after any change to `db/`.
 - **Patience is only for "not there yet".** `db.Retryable` admits SQLState
   class 08, 57P03 and connection failures. Widening it makes a wrong password
   or a bad query hang for 14 s.
-- **The migrator stays Flyway-compatible**: Flyway's table, columns and CRC32
-  checksum (`db.Checksum`; `TestChecksumMatchesFlyway` holds values computed
-  with Flyway 11.7.2). Never edit an applied migration; add a new V file.
+- **The migrator keeps its own history** (`schema_migrations`, sha256 per
+  file). No Flyway compatibility: a Go service never reuses a Java service's
+  database (owner ruling). Keep the `V<number>__<name>.sql` naming; CI looks for
+  it. Never edit an applied migration; add a new V file.
 - **`traceparent` passes through without telemetry.** `httpx` uses its own W3C
   propagator, not otel's global one, which is a no-op until `telemetry.Setup`.
 

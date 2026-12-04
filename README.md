@@ -10,7 +10,7 @@ std-lib-first packages.
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
-| `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, Flyway-compatible migrations. | qits-db-core, Flyway |
+| `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 
@@ -156,15 +156,18 @@ is a `*slog.Logger` whose records are exported as OTLP logs.
   is safe for writes. A wrong password (`28P01`) fails at once.
 - `Retry(ctx, fn)` repeats a block of work whose connection died mid-flight,
   for up to 15 s. `fn` must be safe to run twice.
-- `Migrate(ctx, pool, fsys, opts)` applies `V<version>__<description>.sql` files
-  in version order, each in one transaction with its history row, under a
-  postgres advisory lock. The history table is Flyway's own
-  (`flyway_schema_history`, same columns, same CRC32 checksum), so a Go service
-  can take over a database a Java service migrated, and Flyway accepts what
-  this wrote; both directions were checked against Flyway 11.7.2. It refuses a
-  changed script, a recorded failure, and a new script older than the newest
-  applied one. Repeatable (`R__`) and undo scripts, placeholders and
-  non-transactional scripts are not supported.
+- `Migrate(ctx, pool, fsys, opts)` applies `V<number>__<name>.sql` files in
+  version order, each in one transaction with its history row, under a postgres
+  advisory lock, so two replicas never migrate at once. The history is its own
+  table, `schema_migrations` (version, name, sha256, applied_at). It refuses a
+  file changed after it was applied (sha256), an applied version below the
+  newest file that has no file, and a new file older than the newest applied
+  version. A version above every file is fine: a newer release applied it. A
+  failing script rolls back and leaves no row. Every Go service starts with a
+  fresh database of its own and never takes over a Java service's (owner
+  ruling), so there is no Flyway compatibility. Dotted versions, repeatable
+  (`R__`) and undo scripts are refused; non-transactional statements (such as
+  `CREATE INDEX CONCURRENTLY`) are not supported.
 
 The postgres tests run only with `QITS_TEST_DATABASE_URL` set, for example:
 

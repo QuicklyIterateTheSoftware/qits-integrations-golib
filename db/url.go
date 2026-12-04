@@ -7,9 +7,9 @@
 // SQLState class 08 (connection exception), 57P03 (starting up) and a refused
 // or dropped network connection. A wrong password or a bad query fails at once.
 //
-// Migrate applies Flyway-named scripts (V<version>__<description>.sql) and
-// records them in a Flyway-compatible history table, so a Go service can
-// take over a database a Java service migrated.
+// Migrate applies V<version>__<name>.sql files in order and records them in
+// its own history table, schema_migrations. A Go service always starts with
+// a fresh database of its own; it never takes over a Java service's.
 package db
 
 import (

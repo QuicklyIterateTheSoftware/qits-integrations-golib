@@ -5,7 +5,7 @@
 //	httpx      traceparent and the X-Qits-* headers, in and out
 //	telemetry  OTLP export to qits-observability
 //	trust      the platform CA, and a workload certificate
-//	db         patient postgres connections and Flyway-compatible migrations
+//	db         patient postgres connections and migrations
 //	health     /q/health/live and /q/health/ready
 //	ids        UUIDv7 ids
 //

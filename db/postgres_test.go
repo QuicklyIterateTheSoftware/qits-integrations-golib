@@ -77,12 +77,12 @@ func TestMigrateAgainstPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".things").Scan(&things); err != nil || things != 2 {
 		t.Fatalf("things = %d, %v", things, err)
 	}
-	var version, description, script string
-	var checksum int32
-	err = pool.QueryRow(ctx, "SELECT version, description, script, checksum FROM "+schema+".flyway_schema_history WHERE installed_rank = 1").
-		Scan(&version, &description, &script, &checksum)
-	if err != nil || version != "1" || description != "create things" || script != "V1__create_things.sql" || checksum != Checksum(v1["V1__create_things.sql"].Data) {
-		t.Fatalf("history row: %s %q %s %d %v", version, description, script, checksum, err)
+	var name, sum string
+	var appliedAt time.Time
+	err = pool.QueryRow(ctx, "SELECT name, sha256, applied_at FROM "+schema+".schema_migrations WHERE version = 1").
+		Scan(&name, &sum, &appliedAt)
+	if err != nil || name != "create_things" || sum != sha(string(v1["V1__create_things.sql"].Data)) || appliedAt.IsZero() {
+		t.Fatalf("history row: %q %s %v %v", name, sum, appliedAt, err)
 	}
 
 	// A third script applies alone.
