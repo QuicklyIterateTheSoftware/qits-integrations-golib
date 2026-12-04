@@ -15,7 +15,7 @@ std-lib-first packages.
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `contracts` | Pact provider verification with pact-go, one subtest per interaction, and the `go-<provider>.json` report in Pact-JVM's shape. | pact-jvm's junit5 provider, the services' `ClasspathPactLoader` |
 
-Build and test: `go vet ./... && go test ./...` with Go 1.25. A clone of this
+Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
 repository alone must build. `contracts` links libpact_ffi 0.5.x (see
 [contracts](#contracts)).
 
@@ -229,8 +229,7 @@ func TestConsumerPacts(t *testing.T) {
   execution per interaction with `verification.result` `OK` or `failed`. It is
   appended to, as Pact-JVM does. `qits ci report submit` reads it
   (PactGoVerificationReportParser in qits-platform-access-monorepo).
-- **pact-go v2.9.0**, not v2.9.1: v2.9.1 needs Go 1.26, this module and the
-  ci-slot image are on Go 1.25. Both pin libpact_ffi 0.5.12.
+- **pact-go v2.9.1** and the ci-slot image both pin libpact_ffi 0.5.12.
 - **libpact_ffi.** The package links it, so its tests need it: the ci-slot
   image has it in `/usr/local/lib`. Elsewhere download
   `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of

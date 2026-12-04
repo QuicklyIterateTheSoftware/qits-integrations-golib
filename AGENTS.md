@@ -7,10 +7,9 @@ is the rules for changing it.
 
     go vet ./... && go test ./...
 
-Go 1.25 (the ci-slot image's version). `contracts` links libpact_ffi 0.5.x;
-README.md says how to get it outside the ci-slot image. `go.mod` says `go 1.25.0`: do not raise
-it, and do not take a dependency version that needs a newer Go. The newest
-OpenTelemetry (1.48) already needs Go 1.26, which is why otel is at 1.46.
+The `go` directive in `go.mod` follows the platform's ci-slot Go: raise it when
+the ci-slot image moves, never above it. `contracts` links libpact_ffi 0.5.x;
+README.md says how to get it outside the ci-slot image.
 
 The postgres tests in `db/` skip without `QITS_TEST_DATABASE_URL`; README.md
 says how to run them. Run them after any change to `db/`.
@@ -25,8 +24,7 @@ says how to run them. Run them after any change to `db/`.
   and addresses are built from `QITS_DOMAIN` at run time. `modulepath_test.go`
   fails on any other occurrence, docs included.
 - **Std lib first.** Third-party only where it earns its place: pgx, otel-go,
-  golang-jwt, pact-go (owner ruling: the official pact-go). pact-go stays on
-  v2.9.0: v2.9.1 needs Go 1.26. Keep it on the libpact_ffi minor the ci-slot
+  golang-jwt, pact-go (owner ruling: the official pact-go). Keep pact-go on the libpact_ffi minor the ci-slot
   image installs (0.5.x). Dependency bumps move internal modules only, never third-party
   ones (owner ruling); a third-party upgrade is a deliberate, separate change.
 - **Behaviour follows the Java libraries**, not their structure:
