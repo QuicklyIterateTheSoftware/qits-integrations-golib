@@ -18,7 +18,7 @@ import (
 // DefaultTable is the history table Migrate keeps.
 const DefaultTable = "schema_migrations"
 
-// Migration is one versioned script, V<version>__<name>.sql.
+// Migration is one versioned script, V<4 digits>__<name>.sql.
 type Migration struct {
 	Version int64
 	Name    string // the part after "__", without ".sql"
@@ -28,13 +28,16 @@ type Migration struct {
 }
 
 var (
-	scriptName = regexp.MustCompile(`^V([0-9]+)__([^/]+)\.sql$`)
+	scriptName = regexp.MustCompile(`^V([0-9]{4})__([^/]+)\.sql$`)
 	looksLike  = regexp.MustCompile(`^[VRU][0-9_.]*__`)
 )
 
-// Load reads the V<version>__<name>.sql files at the root of fsys, sorted by
-// version. Other files are ignored. A file that looks like a migration but
-// does not match (V1.1__x.sql, R__x.sql) is refused rather than skipped.
+// Load reads the V<4 digits>__<name>.sql files at the root of fsys, sorted by
+// version. The version is zero-padded to four digits, 0001 to 9999 (owner
+// ruling), so the files also sort by name, the order sqlc reads them in;
+// V0001 is version 1 in the history table. Other files are ignored. A file
+// that looks like a migration but does not match (V1__x.sql, V00001__x.sql,
+// V0000__x.sql, V1.1__x.sql, R__x.sql) is refused rather than skipped.
 func Load(fsys fs.FS) ([]Migration, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
@@ -48,16 +51,13 @@ func Load(fsys fs.FS) ([]Migration, error) {
 			continue
 		}
 		m := scriptName.FindStringSubmatch(name)
-		if m == nil {
-			if looksLike.MatchString(name) {
-				return nil, fmt.Errorf("db: %s: a migration is named V<number>__<name>.sql", name)
+		if m == nil || m[1] == "0000" {
+			if m != nil || looksLike.MatchString(name) {
+				return nil, fmt.Errorf("db: %s: a migration is named V<4 digits, 0001 to 9999>__<name>.sql, for example V0001__create_things.sql", name)
 			}
 			continue
 		}
-		version, err := strconv.ParseInt(m[1], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("db: %s: version out of range", name)
-		}
+		version, _ := strconv.ParseInt(m[1], 10, 64)
 		if other, dup := seen[version]; dup {
 			return nil, fmt.Errorf("db: %s and %s have the same version %d", other, name, version)
 		}

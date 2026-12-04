@@ -48,8 +48,8 @@ func TestMigrateAgainstPostgres(t *testing.T) {
 	defer pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
 
 	v1 := fstest.MapFS{
-		"V1__create_things.sql": {Data: []byte("CREATE TABLE " + schema + ".things (id int PRIMARY KEY);\nINSERT INTO " + schema + ".things VALUES (1);")},
-		"V2__more.sql":          {Data: []byte("INSERT INTO " + schema + ".things VALUES (2);")},
+		"V0001__create_things.sql": {Data: []byte("CREATE TABLE " + schema + ".things (id int PRIMARY KEY);\nINSERT INTO " + schema + ".things VALUES (1);")},
+		"V0002__more.sql":          {Data: []byte("INSERT INTO " + schema + ".things VALUES (2);")},
 	}
 	opts := MigrateOptions{Schema: schema}
 
@@ -81,26 +81,26 @@ func TestMigrateAgainstPostgres(t *testing.T) {
 	var appliedAt time.Time
 	err = pool.QueryRow(ctx, "SELECT name, sha256, applied_at FROM "+schema+".schema_migrations WHERE version = 1").
 		Scan(&name, &sum, &appliedAt)
-	if err != nil || name != "create_things" || sum != sha(string(v1["V1__create_things.sql"].Data)) || appliedAt.IsZero() {
+	if err != nil || name != "create_things" || sum != sha(string(v1["V0001__create_things.sql"].Data)) || appliedAt.IsZero() {
 		t.Fatalf("history row: %q %s %v %v", name, sum, appliedAt, err)
 	}
 
 	// A third script applies alone.
-	v1["V3__third.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (3);")}
+	v1["V0003__third.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (3);")}
 	if n, err := Migrate(ctx, pool, v1, opts); err != nil || n != 1 {
 		t.Fatalf("V3: %d, %v", n, err)
 	}
 	// A changed script is refused.
-	v1["V2__more.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (22);")}
+	v1["V0002__more.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (22);")}
 	if _, err := Migrate(ctx, pool, v1, opts); err == nil {
 		t.Fatal("a changed script was accepted")
 	}
 	// A failing script leaves nothing behind: its transaction rolls back.
-	bad := fstest.MapFS{"V9__broken.sql": {Data: []byte("CREATE TABLE " + schema + ".half (id int); SELECT * FROM nowhere;")}}
+	bad := fstest.MapFS{"V0009__broken.sql": {Data: []byte("CREATE TABLE " + schema + ".half (id int); SELECT * FROM nowhere;")}}
 	for k, v := range v1 {
 		bad[k] = v
 	}
-	bad["V2__more.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (2);")}
+	bad["V0002__more.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO " + schema + ".things VALUES (2);")}
 	if _, err := Migrate(ctx, pool, bad, opts); err == nil {
 		t.Fatal("a broken script succeeded")
 	}

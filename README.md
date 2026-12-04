@@ -156,8 +156,8 @@ is a `*slog.Logger` whose records are exported as OTLP logs.
   is safe for writes. A wrong password (`28P01`) fails at once.
 - `Retry(ctx, fn)` repeats a block of work whose connection died mid-flight,
   for up to 15 s. `fn` must be safe to run twice.
-- `Migrate(ctx, pool, fsys, opts)` applies `V<number>__<name>.sql` files in
-  version order, each in one transaction with its history row, under a postgres
+- `Migrate(ctx, pool, fsys, opts)` applies `V<4 digits>__<name>.sql` files
+  (`V0001__create_things.sql` to `V9999__…`) in version order, each in one transaction with its history row, under a postgres
   advisory lock, so two replicas never migrate at once. The history is its own
   table, `schema_migrations` (version, name, sha256, applied_at). It refuses a
   file changed after it was applied (sha256), an applied version below the
@@ -165,8 +165,12 @@ is a `*slog.Logger` whose records are exported as OTLP logs.
   version. A version above every file is fine: a newer release applied it. A
   failing script rolls back and leaves no row. Every Go service starts with a
   fresh database of its own and never takes over a Java service's (owner
-  ruling), so there is no Flyway compatibility. Dotted versions, repeatable
-  (`R__`) and undo scripts are refused; non-transactional statements (such as
+  ruling), so there is no Flyway compatibility. The version is zero-padded to
+  exactly four digits (owner ruling), so the name order is the version order,
+  which is the order sqlc reads the folder in; `V0001` is version 1 in the
+  history table. Unpadded (`V1__`), shorter or longer versions, `V0000`, dotted
+  versions, repeatable (`R__`) and undo scripts are refused, with a message
+  naming the expected form; non-transactional statements (such as
   `CREATE INDEX CONCURRENTLY`) are not supported.
 
 The postgres tests run only with `QITS_TEST_DATABASE_URL` set, for example:

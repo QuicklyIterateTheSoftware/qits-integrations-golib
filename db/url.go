@@ -7,7 +7,7 @@
 // SQLState class 08 (connection exception), 57P03 (starting up) and a refused
 // or dropped network connection. A wrong password or a bad query fails at once.
 //
-// Migrate applies V<version>__<name>.sql files in order and records them in
+// Migrate applies V<4 digits>__<name>.sql files (V0001__x.sql) in order and records them in
 // its own history table, schema_migrations. A Go service always starts with
 // a fresh database of its own; it never takes over a Java service's.
 package db

@@ -108,11 +108,11 @@ func TestWaitHoldsUntilTheDatabaseIsBack(t *testing.T) {
 
 func TestLoadOrdersVersionsNumerically(t *testing.T) {
 	fsys := fstest.MapFS{
-		"V10__ten.sql":  {Data: []byte("SELECT 10;")},
-		"V2__two.sql":   {Data: []byte("SELECT 2;")},
-		"V3__three.sql": {Data: []byte("SELECT 3;")},
-		"README.md":     {Data: []byte("not a migration")},
-		"seed_data.sql": {Data: []byte("not a migration either")},
+		"V0010__ten.sql":   {Data: []byte("SELECT 10;")},
+		"V0002__two.sql":   {Data: []byte("SELECT 2;")},
+		"V0003__three.sql": {Data: []byte("SELECT 3;")},
+		"README.md":        {Data: []byte("not a migration")},
+		"seed_data.sql":    {Data: []byte("not a migration either")},
 	}
 	ms, err := Load(fsys)
 	if err != nil {
@@ -125,15 +125,23 @@ func TestLoadOrdersVersionsNumerically(t *testing.T) {
 	if strings.Join(got, ",") != "2/two,3/three,10/ten" {
 		t.Fatalf("order: %v", got)
 	}
+	if ms[0].Version != 2 || ms[2].Version != 10 {
+		t.Fatalf("versions: %d, %d", ms[0].Version, ms[2].Version)
+	}
 	if ms[0].SHA256 != sha("SELECT 2;") {
 		t.Fatalf("sha256 = %s", ms[0].SHA256)
 	}
-	for _, bad := range []string{"R__view.sql", "V1.1__x.sql", "V1_1__x.sql", "U1__undo.sql"} {
-		if _, err := Load(fstest.MapFS{bad: {Data: []byte("x")}}); err == nil {
+	for _, bad := range []string{"V1__x.sql", "V01__x.sql", "V001__x.sql", "V00001__x.sql", "V0000__x.sql", "V1.1__x.sql", "V0001_1__x.sql", "R__view.sql", "U0001__undo.sql"} {
+		_, err := Load(fstest.MapFS{bad: {Data: []byte("x")}})
+		if err == nil {
 			t.Errorf("%s was accepted", bad)
+		} else if !strings.Contains(err.Error(), "V<4 digits, 0001 to 9999>__<name>.sql") {
+			t.Errorf("%s: the error does not name the expected form: %v", bad, err)
+		} else if !strings.Contains(err.Error(), "V<4 digits, 0001 to 9999>__<name>.sql") {
+			t.Errorf("%s: the error does not name the expected form: %v", bad, err)
 		}
 	}
-	if _, err := Load(fstest.MapFS{"V1__a.sql": {}, "V01__b.sql": {}}); err == nil {
+	if _, err := Load(fstest.MapFS{"V0001__a.sql": {}, "V0001__b.sql": {}}); err == nil {
 		t.Fatal("two files with one version were accepted")
 	}
 }
@@ -145,9 +153,9 @@ func sha(s string) string {
 
 func TestPlan(t *testing.T) {
 	ms, _ := Load(fstest.MapFS{
-		"V1__a.sql": {Data: []byte("a")},
-		"V2__b.sql": {Data: []byte("b")},
-		"V3__c.sql": {Data: []byte("c")},
+		"V0001__a.sql": {Data: []byte("a")},
+		"V0002__b.sql": {Data: []byte("b")},
+		"V0003__c.sql": {Data: []byte("c")},
 	})
 	ok := func(v int64) applied { return applied{version: v, sha256: ms[v-1].SHA256} }
 

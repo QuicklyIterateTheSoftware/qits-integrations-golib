@@ -45,8 +45,9 @@ says how to run them. Run them after any change to `db/`.
   or a bad query hang for 14 s.
 - **The migrator keeps its own history** (`schema_migrations`, sha256 per
   file). No Flyway compatibility: a Go service never reuses a Java service's
-  database (owner ruling). Keep the `V<number>__<name>.sql` naming; CI looks for
-  it. Never edit an applied migration; add a new V file.
+  database (owner ruling). File names are `V<4 digits>__<name>.sql`,
+  zero-padded, `V0001` to `V9999` (owner ruling: sqlc reads the folder in name
+  order, and CI looks for the naming). `V0001` is version 1 in the history. Never edit an applied migration; add a new V file.
 - **`traceparent` passes through without telemetry.** `httpx` uses its own W3C
   propagator, not otel's global one, which is a no-op until `telemetry.Setup`.
 
