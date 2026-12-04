@@ -54,7 +54,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_TRUST_ANCHORS_URL` | `trust.NewAnchors` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/anchors` |
 | `QITS_TRUST_ANCHORS` | `trust` pools (a PEM bundle handed to a container) | none |
 | `QITS_MAVEN_CENTRAL_URL` | `pgtest` (where the Postgres binaries come from) | `https://mirror.qits.$QITS_DOMAIN/mirror/maven/central` |
-| `QITS_TOKEN`, else the `NETRC` / `~/.netrc` entry of that host | `pgtest` (the credential for qits-mirror) | none |
+| `GOAUTH` (and `NETRC` for its netrc entry) | `pgtest` (the credential for qits-mirror, as go uses it) | `netrc` |
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 
@@ -202,13 +202,17 @@ func TestSomething(t *testing.T) {
   outlive the tests).
 - **One server per package**, started on the first `DSN`, stopped by `Run`.
   Give each test its own schema or database if tests must not see each other.
-- **The binaries come through qits-mirror** (`QITS_MAVEN_CENTRAL_URL`, else
-  built from `QITS_DOMAIN`). The library sends no credential, so `pgtest` puts
-  a local proxy in front that adds one: `QITS_TOKEN` as a bearer (a CI step has
-  it), else the netrc entry of the mirror host (what `go` uses for GOPROXY on a
-  workstation). The credential goes only to https hosts under
-  `qits.$QITS_DOMAIN`. The extracted archive is cached in
-  `~/.embedded-postgres-go`.
+- **The binaries come through qits-mirror** (`QITS_MAVEN_CENTRAL_URL`, which
+  must be https under `qits.$QITS_DOMAIN`, else built from `QITS_DOMAIN`).
+  `pgtest` downloads the one jar it needs and its `.sha256` itself, checks the
+  sum, and puts the `.txz` the jar holds in the library's cache
+  (`<user cache dir>/qits-pgtest`). The library is given a repository URL it
+  cannot fetch, so it never downloads anything.
+- **The credential is go's**: `GOAUTH` (go help goauth), the same answer go
+  gets for GOPROXY. In CI that is the step's GOAUTH command, the run's bearer;
+  on a workstation GOAUTH is unset and means netrc (`NETRC`, else `~/.netrc`).
+  It is sent only on the two URLs `pgtest` builds, and no redirect is
+  followed.
 - **The process runs as a normal user.** initdb refuses root, as with zonky;
   the ci-slot image runs steps as uid 1001.
 - `db` carries a test-only copy (`db/pgtest_test.go`), because no package of

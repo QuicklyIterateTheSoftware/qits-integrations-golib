@@ -4,16 +4,21 @@
 package db
 
 import (
+	"archive/zip"
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +30,10 @@ import (
 // Version is the Postgres the Java services' embedded Postgres uses
 // (zonky.postgres-binaries.version in their poms). Change both together.
 const Version = "18.6.0"
+
+// noDownload is the library's repository URL: a scheme its http.Get refuses,
+// so a missing cache fails instead of fetching.
+const noDownload = "file:///pgtest-never-downloads"
 
 var (
 	mu       sync.Mutex
@@ -85,13 +94,27 @@ func DSN(t testing.TB) string {
 }
 
 func start(logs io.Writer) (*server, error) {
-	upstream, err := mavenCentral()
+	cache, err := cacheDir()
 	if err != nil {
 		return nil, err
 	}
-	proxy := httptest.NewServer(&fetcher{upstream: upstream, auth: credential(upstream)})
-	defer proxy.Close()
-
+	a, err := thisPlatform()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(a.cacheFile(cache)); err != nil {
+		base, err := mavenCentral()
+		if err != nil {
+			return nil, err
+		}
+		header, err := credential(base.String() + "/" + a.path())
+		if err != nil {
+			return nil, err
+		}
+		if err := a.fetch(httpClient, base, header, cache); err != nil {
+			return nil, err
+		}
+	}
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		port, err := freePort()
@@ -105,10 +128,11 @@ func start(logs io.Writer) (*server, error) {
 		pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
 			Version(embeddedpostgres.PostgresVersion(Version)).
 			Port(uint32(port)).
+			CachePath(cache).
 			RuntimePath(filepath.Join(dir, "runtime")).
 			DataPath(filepath.Join(dir, "data")).
 			BinariesPath(filepath.Join(dir, "binaries")).
-			BinaryRepositoryURL(proxy.URL).
+			BinaryRepositoryURL(noDownload).
 			StartTimeout(60 * time.Second).
 			Logger(logs))
 		if last = pg.Start(); last == nil {
@@ -140,62 +164,236 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+// cacheDir is where the verified archive is kept between runs.
+func cacheDir() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("no cache directory: %w", err)
+	}
+	return filepath.Join(dir, "qits-pgtest"), nil
+}
+
+// artifact is one zonky binaries jar: io.zonky.test.postgres:
+// embedded-postgres-binaries-<os>-<arch>:<version>.
+type artifact struct{ os, arch, version string }
+
+// thisPlatform names the jar for this machine, as the library would.
+func thisPlatform() (artifact, error) {
+	a := artifact{os: runtime.GOOS, arch: runtime.GOARCH, version: Version}
+	switch {
+	case a.os == "linux" && a.arch == "amd64":
+	case a.os == "linux" && a.arch == "arm64", a.os == "darwin" && a.arch == "arm64":
+		a.arch = "arm64v8"
+	case a.os == "darwin" && a.arch == "amd64":
+	default:
+		return a, fmt.Errorf("no zonky Postgres binaries for %s/%s", a.os, a.arch)
+	}
+	if _, err := os.Stat("/etc/alpine-release"); err == nil && a.os == "linux" {
+		a.arch += "-alpine"
+	}
+	return a, nil
+}
+
+func (a artifact) name() string {
+	return "embedded-postgres-binaries-" + a.os + "-" + a.arch
+}
+
+// path is the jar's path in a Maven repository.
+func (a artifact) path() string {
+	return "io/zonky/test/postgres/" + a.name() + "/" + a.version + "/" + a.name() + "-" + a.version + ".jar"
+}
+
+// cacheFile is the file the library looks for in its cache.
+func (a artifact) cacheFile(cache string) string {
+	return filepath.Join(cache, a.name()+"-"+a.version+".txz")
+}
+
+var httpClient = &http.Client{
+	Timeout: 5 * time.Minute,
+	// Never carry the credential anywhere but the URL built here.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// fetch downloads the jar and its .sha256 from base, checks the sum, and
+// writes the .txz the jar holds to the cache. A file appears in the cache
+// only once it is verified.
+func (a artifact) fetch(client *http.Client, base *url.URL, header http.Header, cache string) error {
+	jar, err := get(client, base.String()+"/"+a.path(), header)
+	if err != nil {
+		return err
+	}
+	sum, err := get(client, base.String()+"/"+a.path()+".sha256", header)
+	if err != nil {
+		return err
+	}
+	got := sha256.Sum256(jar)
+	if want := strings.TrimSpace(string(sum)); hex.EncodeToString(got[:]) != strings.Fields(want + " x")[0] {
+		return fmt.Errorf("%s: sha256 does not match its .sha256", a.path())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(jar), int64(len(jar)))
+	if err != nil {
+		return fmt.Errorf("%s: %w", a.path(), err)
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".txz") {
+			continue
+		}
+		if err := os.MkdirAll(cache, 0o755); err != nil {
+			return err
+		}
+		tmp, err := os.CreateTemp(cache, ".download-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(tmp.Name())
+		r, err := f.Open()
+		if err != nil {
+			tmp.Close()
+			return err
+		}
+		_, err = io.Copy(tmp, r)
+		r.Close()
+		if cerr := tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		return os.Rename(tmp.Name(), a.cacheFile(cache))
+	}
+	return fmt.Errorf("%s holds no .txz", a.path())
+}
+
+func get(client *http.Client, raw string, header http.Header) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", raw, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s answered %s", raw, res.Status)
+	}
+	return io.ReadAll(res.Body)
+}
+
 // mavenCentral is where the binaries come from: QITS_MAVEN_CENTRAL_URL (the
 // Java steps' variable), else qits-mirror's Maven Central under QITS_DOMAIN.
+// It must be https under qits.$QITS_DOMAIN, the only hosts the credential
+// may go to.
 func mavenCentral() (*url.URL, error) {
+	domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
+	if domain == "" {
+		return nil, errors.New("QITS_DOMAIN is not set: the Postgres binaries come from Maven Central through qits-mirror")
+	}
 	raw := strings.TrimSpace(os.Getenv("QITS_MAVEN_CENTRAL_URL"))
 	if raw == "" {
-		domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
-		if domain == "" {
-			return nil, errors.New("QITS_DOMAIN is not set: the Postgres binaries come from Maven Central through qits-mirror")
-		}
 		raw = "https://mirror.qits." + domain + "/mirror/maven/central"
 	}
 	u, err := url.Parse(strings.TrimRight(raw, "/"))
-	if err != nil || u.Host == "" {
-		return nil, errors.New("QITS_MAVEN_CENTRAL_URL is not an absolute URL")
+	if err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Hostname(), ".qits."+domain) || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("QITS_MAVEN_CENTRAL_URL must be an https address under qits.$QITS_DOMAIN")
 	}
 	return u, nil
 }
 
-// platformHost reports a host the platform credential may go to: https
-// under qits.$QITS_DOMAIN.
-func platformHost(u *url.URL) bool {
-	domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
-	return domain != "" && u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".qits."+domain)
-}
-
-// credential is the Authorization value for upstream: the run's QITS_TOKEN
-// as a bearer, else the netrc entry for its host (what go itself uses for
-// GOPROXY), else none. It is never sent to a host outside the platform.
-func credential(upstream *url.URL) string {
-	if !platformHost(upstream) {
-		return ""
-	}
-	if token := strings.TrimSpace(os.Getenv("QITS_TOKEN")); token != "" {
-		return "Bearer " + token
-	}
-	login, password, ok := netrc(upstream.Hostname())
+// credential is what go itself would send to target: GOAUTH's answer (go
+// help goauth). GOAUTH is a ';'-separated list of netrc, off, or a command;
+// unset, it is netrc. CI's GOAUTH is a command that answers the platform
+// hosts with the run's bearer. "git" entries are not supported and give
+// nothing.
+func credential(target string) (http.Header, error) {
+	setting, ok := os.LookupEnv("GOAUTH")
 	if !ok {
-		return ""
+		setting = "netrc"
 	}
-	req := http.Request{Header: http.Header{}}
-	req.SetBasicAuth(login, password)
-	return req.Header.Get("Authorization")
+	for _, entry := range strings.Split(setting, ";") {
+		words := strings.Fields(entry)
+		if len(words) == 0 {
+			continue
+		}
+		switch words[0] {
+		case "off":
+			return http.Header{}, nil
+		case "netrc":
+			if h := netrcHeader(target); h != nil {
+				return h, nil
+			}
+		case "git":
+		default:
+			out, err := exec.Command(words[0], append(words[1:], target)...).Output()
+			if err != nil {
+				return nil, fmt.Errorf("GOAUTH command %s: %w", words[0], err)
+			}
+			if h := commandHeader(out, target); h != nil {
+				return h, nil
+			}
+		}
+	}
+	return http.Header{}, nil
 }
 
-func netrc(host string) (login, password string, ok bool) {
+// commandHeader reads a GOAUTH command's answer: credential sets of URL
+// lines, a blank line, header lines and a blank line. It returns the headers
+// of the first set with a URL that is a prefix of target.
+func commandHeader(out []byte, target string) http.Header {
+	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+	for i := 0; i < len(lines); {
+		var prefixes []string
+		for ; i < len(lines) && strings.TrimSpace(lines[i]) != ""; i++ {
+			prefixes = append(prefixes, strings.TrimSpace(lines[i]))
+		}
+		i++
+		header := http.Header{}
+		for ; i < len(lines) && strings.TrimSpace(lines[i]) != ""; i++ {
+			if k, v, ok := strings.Cut(lines[i], ":"); ok {
+				header.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+			}
+		}
+		i++
+		for _, p := range prefixes {
+			if urlPrefix(p, target) && len(header) > 0 {
+				return header
+			}
+		}
+	}
+	return nil
+}
+
+func urlPrefix(prefix, target string) bool {
+	p, err1 := url.Parse(prefix)
+	t, err2 := url.Parse(target)
+	if err1 != nil || err2 != nil || p.Scheme != t.Scheme || p.Host != t.Host {
+		return false
+	}
+	pp := strings.TrimSuffix(p.Path, "/")
+	return t.Path == pp || strings.HasPrefix(t.Path, pp+"/")
+}
+
+// netrcHeader is Basic auth from the NETRC file (default ~/.netrc) entry of
+// target's host, or nil.
+func netrcHeader(target string) http.Header {
+	u, err := url.Parse(target)
+	if err != nil {
+		return nil
+	}
 	path := os.Getenv("NETRC")
 	if path == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", "", false
+			return nil
 		}
 		path = filepath.Join(home, ".netrc")
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", "", false
+		return nil
 	}
 	defer f.Close()
 	var words []string
@@ -203,14 +401,20 @@ func netrc(host string) (login, password string, ok bool) {
 	for scan.Scan() {
 		words = append(words, strings.Fields(scan.Text())...)
 	}
+	var login, password string
 	match := false
+	found := func() http.Header {
+		req := http.Request{Header: http.Header{}}
+		req.SetBasicAuth(login, password)
+		return req.Header
+	}
 	for i := 0; i+1 < len(words); i += 2 {
 		switch words[i] {
 		case "machine":
 			if match && login != "" {
-				return login, password, true
+				return found()
 			}
-			match, login, password = words[i+1] == host, "", ""
+			match, login, password = words[i+1] == u.Hostname(), "", ""
 		case "login":
 			if match {
 				login = words[i+1]
@@ -221,52 +425,8 @@ func netrc(host string) (login, password string, ok bool) {
 			}
 		}
 	}
-	return login, password, match && login != ""
-}
-
-// fetcher serves the library's plain GETs from upstream, with the
-// credential. The library sends no credential of its own, and the mirror
-// answers 401 without one.
-type fetcher struct {
-	upstream *url.URL
-	auth     string
-}
-
-var client = &http.Client{
-	Timeout: 5 * time.Minute,
-	// Never carry the credential to another host.
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if req.URL.Host != via[0].URL.Host {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	},
-}
-
-func (f *fetcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/io/zonky/test/postgres/") {
-		http.NotFound(w, r)
-		return
+	if match && login != "" {
+		return found()
 	}
-	target := *f.upstream
-	target.Path = f.upstream.Path + r.URL.Path
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	if f.auth != "" {
-		req.Header.Set("Authorization", f.auth)
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		http.Error(w, "upstream unreachable", http.StatusBadGateway)
-		return
-	}
-	defer res.Body.Close()
-	if res.ContentLength >= 0 {
-		w.Header().Set("Content-Length", fmt.Sprint(res.ContentLength))
-	}
-	w.WriteHeader(res.StatusCode)
-	_, _ = io.Copy(w, res.Body)
+	return nil
 }
