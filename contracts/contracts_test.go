@@ -264,10 +264,8 @@ func runChild(t *testing.T, test string, env ...string) (string, error) {
 	return string(out), err
 }
 
-func TestChildFailingVerifier(t *testing.T) {
-	if os.Getenv(childEnv) == "" {
-		t.Skip("run by TestAFailedInteractionFailsTheTestAndIsReported")
-	}
+// childFailingVerifier is TestAFailedInteractionFailsTheTestAndIsReported's child process.
+func childFailingVerifier(t *testing.T) {
 	VerifyWith(t, Options{
 		Provider:  "qits-x-service",
 		PactDirs:  []string{os.Getenv("CHILD_PACTS")},
@@ -281,9 +279,13 @@ func TestChildFailingVerifier(t *testing.T) {
 }
 
 func TestAFailedInteractionFailsTheTestAndIsReported(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		childFailingVerifier(t)
+		return
+	}
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "pacts", "qits-a-app_qits-x-service.json"), pactA)
-	out, err := runChild(t, "TestChildFailingVerifier",
+	out, err := runChild(t, "TestAFailedInteractionFailsTheTestAndIsReported",
 		"CHILD_PACTS="+filepath.Join(dir, "pacts"), "CHILD_REPORTS="+dir, DeployedPactsDirEnv+"=")
 	if err == nil {
 		t.Fatalf("the test passed with a failing interaction:\n%s", out)
@@ -298,10 +300,8 @@ func TestAFailedInteractionFailsTheTestAndIsReported(t *testing.T) {
 	}
 }
 
-func TestChildNoPacts(t *testing.T) {
-	if os.Getenv(childEnv) == "" {
-		t.Skip("run by TestNoPactSkipsOrFailsWhenRequired")
-	}
+// childNoPacts is TestNoPactSkipsOrFailsWhenRequired's child process.
+func childNoPacts(t *testing.T) {
 	VerifyWith(t, Options{
 		Provider:  "qits-x-service",
 		PactDirs:  []string{os.Getenv("CHILD_PACTS")},
@@ -311,13 +311,17 @@ func TestChildNoPacts(t *testing.T) {
 }
 
 func TestNoPactSkipsOrFailsWhenRequired(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		childNoPacts(t)
+		return
+	}
 	dir := t.TempDir()
 	base := []string{"CHILD_PACTS=" + dir, "CHILD_REPORTS=" + dir, DeployedPactsDirEnv + "="}
-	out, err := runChild(t, "TestChildNoPacts", base...)
+	out, err := runChild(t, "TestNoPactSkipsOrFailsWhenRequired", base...)
 	if err != nil || !strings.Contains(out, "--- SKIP") {
 		t.Fatalf("no pact did not skip: %v\n%s", err, out)
 	}
-	out, err = runChild(t, "TestChildNoPacts", append(base, "CHILD_REQUIRED=true")...)
+	out, err = runChild(t, "TestNoPactSkipsOrFailsWhenRequired", append(base, "CHILD_REQUIRED=true")...)
 	if err == nil || !strings.Contains(out, "no consumer pact against qits-x-service") {
 		t.Fatalf("no pact passed although required: %v\n%s", err, out)
 	}

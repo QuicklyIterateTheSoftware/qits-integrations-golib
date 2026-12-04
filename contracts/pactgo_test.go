@@ -20,10 +20,8 @@ import (
 // provider answers 404 where the pact wants 200). Without the anchored filter
 // the first would also run the second and fail with it.
 
-func TestChildRealVerification(t *testing.T) {
-	if os.Getenv(childEnv) == "" {
-		t.Skip("run by TestRealVerificationWithPactGo")
-	}
+// childRealVerification is TestRealVerificationWithPactGo's child process.
+func childRealVerification(t *testing.T) {
 	var stateSetUp atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/things/1" && stateSetUp.Load() {
@@ -52,8 +50,12 @@ func TestChildRealVerification(t *testing.T) {
 }
 
 func TestRealVerificationWithPactGo(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		childRealVerification(t)
+		return
+	}
 	dir := t.TempDir()
-	out, err := runChild(t, "TestChildRealVerification", "CHILD_REPORTS="+dir, DeployedPactsDirEnv+"=")
+	out, err := runChild(t, "TestRealVerificationWithPactGo", "CHILD_REPORTS="+dir, DeployedPactsDirEnv+"=")
 	if err == nil {
 		t.Fatalf("the verification passed although one interaction does not hold:\n%s", out)
 	}
