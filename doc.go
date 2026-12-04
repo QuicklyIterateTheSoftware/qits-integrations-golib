@@ -1,0 +1,16 @@
+// Package golib is the root of qits-integrations-golib, the glue every Go
+// service on the platform needs. The code is in the sub-packages:
+//
+//	auth       the service's own bearer, and bearer checks with roles
+//	httpx      traceparent and the X-Qits-* headers, in and out
+//	telemetry  OTLP export to qits-observability
+//	trust      the platform CA, and a workload certificate
+//	db         patient postgres connections and Flyway-compatible migrations
+//	health     /q/health/live and /q/health/ready
+//	ids        UUIDv7 ids
+//
+// The module path is qits.<QITS_DOMAIN>/qits-integrations-golib. The go.mod
+// module line is the only place the domain is written: no package imports
+// another package of this module, and every address is built from
+// QITS_DOMAIN at run time. modulepath_test.go keeps it that way.
+package golib

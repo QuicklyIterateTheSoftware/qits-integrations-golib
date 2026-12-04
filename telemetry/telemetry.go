@@ -1,0 +1,177 @@
+// Package telemetry exports traces, metrics and logs over OTLP/HTTP to
+// qits-observability, with the service's own bearer on every export.
+//
+// The endpoint is QITS_TELEMETRY_ENDPOINT, else
+// https://observability.qits.$QITS_DOMAIN/observability/api/otel; each signal
+// goes to <endpoint>/v1/traces, /v1/metrics and /v1/logs, as with
+// qits-telemetry-core. The resource honours OTEL_SERVICE_NAME and
+// OTEL_RESOURCE_ATTRIBUTES.
+//
+// Setup installs the providers globally, sets the W3C propagator and returns a
+// shutdown function that flushes what is buffered. Logs reach the collector
+// through the slog handler that Logger returns.
+package telemetry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/log/global"
+	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+)
+
+// TokenSource gives the bearer for each export. auth.ClientCredentials is one.
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+
+// Options for Setup. The zero value reads everything from the environment.
+type Options struct {
+	// Endpoint is the OTLP base; Endpoint() when empty.
+	Endpoint string
+	// Tokens supplies the bearer. With nil, exports go without one.
+	Tokens TokenSource
+	// Timeout of one export; 10 seconds when zero.
+	Timeout time.Duration
+	// MetricInterval between metric exports; 60 seconds when zero.
+	MetricInterval time.Duration
+	// Client does the export requests; a plain http.Client when nil. Its
+	// transport gets the bearer added.
+	Client *http.Client
+}
+
+// ErrNoEndpoint means neither QITS_TELEMETRY_ENDPOINT nor QITS_DOMAIN is set.
+var ErrNoEndpoint = errors.New("telemetry: no endpoint (QITS_TELEMETRY_ENDPOINT or QITS_DOMAIN)")
+
+// Endpoint returns the OTLP base address from the environment, or "".
+func Endpoint() string {
+	if e := strings.TrimSpace(os.Getenv("QITS_TELEMETRY_ENDPOINT")); e != "" {
+		return strings.TrimRight(e, "/")
+	}
+	if d := strings.TrimSpace(os.Getenv("QITS_DOMAIN")); d != "" {
+		return "https://observability.qits." + d + "/observability/api/otel"
+	}
+	return ""
+}
+
+// Setup starts the exporters and installs them as the global providers. Call
+// the returned function on shutdown. With no endpoint it returns
+// ErrNoEndpoint and a no-op shutdown, and the service runs without export.
+func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) error, err error) {
+	noop := func(context.Context) error { return nil }
+	endpoint := opts.Endpoint
+	if endpoint == "" {
+		endpoint = Endpoint()
+	}
+	if endpoint == "" {
+		return noop, ErrNoEndpoint
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	timeout := opts.Timeout
+	if timeout == 0 {
+		timeout = 10 * time.Second
+	}
+	interval := opts.MetricInterval
+	if interval == 0 {
+		interval = 60 * time.Second
+	}
+
+	client := &http.Client{}
+	if opts.Client != nil {
+		c := *opts.Client
+		client = &c
+	}
+	if opts.Tokens != nil {
+		client.Transport = &bearerTransport{base: client.Transport, tokens: opts.Tokens}
+	}
+
+	res, err := resource.New(ctx,
+		resource.WithFromEnv(), // OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES
+		resource.WithTelemetrySDK(),
+	)
+	if err != nil && res == nil {
+		return noop, fmt.Errorf("telemetry: resource: %w", err)
+	}
+
+	traceExp, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithEndpointURL(endpoint+"/v1/traces"),
+		otlptracehttp.WithHTTPClient(client),
+		otlptracehttp.WithTimeout(timeout))
+	if err != nil {
+		return noop, fmt.Errorf("telemetry: trace exporter: %w", err)
+	}
+	metricExp, err := otlpmetrichttp.New(ctx,
+		otlpmetrichttp.WithEndpointURL(endpoint+"/v1/metrics"),
+		otlpmetrichttp.WithHTTPClient(client),
+		otlpmetrichttp.WithTimeout(timeout))
+	if err != nil {
+		return noop, fmt.Errorf("telemetry: metric exporter: %w", err)
+	}
+	logExp, err := otlploghttp.New(ctx,
+		otlploghttp.WithEndpointURL(endpoint+"/v1/logs"),
+		otlploghttp.WithHTTPClient(client),
+		otlploghttp.WithTimeout(timeout))
+	if err != nil {
+		return noop, fmt.Errorf("telemetry: log exporter: %w", err)
+	}
+
+	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval))))
+	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)))
+
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
+	global.SetLoggerProvider(lp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+
+	return func(ctx context.Context) error {
+		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx), lp.Shutdown(ctx))
+	}, nil
+}
+
+// Logger returns a slog.Logger whose records are exported as OTLP logs
+// through the global logger provider, with the trace and span of the context
+// passed to its *Context methods.
+func Logger(name string) *slog.Logger {
+	return otelslog.NewLogger(name)
+}
+
+// bearerTransport adds the bearer at send time, so a renewed token is used
+// on the next export without rebuilding the exporter.
+type bearerTransport struct {
+	base   http.RoundTripper
+	tokens TokenSource
+}
+
+func (b *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tok, err := b.tokens.Token(r.Context())
+	if err != nil {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, fmt.Errorf("telemetry: no bearer for the export: %w", err)
+	}
+	req := r.Clone(r.Context())
+	req.Header.Set("Authorization", "Bearer "+tok)
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}

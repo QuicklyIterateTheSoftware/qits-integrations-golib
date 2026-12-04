@@ -1,20 +1,186 @@
-# This repository
+# qits-integrations-golib
 
-> Replace this file with a description of what this component is and does.
+Go glue every qits service needs and no service owns. It is the Go side of
+qits-integrations-quarkus-javalib: the same platform contracts, in small,
+std-lib-first packages.
 
-This is a **component repository** of a qits project. It was created blank and attached to its
-project's wrapper repository as a submodule, at `components/<component>/<repository>` — the
-directory says which component it belongs to, and its name tells a reader the role it plays
-(`-service`, `-daemon`, `-frontend`, `-app`, `-cli`, `-oci`, `-javalib`/`-jslib`). The name decides
-nothing: what kind of component it is is stated in `.config/qits/repository.yml`
-(`repository: { archetype: DAEMON }`) or when it is created.
+| Package | What it is | Java counterpart |
+| --- | --- | --- |
+| `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. | quarkus-oidc-client, qits-auth-core |
+| `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
+| `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
+| `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
+| `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, Flyway-compatible migrations. | qits-db-core, Flyway |
+| `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
+| `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 
-The wrapper is the project: a repository that is not one of its `.gitmodules` entries is not part of
-the project, and reconciling the wrapper is what puts a stray one back.
+Pact provider verification (`contracts`, with pact-go) is a later task.
 
-## Files
+Build and test: `go vet ./... && go test ./...` with Go 1.25. A clone of this
+repository alone must build.
 
-- `.config/qits/repository.yml` — this repository's qits configuration: its actions and bootstrap
-  chain. It is read in-container per workspace from your branch's checkout, so editing it is an
-  ordinary commit.
-- `.gitignore` — build output and local state, per language. Add yours as the component grows.
+## Module path
+
+The module path is `qits.<QITS_DOMAIN>/qits-integrations-golib` (owner ruling,
+epic qits-3101). The `module` line in `go.mod` is the only place the domain is
+written:
+
+- no package imports another package of this module, so no import path holds
+  the domain;
+- every address is built at run time from `QITS_DOMAIN` (or an explicit
+  variable);
+- `modulepath_test.go` fails when any other file in the repository contains the
+  domain.
+
+A consumer imports `<module path>/auth`, `<module path>/db` and so on.
+
+**When the domain changes** (out of scope today, filed as an idea): run
+`go mod edit -module qits.<new domain>/qits-integrations-golib` here and
+release. Each consumer then replaces the old path with the new one in its
+imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
+-droprequire` and `-require`).
+
+## Environment
+
+| Variable | Read by | Default |
+| --- | --- | --- |
+| `QITS_DOMAIN` | every address below | none |
+| `QITS_RESOURCE_IDP_URL`, `_CLIENT_ID`, `_CLIENT_SECRET` | `auth.FromEnv`, `auth.NewValidator` | `https://idp.qits.$QITS_DOMAIN/idp` |
+| `QITS_RESOURCE_DB_URL`, `_USERNAME`, `_PASSWORD` | `db.ConfigFromEnv` | none |
+| `QITS_TELEMETRY_ENDPOINT` | `telemetry.Setup` | `https://observability.qits.$QITS_DOMAIN/observability/api/otel` |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | `telemetry`, `httpx` (caller name) | none |
+| `QITS_ENVIRONMENT` | `httpx` (sent as `X-Qits-Environment`) | `platform` |
+| `QITS_TRUST_ANCHORS_URL` | `trust.NewAnchors` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/anchors` |
+| `QITS_TRUST_ANCHORS` | `trust` pools (a PEM bundle handed to a container) | none |
+| `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
+
+## A service, start to finish
+
+```go
+tokens, err := auth.FromEnv()                 // the service's own bearer
+shutdown, err := telemetry.Setup(ctx, telemetry.Options{Tokens: tokens})
+defer shutdown(context.Background())
+
+pool, err := db.OpenFromEnv(ctx)              // waits while postgres starts
+_, err = db.Migrate(ctx, pool, migrationsFS, db.MigrateOptions{})
+
+var probes health.Registry
+probes.AddReadiness("database", pool.Ping)
+
+mux := http.NewServeMux()
+probes.Register(mux)
+validator := auth.NewValidator()
+mux.Handle("GET /api/things", validator.Middleware(auth.RoleAdmin)(thingsHandler))
+
+client := httpx.NewClient(tokens)             // headers + bearer on every call
+http.ListenAndServe(":8080", httpx.Middleware(mux))
+```
+
+In a handler, call other services with `client` and the request's context;
+the trace, the caller, the causation id and the user headers go with it.
+
+## auth
+
+- `ClientCredentials.Token(ctx)` returns a cached token and mints a new one 30 s
+  before its JWT `exp`. `Invalidate()` drops it after a 401. Client id and
+  secret go form-encoded in HTTP Basic, as qits-idp reads them.
+- `Validator` reads `issuer` and `jwks_uri` from
+  `<idp>/.well-known/openid-configuration`, accepts RS256 only, checks the
+  issuer, the `qits-platform` audience and `exp` (30 s leeway), and refetches
+  the keys (at most every 30 s) when a token names an unknown `kid`.
+- `Middleware(roles...)`: 401 without a valid bearer, 403 when none of the
+  roles is in the `groups` claim, 503 when the idp cannot be reached.
+  `qits:system` is admitted to every API (owner ruling, qits-3092). The claims
+  are on the context: `auth.ClaimsFrom(ctx)`.
+
+## httpx
+
+- `Middleware` continues the caller's trace (W3C `traceparent`, always, even
+  without a telemetry setup), opens a SERVER span with `qits.caller`, and puts
+  the headers on the context: `httpx.From(ctx)`. A malformed causation id is
+  dropped, not refused.
+- `Transport` / `NewClient(tokens)` sends `traceparent`, `X-Qits-Caller`
+  (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, and the causation and user
+  headers from the context. It never overwrites a header the request already
+  has. With a token source it sends the bearer and, after a 401, gets a new
+  token and tries once more when the body can be replayed.
+- `WithCausation(ctx, id)` sets the causation id for calls made outside a
+  request, for example while handling an event.
+- The user headers are information only. They never authorize: a service
+  decides on the bearer (qits-543).
+
+## telemetry
+
+`Setup` installs global trace, metric and log providers that export to
+`<endpoint>/v1/traces`, `/v1/metrics` and `/v1/logs`, sets the W3C propagator,
+and returns a shutdown function that flushes. Without an endpoint it returns
+`ErrNoEndpoint` and the service runs without export. `telemetry.Logger(name)`
+is a `*slog.Logger` whose records are exported as OTLP logs.
+
+## trust
+
+- `NewAnchors(url, tokens)`: `Poll` fetches with `Accept: application/x-pem-file`,
+  the bearer and `If-None-Match`, accepts a bundle only when every certificate
+  is a CA, keeps the old bundle on any failure, and retries once with a new
+  bearer after a 401. `Run` polls every 10 min (every 30 s until the first
+  bundle) and logs one warning per run of failures.
+- `Pool()` is the system roots plus the anchors plus `QITS_TRUST_ANCHORS`.
+  Build a new transport from it when the anchors change.
+- `Workload` keeps a workload certificate: an EC P-256 key made in the process,
+  a CSR with an empty subject sent to qits-certificates with the bearer, renewal
+  at two thirds of its life. `GetClientCertificate` fits `tls.Config`.
+
+## db
+
+- `ConnString` turns `jdbc:postgresql://host:port/db?…` plus user and password
+  into a pgx connection string. It maps `sslmode`, `ssl=true`, `currentSchema`,
+  `ApplicationName`, `connectTimeout` and the `ssl*` files, and refuses any
+  other parameter rather than dropping it.
+- `Pool` embeds `*pgxpool.Pool`. Its `Acquire`, `Exec`, `Query`, `QueryRow`,
+  `Begin`, `BeginTx` and `Ping` wait while a connection cannot be made: SQLState
+  class `08`, `57P03` (starting up), or a refused or dropped connection, for up
+  to 14 s, every 250 ms. The wait happens before any statement is sent, so it
+  is safe for writes. A wrong password (`28P01`) fails at once.
+- `Retry(ctx, fn)` repeats a block of work whose connection died mid-flight,
+  for up to 15 s. `fn` must be safe to run twice.
+- `Migrate(ctx, pool, fsys, opts)` applies `V<version>__<description>.sql` files
+  in version order, each in one transaction with its history row, under a
+  postgres advisory lock. The history table is Flyway's own
+  (`flyway_schema_history`, same columns, same CRC32 checksum), so a Go service
+  can take over a database a Java service migrated, and Flyway accepts what
+  this wrote; both directions were checked against Flyway 11.7.2. It refuses a
+  changed script, a recorded failure, and a new script older than the newest
+  applied one. Repeatable (`R__`) and undo scripts, placeholders and
+  non-transactional scripts are not supported.
+
+The postgres tests run only with `QITS_TEST_DATABASE_URL` set, for example:
+
+```sh
+docker run -d --rm --name pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+QITS_TEST_DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/postgres?sslmode=disable' go test ./db/
+```
+
+## health
+
+`Registry.AddLiveness` / `AddReadiness` take `func(ctx) error`. Each probe runs
+its checks in parallel with a 5 s timeout each and answers SmallRye's body
+(`{"status":"UP","checks":[…]}`), 200 when all are UP and 503 otherwise. Keep
+liveness checks local: a database that is down is a reason not to take
+traffic, not a reason to restart.
+
+## ids
+
+`ids.New()` returns an RFC 9562 version 7 UUID: the creation millisecond, a
+12-bit counter within the millisecond, 62 random bits. Ids from one process
+sort in the order they were made, as UUIDs and as strings. `ids.Parse` reads
+any version.
+
+## Release
+
+`.config/qits/release.yml` names the `go-library` recipe, which this repository
+carries in `.config/qits/release-archetypes/go-library.yml` until qits-ci
+packages it (qits-3112). It is QA only: `go vet`, then `gotestsum` with JUnit to
+`.qits-reports/go-unit.xml` and coverage to `.qits-reports/go-cover.out`.
+Publishing waits for `qits artifacts publish go --if-changed` (qits-3108,
+qits-3109). Go versions are the calver mapped to `v0.YYYYMMDD.HMMSS`
+(`2026.1204.81632` → `v0.20261204.81632`).

@@ -1,0 +1,49 @@
+# AGENTS.md: qits-integrations-golib
+
+The Go platform library. Read README.md for what each package does; this file
+is the rules for changing it.
+
+## Build
+
+    go vet ./... && go test ./...
+
+Go 1.25 (the ci-slot image's version). `go.mod` says `go 1.25.0`: do not raise
+it, and do not take a dependency version that needs a newer Go. The newest
+OpenTelemetry (1.48) already needs Go 1.26, which is why otel is at 1.46.
+
+The postgres tests in `db/` skip without `QITS_TEST_DATABASE_URL`; README.md
+says how to run them. Run them after any change to `db/`.
+
+## Rules (the traps are load-bearing)
+
+- **The domain is written once.** The module path is
+  `qits.<QITS_DOMAIN>/qits-integrations-golib`, and the `module` line is the only
+  place the domain appears. So a package never imports another package of this
+  module (use a small interface instead, as `httpx.TokenSource`,
+  `telemetry.TokenSource` and `trust.TokenSource` do), tests are in-package,
+  and addresses are built from `QITS_DOMAIN` at run time. `modulepath_test.go`
+  fails on any other occurrence, docs included.
+- **Std lib first.** Third-party only where it earns its place: pgx, otel-go,
+  golang-jwt. Dependency bumps move internal modules only, never third-party
+  ones (owner ruling); a third-party upgrade is a deliberate, separate change.
+- **Behaviour follows the Java libraries**, not their structure:
+  qits-integrations-quarkus-javalib (auth, http, environment, telemetry, trust,
+  db, id cores) and qits-eventstream-javalib's causation header. When a
+  contract there changes, change it here too.
+- **The X-Qits-User headers never authorize.** Decide on the bearer.
+- **`qits:system` passes every role check** (owner ruling, qits-3092).
+- **Patience is only for "not there yet".** `db.Retryable` admits SQLState
+  class 08, 57P03 and connection failures. Widening it makes a wrong password
+  or a bad query hang for 14 s.
+- **The migrator stays Flyway-compatible**: Flyway's table, columns and CRC32
+  checksum (`db.Checksum`; `TestChecksumMatchesFlyway` holds values computed
+  with Flyway 11.7.2). Never edit an applied migration; add a new V file.
+- **`traceparent` passes through without telemetry.** `httpx` uses its own W3C
+  propagator, not otel's global one, which is a no-op until `telemetry.Setup`.
+
+## Release
+
+QA only for now: `.config/qits/release-archetypes/go-library.yml` (vet,
+gotestsum JUnit to `.qits-reports/go-*.xml`, coverprofile to
+`.qits-reports/go-cover.out`). Publishing comes with qits-3108/qits-3109; the
+packaged recipe with qits-3112.
