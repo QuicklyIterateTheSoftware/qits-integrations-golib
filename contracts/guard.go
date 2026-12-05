@@ -53,9 +53,9 @@ var Libraries = []Library{
 		Provider: "qits-idp-service", Operations: []string{"getOpenIdConfiguration", "getJwks"}},
 	{Name: "eventstream.New", Import: "qits-eventstream-golib", Idents: []string{"New"},
 		Provider: "qits-events-service", Operations: []string{"publishEvent"}},
-	// A durable listener's catch-up reads qits-events; that kit is still to come.
+	// A durable listener's catch-up reads qits-events: EventsPact with EventsCalls.Listeners.
 	{Name: "eventstream.Listener", Import: "qits-eventstream-golib", Idents: []string{"Listener"},
-		Provider: "qits-events-service"},
+		Provider: "qits-events-service", Operations: []string{"listEvents"}},
 	{Name: "trust.IssueWorkload", Import: "qits-integrations-golib/trust", Idents: []string{"IssueWorkload"},
 		Provider: "qits-certificates-service"},
 	{Name: "trust.NewAnchors", Import: "qits-integrations-golib/trust", Idents: []string{"NewAnchors", "Anchors"},
@@ -80,6 +80,10 @@ var httpCalls = map[string]bool{
 //     Client must name it, and every row's Client must name a call site;
 //   - a use of a Library entry point needs a pact with its Provider holding
 //     its Operations;
+//   - every eventstream.Listener literal in the code needs its ConsumerID in
+//     some pact's Listeners (EventsPact with EventsCalls.Listeners), and every
+//     listener a pact names must be in the code, as the Java guard holds the
+//     listener classes to the pact;
 //   - every pact's provider must be declared under contracts.pacts in
 //     .config/qits/release.yml, or the release would not publish it.
 //
@@ -134,6 +138,7 @@ func Guard(t *testing.T, opts GuardOptions) {
 			}
 		}
 	}
+	guardListeners(t, root, opts.Pacts)
 	d, err := ReadDeclaration(root)
 	if err != nil {
 		t.Fatal(err)
@@ -149,12 +154,59 @@ func Guard(t *testing.T, opts GuardOptions) {
 	}
 }
 
+// guardListeners fails on a durable listener in the code with no catch-up
+// rows, and on a listener a pact names that the code does not declare.
+func guardListeners(t *testing.T, root string, pacts []ConsumerPact) {
+	t.Helper()
+	sites, err := ScanListeners(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pacted := map[string]bool{}
+	for _, p := range pacts {
+		for _, id := range p.Listeners {
+			pacted[id] = true
+		}
+	}
+	inCode := map[string]bool{}
+	readAll := true
+	for _, s := range sites {
+		if s.Problem != "" {
+			readAll = false
+			t.Errorf("contracts: %s declares an eventstream.Listener, and the guard cannot read its ConsumerID: %s", s.Where, s.Problem)
+			continue
+		}
+		inCode[s.ConsumerID] = true
+		if !pacted[s.ConsumerID] {
+			t.Errorf("contracts: %s declares the durable listener %s, and no pact holds its catch-up reads; pass it in EventsCalls.Listeners", s.Where, s.ConsumerID)
+		}
+	}
+	if !readAll {
+		return
+	}
+	for _, id := range sortedKeys(pacted) {
+		if !inCode[id] {
+			t.Errorf("contracts: a pact holds the catch-up reads of the listener %s, which the code does not declare", id)
+		}
+	}
+}
+
 // ScanCalls reads the repository's non-test Go code and returns its call
 // sites (name → what it calls) and its library uses (library name → where).
 func ScanCalls(root string) (sites map[string]string, uses map[string]string, err error) {
 	sites, uses = map[string]string{}, map[string]string{}
+	err = walkGoFiles(root, func(f *ast.File, dir string, fset *token.FileSet) {
+		scanFile(f, dir, sites, uses, fset)
+	})
+	return sites, uses, err
+}
+
+// walkGoFiles parses every non-test Go file of the repository (not testdata,
+// vendor, hidden directories or nested modules) and hands it to fn with its
+// package directory, relative to root.
+func walkGoFiles(root string, fn func(f *ast.File, dir string, fset *token.FileSet)) error {
 	fset := token.NewFileSet()
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -178,10 +230,9 @@ func ScanCalls(root string) (sites map[string]string, uses map[string]string, er
 			return fmt.Errorf("contracts: parsing %s: %w", path, err)
 		}
 		rel, _ := filepath.Rel(root, filepath.Dir(path))
-		scanFile(f, filepath.ToSlash(rel), sites, uses, fset)
+		fn(f, filepath.ToSlash(rel), fset)
 		return nil
 	})
-	return sites, uses, err
 }
 
 func scanFile(f *ast.File, dir string, sites, uses map[string]string, fset *token.FileSet) {
