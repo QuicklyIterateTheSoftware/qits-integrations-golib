@@ -18,7 +18,8 @@ const tracerName = "qits-integrations-golib/httpx"
 var propagator = propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 
 // Middleware reads the platform headers into the request context and opens a
-// SERVER span that continues the caller's trace. Without a telemetry setup
+// SERVER span that continues the caller's trace. It also records the HTTP
+// server metrics (metrics.go), with the route of the ServeMux it wraps. Without a telemetry setup
 // the span is a no-op, and the caller's traceparent still reaches outgoing
 // calls unchanged.
 func Middleware(next http.Handler) http.Handler {
@@ -53,9 +54,18 @@ func Middleware(next http.Handler) http.Handler {
 			trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))
 		defer span.End()
 
+		done := serverStart(ctx, r)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r.WithContext(With(ctx, in)))
+		inner := r.WithContext(With(ctx, in))
+		next.ServeHTTP(rec, inner)
 
+		// A ServeMux inside sets the pattern on the request it was given.
+		route := inner.Pattern
+		if r.Pattern == "" && route != "" {
+			span.SetName(route)
+			span.SetAttributes(attribute.String("http.route", route))
+		}
+		done(route, rec.status)
 		span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
 		if rec.status >= 500 {
 			span.SetStatus(codes.Error, http.StatusText(rec.status))

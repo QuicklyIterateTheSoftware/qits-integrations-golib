@@ -10,6 +10,11 @@
 // Setup installs the providers globally, sets the W3C propagator and returns a
 // shutdown function that flushes what is buffered. Logs reach the collector
 // through the slog handler that Logger returns.
+//
+// Setup also starts the metrics every service exports, as Quarkus does for
+// the Java services: the Go runtime, the process, the container's cgroup v2
+// (so child processes count) and the SDK's own otel.sdk.* metrics. metrics.go
+// and host_linux.go list the names.
 package telemetry
 
 import (
@@ -23,6 +28,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
@@ -115,6 +121,8 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		return noop, fmt.Errorf("telemetry: resource: %w", err)
 	}
 
+	enableSDKObservability()
+
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(endpoint+"/v1/traces"),
 		otlptracehttp.WithHTTPClient(client),
@@ -137,13 +145,19 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		return noop, fmt.Errorf("telemetry: log exporter: %w", err)
 	}
 
-	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval))))
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
+			sdkmetric.WithProducer(runtime.NewProducer()))))
+	if err := startMetrics(mp); err != nil {
+		return noop, errors.Join(err, mp.Shutdown(ctx))
+	}
+	// The meter provider is global before the trace and log providers are
+	// built, so their own otel.sdk.* instruments land on it.
+	otel.SetMeterProvider(mp)
+	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
 	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)))
 
 	otel.SetTracerProvider(tp)
-	otel.SetMeterProvider(mp)
 	global.SetLoggerProvider(lp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 

@@ -67,6 +67,14 @@ skips because of its environment: a test runs or fails (owner ruling).
   interaction alone, filtered by `^<quoted description>$`, and writes
   `go-<provider>.json` in Pact-JVM's report shape. Keep that shape in step with
   PactGoVerificationReportParser in qits-platform-access-monorepo.
+- **Every service gets its metrics from `telemetry.Setup` and `httpx`**, with
+  no call of its own (runtime, process, container cgroup v2, `otel.sdk.*`,
+  HTTP server and client). Names follow the semantic conventions where they
+  have one; README.md lists them. Keep `metrics_test.go` decoding a real
+  OTLP export, so a renamed or lost series fails the build. The SDK's own
+  metrics bind to the global meter provider when a provider or exporter is
+  built, so `Setup` makes the meter provider global before the trace and log
+  providers.
 - **`traceparent` passes through without telemetry.** `httpx` uses its own W3C
   propagator, not otel's global one, which is a no-op until `telemetry.Setup`.
 

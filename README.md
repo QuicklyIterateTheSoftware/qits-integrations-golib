@@ -120,6 +120,13 @@ the trace, the caller, the causation id and the user headers go with it.
   through the allowlist; never add an outside host to it. `telemetry` and
   `trust` apply the same rule (`Options.AllowedHosts`, `Anchors.AllowedHosts`,
   `Workload.AllowedHosts`).
+- **HTTP metrics.** `Middleware` records `http.server.request.duration`
+  (seconds; its count is the request count) by `http.request.method`,
+  `http.route` (the pattern of the `ServeMux` it wraps), `http.response.status_code`,
+  `url.scheme` and `error.type` (5xx), and `http.server.active_requests`.
+  `Transport` records `http.client.request.duration` by method,
+  `server.address`, `server.port`, status and `error.type`. They go to the
+  global meter provider, so they export once `telemetry.Setup` has run.
 - `WithCausation(ctx, id)` sets the causation id for calls made outside a
   request, for example while handling an event.
 - The user headers are information only. They never authorize: a service
@@ -132,6 +139,23 @@ the trace, the caller, the causation id and the user headers go with it.
 and returns a shutdown function that flushes. Without an endpoint it returns
 `ErrNoEndpoint` and the service runs without export. `telemetry.Logger(name)`
 is a `*slog.Logger` whose records are exported as OTLP logs.
+
+`Setup` also starts the metrics every service exports, the Go counterpart of
+the JVM metrics Quarkus exports. Nothing to call or configure:
+
+| Series | From |
+|---|---|
+| `go.memory.used`, `go.memory.limit` (only with `GOMEMLIMIT`), `go.memory.allocated`, `go.memory.allocations`, `go.memory.gc.goal`, `go.goroutine.count`, `go.processor.limit`, `go.config.gogc`, `go.schedule.duration` | `contrib/instrumentation/runtime` |
+| `go.gc.cycles`, `go.gc.cpu.time` | `runtime/metrics` |
+| `process.cpu.time` (by `cpu.mode`), `process.memory.usage` (resident), `process.memory.virtual` | getrusage, `/proc/self/statm` |
+| `container.memory.usage` (`memory.current`), `container.memory.peak`, `container.memory.limit` (`memory.max`, unless `max`), `container.memory.anon`, `container.memory.file` (`memory.stat`), `container.memory.events` (by `event`: `max`, `oom`, `oom_kill`), `container.cpu.time` (by `cpu.mode`) | the container's cgroup v2 |
+| `otel.sdk.*` | the SDK's own metrics: `Setup` sets `OTEL_GO_X_OBSERVABILITY=true` unless it or `OTEL_GO_X_SELF_OBSERVABILITY` is set, so `false` turns them off |
+
+The `container.*` series cover the whole cgroup, so child processes (git in
+qits-githost-goservice) count; the `go.*` and `process.*` series do not. Use
+`container.memory.usage` to compare a Go service with a Java service's
+`jvm.memory.used`. Without cgroup v2 (or outside Linux) the `container.*` and
+`process.*` series are absent.
 
 ## trust
 

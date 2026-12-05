@@ -76,12 +76,14 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
+	start := time.Now()
 	res, err := t.base().RoundTrip(req)
 	if err == nil && res.StatusCode == http.StatusUnauthorized && sentBearer {
 		if retry, ok := t.retryWithNewToken(ctx, r, res); ok {
 			res, err = retry()
 		}
 	}
+	clientDone(ctx, req, start, res, err)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
