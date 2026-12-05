@@ -344,7 +344,19 @@ the package from one test package; it keeps no contract logic of its own.
   rewritten in place, as in the Java kit. `IdpPact` and `EventsPact` are the
   kits of the calls `auth` and qits-eventstream-golib make for a service; their
   probes (`auth.PactDiscover`, `auth.PactJWKS`, `auth.PactMint`,
-  `eventstream.PactPublish`) run the libraries' real request code.
+  `eventstream.PactPublish`, `eventstream.PactNewest`, `eventstream.PactAfter`)
+  run the libraries' real request code. A service that listens for events also
+  passes its durable listeners, so `EventsPact` holds their catch-up reads as
+  the Java kit does: per listener the newest-event read it starts at (unless it
+  replays from the epoch) and the first page, both `listEvents`:
+
+  ```go
+  contracts.EventsPact(t, contracts.EventsCalls{
+  	Publish: eventstream.PactPublish, Body: eventstream.PactEventBody,
+  	Newest: eventstream.PactNewest, After: eventstream.PactAfter, PageSize: eventstream.PactPageSize,
+  	Listeners: []contracts.CatchUpListener{{ConsumerID: "my-consumer", Names: []string{"BuildSuccessful"}}},
+  })
+  ```
 - **Call guard (`Guard`).** Reads the repository's non-test Go files. A function
   that builds a request with `net/http` is a call site
   (`<package dir>.<Func>` or `<package dir>.<Type>.<Method>`) and needs a row

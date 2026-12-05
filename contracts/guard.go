@@ -53,9 +53,9 @@ var Libraries = []Library{
 		Provider: "qits-idp-service", Operations: []string{"getOpenIdConfiguration", "getJwks"}},
 	{Name: "eventstream.New", Import: "qits-eventstream-golib", Idents: []string{"New"},
 		Provider: "qits-events-service", Operations: []string{"publishEvent"}},
-	// A durable listener's catch-up reads qits-events; that kit is still to come.
+	// A durable listener's catch-up reads qits-events: EventsPact with EventsCalls.Listeners.
 	{Name: "eventstream.Listener", Import: "qits-eventstream-golib", Idents: []string{"Listener"},
-		Provider: "qits-events-service"},
+		Provider: "qits-events-service", Operations: []string{"listEvents"}},
 	{Name: "trust.IssueWorkload", Import: "qits-integrations-golib/trust", Idents: []string{"IssueWorkload"},
 		Provider: "qits-certificates-service"},
 	{Name: "trust.NewAnchors", Import: "qits-integrations-golib/trust", Idents: []string{"NewAnchors", "Anchors"},
