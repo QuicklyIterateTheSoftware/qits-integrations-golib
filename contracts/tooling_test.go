@@ -59,6 +59,20 @@ func TestReadDeclaration(t *testing.T) {
 	}
 }
 
+// The providers' golden masters the kits are built from here: copies of the
+// states the kits read, laid out as the golden-masters modules lay them out.
+var (
+	idpMasters    = os.DirFS(must(filepath.Abs("testdata/golden-masters/qits-idp")))
+	eventsMasters = os.DirFS(must(filepath.Abs("testdata/golden-masters/qits-events")))
+)
+
+func must(s string, err error) string {
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 // The calls the kits are run with here: plain requests that ask what auth
 // and eventstream ask. The libraries' own probes are tested where they live.
 var fakeIdpCalls = IdpCalls{
@@ -120,7 +134,7 @@ func send(c *http.Client, req *http.Request, want int) error {
 func TestKitsWriteThePactsAndThenHoldThem(t *testing.T) {
 	root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
 	t.Setenv(UpdateEnv, "true")
-	idp, events := IdpPact(t, fakeIdpCalls), EventsPact(t, fakeEventsCalls)
+	idp, events := IdpPact(t, idpMasters, fakeIdpCalls), EventsPact(t, eventsMasters, fakeEventsCalls)
 	idp.Run(t)
 	events.Run(t)
 	if t.Failed() {
@@ -168,8 +182,8 @@ func TestKitsWriteThePactsAndThenHoldThem(t *testing.T) {
 	// Without the update the committed files are current, and a new library
 	// version alone rewrites the file in place.
 	t.Setenv(UpdateEnv, "")
-	IdpPact(t, fakeIdpCalls).Run(t)
-	moved := IdpPact(t, fakeIdpCalls)
+	IdpPact(t, idpMasters, fakeIdpCalls).Run(t)
+	moved := IdpPact(t, idpMasters, fakeIdpCalls)
 	moved.Via.Version = "v0.20261205.1"
 	moved.Run(t)
 	if raw, _ := os.ReadFile(file); !strings.Contains(string(raw), `"version": "v0.20261205.1"`) {
@@ -182,7 +196,7 @@ func childStalePact(t *testing.T) {
 		ReleaseConfig: declaredRelease,
 		PactsDir + "/qits-demo-service_qits-eventstream-golib_qits-events-service.json": "{}\n",
 	})
-	EventsPact(t, fakeEventsCalls).Run(t)
+	EventsPact(t, eventsMasters, fakeEventsCalls).Run(t)
 }
 
 func TestAStalePactFails(t *testing.T) {
@@ -247,10 +261,10 @@ func childGuard(t *testing.T) {
 		"internal/client/client.go": clientCode,
 	})
 	rows := []Row{{OperationID: "listThings", Client: "internal/client.Client.Gone"}}
-	pacts := []ConsumerPact{IdpPact(t, fakeIdpCalls), {Consumer: "qits-demo-service", Provider: "qits-thing-service", Rows: rows}}
+	pacts := []ConsumerPact{IdpPact(t, idpMasters, fakeIdpCalls), {Consumer: "qits-demo-service", Provider: "qits-thing-service", Rows: rows}}
 	if os.Getenv("CHILD_PASS") != "" {
 		write(t, ReleaseConfig, declaredRelease+"    qits-thing-service: { packages: [maven] }\n")
-		pacts = append(pacts, EventsPact(t, fakeEventsCalls))
+		pacts = append(pacts, EventsPact(t, eventsMasters, fakeEventsCalls))
 		pacts[1].Rows[0].Client = "internal/client.Client.Thing"
 	}
 	Guard(t, GuardOptions{Pacts: pacts})

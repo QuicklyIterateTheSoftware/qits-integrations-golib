@@ -1,0 +1,184 @@
+{
+  "formatVersion": 1,
+  "provider": "qits-events",
+  "states": [
+    {
+      "name": "an event with the given id",
+      "slug": "an-event-with-the-given-id",
+      "params": {
+        "eventId": "00000000-0000-4000-8000-000000000001"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "deleteEvent",
+          "method": "DELETE",
+          "path": "/events/api/events/{eventId}",
+          "status": 200,
+          "file": "an-event-with-the-given-id/deleteEvent.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        },
+        {
+          "operationId": "getEvent",
+          "method": "GET",
+          "path": "/events/api/events/{eventId}",
+          "status": 200,
+          "file": "an-event-with-the-given-id/getEvent.json",
+          "frozen": {
+            "ids": [
+              "$.event.id"
+            ],
+            "instants": [
+              "$.event.occurredAt",
+              "$.event.createdAt",
+              "$.event.updatedAt"
+            ],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        },
+        {
+          "operationId": "publishEvent",
+          "method": "PUT",
+          "path": "/events/api/events/{eventId}",
+          "body": {
+            "name": "DeploymentActive",
+            "occurredAt": "2026-01-01T00:00:00Z",
+            "payload": "{\"application\":\"qits-eventstream-pact\"}",
+            "description": null,
+            "parentId": null,
+            "environment": null,
+            "publisher": "eu.wohlben.qits:qits-deployments-service"
+          },
+          "status": 400,
+          "file": "an-event-with-the-given-id/publishEvent.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [
+              "$.message"
+            ],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "no event with the given id",
+      "slug": "no-event-with-the-given-id",
+      "params": {
+        "eventId": "00000000-0000-4000-8000-000000000001"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "getEvent",
+          "method": "GET",
+          "path": "/events/api/events/{eventId}",
+          "status": 404,
+          "file": "no-event-with-the-given-id/getEvent.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [
+              "$.message"
+            ],
+            "listFilteredTo": null
+          }
+        },
+        {
+          "operationId": "publishEvent",
+          "method": "PUT",
+          "path": "/events/api/events/{eventId}",
+          "body": {
+            "name": "DeploymentActive",
+            "occurredAt": "2026-01-01T00:00:00Z",
+            "payload": "{\"application\":\"qits-eventstream-pact\"}",
+            "description": null,
+            "parentId": null,
+            "environment": null,
+            "publisher": "eu.wohlben.qits:qits-deployments-service"
+          },
+          "status": 201,
+          "file": "no-event-with-the-given-id/publishEvent.json",
+          "frozen": {
+            "ids": [
+              "$.event.id"
+            ],
+            "instants": [
+              "$.event.occurredAt",
+              "$.event.createdAt",
+              "$.event.updatedAt"
+            ],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "a few recent events",
+      "slug": "a-few-recent-events",
+      "params": {
+        "deploymentEventId": "00000000-0000-4000-8000-000000000001",
+        "requestEventId": "00000000-0000-4000-8000-000000000002",
+        "ticketEventId": "00000000-0000-4000-8000-000000000003"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "listEvents",
+          "method": "GET",
+          "path": "/events/api/events",
+          "query": {
+            "limit": "20"
+          },
+          "status": 200,
+          "file": "a-few-recent-events/listEvents.json",
+          "frozen": {
+            "ids": [
+              "$.events[*].id",
+              "$.events[*].parentId"
+            ],
+            "instants": [
+              "$.events[*].occurredAt",
+              "$.events[*].createdAt",
+              "$.events[*].updatedAt"
+            ],
+            "strings": [],
+            "listFilteredTo": "$.events"
+          }
+        }
+      ]
+    },
+    {
+      "name": "no events",
+      "slug": "no-events",
+      "params": {},
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "listEvents",
+          "method": "GET",
+          "path": "/events/api/events",
+          "query": {
+            "limit": "20"
+          },
+          "status": 200,
+          "file": "no-events/listEvents.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": "$.events"
+          }
+        }
+      ]
+    }
+  ]
+}

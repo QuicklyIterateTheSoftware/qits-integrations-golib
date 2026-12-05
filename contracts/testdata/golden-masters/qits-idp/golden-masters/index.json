@@ -1,0 +1,74 @@
+{
+  "formatVersion": 1,
+  "provider": "qits-idp",
+  "states": [
+    {
+      "name": "a published signing key",
+      "slug": "a-published-signing-key",
+      "params": {
+        "kid": "contract-signing-key"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "getJwks",
+          "method": "GET",
+          "path": "/idp/jwks",
+          "status": 200,
+          "file": "a-published-signing-key/getJwks.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": "$.keys"
+          }
+        },
+        {
+          "operationId": "getOpenIdConfiguration",
+          "method": "GET",
+          "path": "/idp/.well-known/openid-configuration",
+          "status": 200,
+          "file": "a-published-signing-key/getOpenIdConfiguration.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "a service client calling its peers",
+      "slug": "a-service-client-calling-its-peers",
+      "params": {
+        "audience": "qits-platform",
+        "authorization": "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==",
+        "callerClientId": "test-broad"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "issueToken",
+          "method": "POST",
+          "path": "/idp/token",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/x-www-form-urlencoded",
+          "body": "grant_type=client_credentials&audience={audience}",
+          "status": 200,
+          "file": "a-service-client-calling-its-peers/issueToken.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [
+              "$.access_token"
+            ],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    }
+  ]
+}

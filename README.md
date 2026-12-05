@@ -275,7 +275,7 @@ the package from one test package; it keeps no contract logic of its own.
    contracts:
      application: <application>              # names the golden-master packages
      provider: <repository>                   # only for a provider: the name its consumers pact against
-     golden-masters: { from: golden-masters/, packages: [maven, npm] }
+     golden-masters: { from: golden-masters/, packages: [maven, npm, go] }
      pacts:
        qits-idp-service: { packages: [maven] }    # one entry per provider this service calls
        qits-events-service: { packages: [maven] }
@@ -286,8 +286,10 @@ the package from one test package; it keeps no contract logic of its own.
    publishes, so a Java provider verifies it as it verifies any consumer (it
    pins the package in its pom). Golden masters become
    `eu.wohlben.qits:<application>-golden-masters` and
-   `@qits/<application without qits->-golden-masters`. Each is published only
-   when its content changed.
+   `@qits/<application without qits->-golden-masters` and, with `go`, the Go
+   module `qits.<QITS_DOMAIN>/<application>-golden-masters` (package
+   `goldenmasters`, the tree as `FS`), which Go consumers build their pacts
+   from. Each is published only when its content changed.
 2. Serve the OpenAPI document at `<prefix>/q/openapi`: embed
    `docs/openapi.yml` and register `apidocs.Handler(doc)` on the health mux.
 3. Register the routes on an interface (`Handle`, `HandleFunc`), so the OpenAPI
@@ -305,11 +307,13 @@ the package from one test package; it keeps no contract logic of its own.
    func TestOpenAPI(t *testing.T) {
    	contracts.CheckOpenAPI(t, contracts.OpenAPIOptions{Register: registerRoutes})
    }
+   // idpgm "qits.<QITS_DOMAIN>/qits-idp-golden-masters", eventsgm "qits.<QITS_DOMAIN>/qits-events-golden-masters"
    func ownPacts(t *testing.T) []contracts.ConsumerPact {
    	return []contracts.ConsumerPact{
-   		contracts.IdpPact(t, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
-   		contracts.EventsPact(t, contracts.EventsCalls{Publish: eventstream.PactPublish, Body: eventstream.PactEventBody}),
-   		// and a ConsumerPact of the service's own for each client it has
+   		contracts.IdpPact(t, idpgm.FS, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
+   		contracts.EventsPact(t, eventsgm.FS, contracts.EventsCalls{Publish: eventstream.PactPublish, Body: eventstream.PactEventBody}),
+   		// and, for each client of its own, a pact built from that provider's golden masters:
+   		// contracts.MustReadGoldenMasters(t, othergm.FS, "qits-other-service").Pact(t, "<this repository>", nil, rows...)
    	}
    }
    func TestOwnPacts(t *testing.T) { for _, p := range ownPacts(t) { p.Run(t) } }
@@ -344,7 +348,21 @@ the package from one test package; it keeps no contract logic of its own.
   server of its own; the pact gets the `qits-call`, `qits-trigger` and, for a
   library's call, `qits-via` references the platform reads. The normalised pact
   is compared with `pacts/<file>`; a difference only in the library version is
-  rewritten in place, as in the Java kit. `IdpPact` and `EventsPact` are the
+  rewritten in place, as in the Java kit.
+- **Pacts from golden masters (`GoldenMasters`, `GoldenRow`).** As in Java
+  (qits-pact-consumer), a consumer builds its rows from the provider's golden
+  masters instead of writing requests and answers by hand. It requires the
+  provider's golden-masters Go module (the dependency bumps move it) and reads
+  it with `ReadGoldenMasters(<module>.FS, "<provider repository>")`. A
+  `GoldenRow` names the trigger, the state, the operationId, the body paths the
+  consumer reads (`Consumes`, `keys[].kid`), the leaves bound by value
+  (`Exact`), extra request headers (`{param}` is a provider-state expression)
+  and the response headers it reads. The request, its params, the status and
+  the matchers come from the recording: `frozen.ids` a UUID regex,
+  `frozen.instants` an ISO-8601 regex, other leaves by type, an array its
+  recorded length (`listFilteredTo`: a minimum). A library whose request is
+  its own sets `Body`. A missing recording fails, naming the state it needs.
+  `IdpPact` and `EventsPact` are the
   kits of the calls `auth` and qits-eventstream-golib make for a service; their
   probes (`auth.PactDiscover`, `auth.PactJWKS`, `auth.PactMint`,
   `eventstream.PactPublish`, `eventstream.PactNewest`, `eventstream.PactAfter`)

@@ -2,23 +2,25 @@ package contracts
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
-
-	"github.com/pact-foundation/pact-go/v2/consumer"
-	"github.com/pact-foundation/pact-go/v2/matchers"
 )
 
 // The kits: the pacts of the calls the platform's Go libraries make on a
 // service's behalf. A service runs them in one test, and Guard holds its use
-// of each library to them. The provider states and their params are the ones
-// the providers record in their golden masters (qits-idp, qits-events); the
-// Java githost's pacts make the same calls.
+// of each library to them. Each kit is built from the provider's golden
+// masters (qits-3182), as the Java kits are: the service requires the
+// provider's golden-masters module (qits.<QITS_DOMAIN>/qits-idp-golden-masters,
+// qits.<QITS_DOMAIN>/qits-events-golden-masters) and passes its FS, so the
+// states, the params, the requests and the answers are the provider's own
+// recordings, and a dependency bump of the module is what moves them.
 
 // IdpCalls are qits-integrations-golib auth's calls to qits-idp. Pass
 // auth.PactDiscover, auth.PactJWKS and auth.PactMint.
@@ -28,86 +30,56 @@ type IdpCalls struct {
 	Mint     func(ctx context.Context, client *http.Client, tokenURL, clientID, clientSecret string) error
 }
 
-// The provider-state values of qits-idp's golden masters.
-const (
-	idpKid           = "contract-signing-key"
-	idpClientID      = "test-broad"
-	idpClientSecret  = "test-broad-secret"
-	idpAuthorization = "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA=="
-)
-
-// IdpPact is the pact of auth's calls: the discovery document and the
+// IdpPact is the pact of auth's calls, built from qits-idp's golden masters
+// (masters: the FS of qits-idp-golden-masters): the discovery document and the
 // signing keys a Validator reads for the first bearer it checks, and the
-// client-credentials token every outbound call carries.
-func IdpPact(t *testing.T, calls IdpCalls) ConsumerPact {
+// client-credentials token every outbound call carries. The issuer is bound by
+// value: the Validator checks every bearer's iss against it.
+func IdpPact(t *testing.T, masters fs.FS, calls IdpCalls) ConsumerPact {
 	t.Helper()
-	signingKey := map[string]any{"kid": idpKid}
-	return ConsumerPact{
-		Consumer: consumerName(t),
-		Provider: "qits-idp-service",
-		Via:      ViaModule(t, "qits-integrations-golib"),
-		Rows: []Row{
-			{
-				Trigger: OnCall("auth.Validator"), State: "a published signing key", Params: signingKey,
-				OperationID: "getOpenIdConfiguration",
-				Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-					return i.WithRequest("GET", "/idp/.well-known/openid-configuration").
-						WillRespondWith(200, func(b *consumer.V4ResponseBuilder) {
-							b.Header("Content-Type", matchers.Term("application/json", `application/json.*`))
-							b.JSONBody(map[string]any{
-								"issuer":   matchers.Like("https://idp.qits.localhost"),
-								"jwks_uri": matchers.Like("http://dev-qits-idp:8080/idp/jwks"),
-							})
-						})
-				},
-				Call: func(ctx context.Context, base string) error {
-					return calls.Discover(ctx, http.DefaultClient, base+"/idp")
-				},
-			},
-			{
-				Trigger: OnCall("auth.Validator"), State: "a published signing key", Params: signingKey,
-				OperationID: "getJwks",
-				Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-					return i.WithRequest("GET", "/idp/jwks").
-						WillRespondWith(200, func(b *consumer.V4ResponseBuilder) {
-							b.Header("Content-Type", matchers.Term("application/json", `application/json.*`))
-							b.JSONBody(map[string]any{"keys": matchers.EachLike(map[string]any{
-								"kty": matchers.Like("RSA"),
-								"kid": matchers.Like(idpKid),
-								"use": matchers.Like("sig"),
-								"n":   matchers.Like("w22O_ObglnNG60PveaNoDYurV2UhwvgMnL91tE4wBuWFY1yaEujIejjq2Qy-zvOuwYm2QKvHU-KhQ4nXWGJ8I-lXRaCPlmoFYXFXelBMp7abSkerNqBf_Bpc_Zj_cW7r4e69gDkK-3cChOTpsUhXzyuNanKh-h840YqhAPld9lz2Akr4T5hTMlgjjOagWaX_BkIMPmudiMQ8Uv5ppR2pETcAUi2D35L2OwVMBzqjQyykBcIIZgHM9qNUSQmJy-NjdSM4MJfjguxR23Yn4Dpp5HknGbhTOQ-Z90_neU8UVOKhhzDl_tUbpT9Q9ihqJmRmXsIySx2hXECmChLIoOqMlw"),
-								"e":   matchers.Like("AQAB"),
-							}, 1)})
-						})
-				},
-				Call: func(ctx context.Context, base string) error {
-					return calls.JWKS(ctx, http.DefaultClient, base+"/idp/jwks", idpKid)
-				},
-			},
-			{
-				Trigger: OnCall("auth.ClientCredentials"), State: "a service client calling its peers",
-				Params: map[string]any{
-					"audience": "qits-platform", "authorization": idpAuthorization, "callerClientId": idpClientID,
-				},
-				OperationID: "issueToken",
-				Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-					return i.WithRequest("POST", "/idp/token", func(b *consumer.V4RequestBuilder) {
-						b.Header("Authorization", matchers.FromProviderState("${authorization}", idpAuthorization))
-						b.Body("application/x-www-form-urlencoded", []byte("audience=qits-platform&grant_type=client_credentials"))
-					}).WillRespondWith(200, func(b *consumer.V4ResponseBuilder) {
-						b.Header("Content-Type", matchers.Term("application/json", `application/json.*`))
-						b.JSONBody(map[string]any{
-							"access_token": matchers.Like("opaque"),
-							"expires_in":   matchers.Integer(3600),
-						})
-					})
-				},
-				Call: func(ctx context.Context, base string) error {
-					return calls.Mint(ctx, http.DefaultClient, base+"/idp/token", idpClientID, idpClientSecret)
-				},
+	idp := MustReadGoldenMasters(t, masters, "qits-idp-service")
+	const signingKey = "a published signing key"
+	return idp.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"),
+		GoldenRow{
+			Trigger: OnCall("auth.Validator"), State: signingKey, OperationID: "getOpenIdConfiguration",
+			Consumes: []string{"issuer", "jwks_uri"}, Exact: []string{"issuer"},
+			Call: func(ctx context.Context, base string, _ Operation) error {
+				return calls.Discover(ctx, http.DefaultClient, base+"/idp")
 			},
 		},
+		GoldenRow{
+			Trigger: OnCall("auth.Validator"), State: signingKey, OperationID: "getJwks",
+			Consumes: []string{"keys[].kty", "keys[].kid", "keys[].use", "keys[].n", "keys[].e"},
+			Call: func(ctx context.Context, base string, op Operation) error {
+				return calls.JWKS(ctx, http.DefaultClient, base+"/idp/jwks", op.Params["kid"])
+			},
+		},
+		GoldenRow{
+			Trigger: OnCall("auth.ClientCredentials"), State: "a service client calling its peers", OperationID: "issueToken",
+			RequestHeaders: map[string]string{"Authorization": "{authorization}"},
+			Consumes:       []string{"access_token", "expires_in"},
+			Call: func(ctx context.Context, base string, op Operation) error {
+				id, secret, err := basicCredential(op.Params["authorization"])
+				if err != nil {
+					return err
+				}
+				return calls.Mint(ctx, http.DefaultClient, base+"/idp/token", id, secret)
+			},
+		},
+	)
+}
+
+// basicCredential is the client id and secret of an HTTP Basic authorization.
+func basicCredential(authorization string) (string, string, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(authorization, "Basic "))
+	if err != nil || !strings.HasPrefix(authorization, "Basic ") {
+		return "", "", fmt.Errorf("contracts: the state's authorization %q is no HTTP Basic credential", authorization)
 	}
+	id, secret, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return "", "", fmt.Errorf("contracts: the state's authorization holds no client id and secret")
+	}
+	return id, secret, nil
 }
 
 // EventsCalls are qits-eventstream-golib's calls to qits-events. Pass
@@ -140,21 +112,20 @@ type CatchUpListener struct {
 	ReplayFromEpoch bool
 }
 
-const eventID = "00000000-0000-4000-8000-000000000001"
-
 // The provider states of qits-events' golden masters the catch-up rows use.
 const (
-	noEvents            = "no events"
-	aFewRecentEvents    = "a few recent events"
-	recordedEvents      = 3 // the events "a few recent events" records
-	listEvents          = "listEvents"
-	frameIDPattern      = `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
-	frameInstantPattern = `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$`
-	everyEvent          = "*"
+	noEvents         = "no events"
+	aFewRecentEvents = "a few recent events"
+	listEvents       = "listEvents"
+	everyEvent       = "*"
 )
 
 // EventsPact is the pact of what qits-eventstream-golib asks qits-events, as
-// the Java kit (qits-eventstream-javalib's EventstreamPact) holds it:
+// the Java kit (qits-eventstream-javalib's EventstreamPact) holds it, built
+// from qits-events' golden masters (masters: the FS of
+// qits-events-golden-masters). The requests are the library's own, as in the
+// Java kit: the recording's request is qits-events' fixture, not a promise
+// about callers. The states, params, statuses and answers are the recording's.
 //
 //   - the publish: the idempotent PUT of an event, delivered under a new id
 //     and refused under an id that holds other content;
@@ -167,23 +138,18 @@ const (
 // A listener with no names makes no row, as the bus reads nothing for it.
 // Names are sorted, so the committed file does not depend on the order given;
 // qits-events reads the filter as a set.
-func EventsPact(t *testing.T, calls EventsCalls) ConsumerPact {
+func EventsPact(t *testing.T, masters fs.FS, calls EventsCalls) ConsumerPact {
 	t.Helper()
-	row := func(variant, state string, status int, delivered bool) Row {
-		return Row{
-			Trigger: OnCall("eventstream.Bus.Publish"), State: state, Params: map[string]any{"eventId": eventID},
-			OperationID: "publishEvent", Variant: variant,
-			Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-				return i.WithRequestPathMatcher("PUT", matchers.FromProviderState("/events/api/events/${eventId}", "/events/api/events/"+eventID),
-					func(b *consumer.V4RequestBuilder) {
-						b.Body("application/json", []byte(calls.Body))
-					}).WillRespondWith(status)
-			},
-			Call: func(ctx context.Context, base string) error {
-				err := calls.Publish(ctx, http.DefaultClient, base, eventID)
-				if !delivered {
+	events := MustReadGoldenMasters(t, masters, "qits-events-service")
+	publish := func(variant, state string) GoldenRow {
+		return GoldenRow{
+			Trigger: OnCall("eventstream.Bus.Publish"), State: state, OperationID: "publishEvent", Variant: variant,
+			Body: []byte(calls.Body), BodyType: "application/json",
+			Call: func(ctx context.Context, base string, op Operation) error {
+				err := calls.Publish(ctx, http.DefaultClient, base, op.Params["eventId"])
+				if op.Status >= 300 {
 					if err == nil {
-						return errors.New("contracts: the publish was delivered, and qits-events refuses an id that holds other content")
+						return fmt.Errorf("contracts: the publish was delivered, and qits-events answers %d in '%s'", op.Status, state)
 					}
 					return nil
 				}
@@ -191,32 +157,28 @@ func EventsPact(t *testing.T, calls EventsCalls) ConsumerPact {
 			},
 		}
 	}
-	rows := []Row{
-		row("(a new id)", "no event with the given id", 201, true),
-		row("(a reused id)", "an event with the given id", 400, false),
+	rows := []GoldenRow{
+		publish("(a new id)", "no event with the given id"),
+		publish("(a reused id)", "an event with the given id"),
 	}
-	catchUp, err := catchUpRows(calls)
+	catchUp, err := catchUpRows(events, calls)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ConsumerPact{
-		Consumer:  consumerName(t),
-		Provider:  "qits-events-service",
-		Via:       ViaModule(t, "qits-eventstream-golib"),
-		Rows:      append(rows, catchUp...),
-		Listeners: listenerIDs(calls.Listeners),
-	}
+	p := events.Pact(t, consumerName(t), ViaModule(t, "qits-eventstream-golib"), append(rows, catchUp...)...)
+	p.Listeners = listenerIDs(calls.Listeners)
+	return p
 }
 
 // catchUpRows are the rows of the durable listeners, in the order given.
-func catchUpRows(calls EventsCalls) ([]Row, error) {
+func catchUpRows(events *GoldenMasters, calls EventsCalls) ([]GoldenRow, error) {
 	if len(calls.Listeners) == 0 {
 		return nil, nil
 	}
 	if calls.Newest == nil || calls.After == nil || calls.PageSize <= 0 {
 		return nil, errors.New("contracts: durable listeners need EventsCalls.Newest, After and PageSize (eventstream.PactNewest, PactAfter, PactPageSize)")
 	}
-	var rows []Row
+	var rows []GoldenRow
 	seen := map[string]bool{}
 	for _, l := range calls.Listeners {
 		if strings.TrimSpace(l.ConsumerID) == "" {
@@ -238,24 +200,21 @@ func catchUpRows(calls EventsCalls) ([]Row, error) {
 				variant = fmt.Sprintf("(%d names)", len(names))
 			}
 		}
-		query := func(b *consumer.V4RequestBuilder, pairs ...string) {
+		query := func(pairs ...string) map[string]string {
+			q := map[string]string{}
 			for i := 0; i < len(pairs); i += 2 {
-				b.Query(pairs[i], matchers.S(pairs[i+1]))
+				q[pairs[i]] = pairs[i+1]
 			}
 			if !every {
-				b.Query("name", matchers.S(strings.Join(names, ",")))
+				q["name"] = strings.Join(names, ",")
 			}
+			return q
 		}
 		if !l.ReplayFromEpoch {
-			rows = append(rows, Row{
+			rows = append(rows, GoldenRow{
 				Trigger: OnSchedule("eventstream.Bus.initialize(" + l.ConsumerID + ")"), State: noEvents,
-				OperationID: listEvents, Variant: variant,
-				Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-					return i.WithRequest("GET", "/events/api/events", func(b *consumer.V4RequestBuilder) {
-						query(b, "limit", "1")
-					}).WillRespondWith(200, emptyPage)
-				},
-				Call: func(ctx context.Context, base string) error {
+				OperationID: listEvents, Variant: variant, Query: query("limit", "1"), Consumes: emptyPage,
+				Call: func(ctx context.Context, base string, _ Operation) error {
 					found, err := calls.Newest(ctx, http.DefaultClient, base, names)
 					if err == nil && found {
 						err = errors.New("contracts: an empty log has no newest event")
@@ -264,20 +223,19 @@ func catchUpRows(calls EventsCalls) ([]Row, error) {
 				},
 			})
 		}
-		state, params, answer, want := noEvents, map[string]any(nil), emptyPage, 0
+		state, consumes := noEvents, emptyPage
 		if every {
-			state, params, answer, want = aFewRecentEvents, recentEventsParams, recentEventsPage, recordedEvents
+			state, consumes = aFewRecentEvents, recentEventsPage
 		}
-		limit := fmt.Sprint(calls.PageSize)
-		rows = append(rows, Row{
-			Trigger: OnSchedule("eventstream.Bus.CatchUp(" + l.ConsumerID + ")"), State: state, Params: params,
-			OperationID: listEvents, Variant: variant,
-			Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-				return i.WithRequest("GET", "/events/api/events", func(b *consumer.V4RequestBuilder) {
-					query(b, "order", "asc", "limit", limit)
-				}).WillRespondWith(200, answer)
-			},
-			Call: func(ctx context.Context, base string) error {
+		want, err := recordedEvents(events, state)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, GoldenRow{
+			Trigger: OnSchedule("eventstream.Bus.CatchUp(" + l.ConsumerID + ")"), State: state,
+			OperationID: listEvents, Variant: variant, Query: query("order", "asc", "limit", fmt.Sprint(calls.PageSize)),
+			Consumes: consumes,
+			Call: func(ctx context.Context, base string, _ Operation) error {
 				n, last, err := calls.After(ctx, http.DefaultClient, base, names)
 				if err != nil {
 					return err
@@ -290,6 +248,20 @@ func catchUpRows(calls EventsCalls) ([]Row, error) {
 		})
 	}
 	return rows, nil
+}
+
+// recordedEvents is how many events qits-events records in state's page.
+func recordedEvents(events *GoldenMasters, state string) (int, error) {
+	answer, err := events.Answer(state, listEvents)
+	if err != nil {
+		return 0, err
+	}
+	page, _ := answer.(*object)
+	if page == nil {
+		return 0, fmt.Errorf("contracts: qits-events' %s/%s is no page", state, listEvents)
+	}
+	list, _ := page.vals["events"].([]any)
+	return len(list), nil
 }
 
 func listenerIDs(ls []CatchUpListener) []string {
@@ -317,37 +289,15 @@ func listenerNames(names []string) []string {
 	return keep
 }
 
-func jsonHeader(b *consumer.V4ResponseBuilder) {
-	b.Header("Content-Type", matchers.Term("application/json", `application/json.*`))
-}
+// emptyPage is what a read under "no events" binds: the empty events list.
+var emptyPage = []string{"events"}
 
-// recentEventsParams are the params qits-events records for "a few recent events".
-var recentEventsParams = map[string]any{
-	"deploymentEventId": "00000000-0000-4000-8000-000000000001",
-	"requestEventId":    "00000000-0000-4000-8000-000000000002",
-	"ticketEventId":     "00000000-0000-4000-8000-000000000003",
-}
-
-// emptyPage is the answer under "no events": an empty last page.
-func emptyPage(b *consumer.V4ResponseBuilder) {
-	jsonHeader(b)
-	b.JSONBody(map[string]any{"events": []any{}})
-}
-
-// recentEventsPage is the answer under "a few recent events": every frame
-// field the library binds. environment, originTraceId, onBehalfOf and
-// parentId are left out: the recording holds nulls there (a missing or null
-// field is "" in a Frame), as the Java kit leaves environment out.
-func recentEventsPage(b *consumer.V4ResponseBuilder) {
-	jsonHeader(b)
-	b.JSONBody(map[string]any{"events": matchers.EachLike(map[string]any{
-		"id":          matchers.Term("00000000-0000-4000-8000-000000000001", frameIDPattern),
-		"name":        matchers.Like("DeploymentActive"),
-		"occurredAt":  matchers.Term("2026-01-01T00:00:00Z", frameInstantPattern),
-		"payload":     matchers.Like(`{"application":"qits-projects"}`),
-		"description": matchers.Like("qits-projects is deployed"),
-		"publisher":   matchers.Like("eu.wohlben.qits:qits-deployments-service"),
-	}, recordedEvents)})
+// recentEventsPage is what the catch-up under "a few recent events" binds:
+// every frame field the library reads. environment, originTraceId, onBehalfOf
+// and parentId are left out: the recording holds nulls there (a missing or
+// null field is "" in a Frame), as the Java kit leaves environment out.
+var recentEventsPage = []string{
+	"events[].id", "events[].name", "events[].occurredAt", "events[].payload", "events[].description", "events[].publisher",
 }
 
 func consumerName(t *testing.T) string {

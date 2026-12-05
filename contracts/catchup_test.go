@@ -59,7 +59,7 @@ func TestEventsPactHoldsTheCatchUpReads(t *testing.T) {
 		{ConsumerID: "everything", Names: []string{"*"}, ReplayFromEpoch: true},
 		{ConsumerID: "nothing"},
 	}
-	p := EventsPact(t, calls)
+	p := EventsPact(t, eventsMasters, calls)
 	var got []string
 	for _, r := range p.Rows {
 		got = append(got, r.Description()+" ["+r.State+"]")
@@ -125,7 +125,7 @@ func TestEventsPactRefusesListenersWithoutTheirCalls(t *testing.T) {
 		"no id":    withListeners(CatchUpListener{Names: []string{"X"}}),
 		"twice":    withListeners(CatchUpListener{ConsumerID: "a"}, CatchUpListener{ConsumerID: "a"}),
 	} {
-		if _, err := catchUpRows(calls); err == nil {
+		if _, err := catchUpRows(MustReadGoldenMasters(t, eventsMasters, "qits-events-service"), calls); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
@@ -185,7 +185,7 @@ func childListenerGuard(t *testing.T) {
 		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}},
 			CatchUpListener{ConsumerID: "audit", Names: []string{"*"}})
 	}
-	Guard(t, GuardOptions{Pacts: []ConsumerPact{EventsPact(t, calls)}})
+	Guard(t, GuardOptions{Pacts: []ConsumerPact{EventsPact(t, eventsMasters, calls)}})
 }
 
 func TestGuardWantsTheCatchUpReadsOfEveryListener(t *testing.T) {

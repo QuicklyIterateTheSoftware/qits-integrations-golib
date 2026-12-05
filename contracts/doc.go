@@ -5,9 +5,10 @@
 //
 //   - Verify: the provider verifies the pacts its consumers PUBLISHED, for
 //     every deployed and rollback version, and writes the verification report.
-//   - ConsumerPact.Run, IdpPact, EventsPact: the service's own pacts, written
-//     by tests to pacts/ and published by the release as the same maven
-//     packages a Java consumer publishes.
+//   - ConsumerPact.Run, IdpPact, EventsPact: the service's own pacts, built
+//     from the providers' golden masters (GoldenMasters.Pact), written by tests
+//     to pacts/ and published by the release as the same maven packages a
+//     Java consumer publishes.
 //   - Guard: fails when an outbound call has no pact (the Java call-guard
 //     tests, the JS lint rule).
 //   - CheckGoldenMasters: replays golden-masters/ against the provider.
