@@ -61,6 +61,12 @@ skips because of its environment: a test runs or fails (owner ruling).
   `comments.references`, normalisation, the freeze rules, `QITS_GOLDEN_UPDATE`.
   A library call gets a kit here (`kits.go`), a probe in the library that
   runs its real request code, and an entry in `Libraries` (`guard.go`).
+- **`entitydocs` writes the Java formats.** `docs/database/*.md` follows
+  MermaidEntityDiagramFormat (qits-platform-access-monorepo) and keeps its
+  header prefix, which contract-docs and qits-maintenance look for;
+  `docs/entities.json` follows qits-arch-rules' EntityExposure, formatVersion 2.
+  Change them together. The test names `TestEntityDiagram` and
+  `TestEntityExposure` are qits-ci's automation contract.
 - **`contracts` is test-only; `apidocs` is not.** `contracts` links pact-go
   (CGO); never import it from code a binary links. Serving belongs in `apidocs`.
 - **The pact report is per interaction.** `contracts` verifies each

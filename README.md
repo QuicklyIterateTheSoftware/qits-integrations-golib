@@ -15,6 +15,7 @@ std-lib-first packages.
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
+| `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON. | SmallRye OpenAPI's `/q/openapi` |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
@@ -317,6 +318,8 @@ the package from one test package; it keeps no contract logic of its own.
 
 5. Run `QITS_GOLDEN_UPDATE=true go test ./...` once, review and commit
    `pacts/` and `golden-masters/`.
+6. A service with a database also publishes its entity docs: see
+   [entitydocs](#entitydocs).
 
 ### What each part does
 
@@ -379,3 +382,61 @@ packages it (qits-3112). It is QA only: `go vet`, then `gotestsum` with JUnit to
 Publishing waits for `qits artifacts publish go --if-changed` (qits-3108,
 qits-3109). Go versions are the calver mapped to `v0.YYYYMMDD.HMMSS`
 (`2026.1204.81632` → `v0.20261204.81632`).
+
+## entitydocs
+
+For tests only, and without CGO. It writes the two entity docs a Java service
+publishes in `@contracts/<application>`, from the Go service's own schema:
+
+- `CheckDiagrams`: `docs/database/<unit>.md`, one Mermaid ER diagram per
+  database, in the format of `qits database diagram` (its header marks the file
+  as generated, so `qits contract-docs --database` bundles it with an index).
+- `CheckExposure`: `docs/entities.json`, the entity exposure map
+  (formatVersion 2, as qits-arch-rules' EntityExposure writes it). Every table
+  is marked: `Domain(<operationIds>...)`, optionally `.Through(<DTO types>...)`,
+  `Technical(<reason>)`, `Projection("<application>:<Entity>")` or
+  `KnownGap("<work item>")`. A table with no marking, a marking with no table,
+  or an operationId that `docs/openapi.yml` does not have fails the test, also
+  in update mode.
+
+Each check applies the unit's `V<NNNN>__<name>.sql` migrations to an empty
+schema of the test package's Postgres (`pgtest.DSN(t)`) and reads the tables
+back. The sqlc config entry whose `schema` is the same directory gives the
+models: a table's model type (`<import path>.<Type>`) names the entity. A
+committed file that differs fails the test; `QITS_GOLDEN_UPDATE=true` rewrites
+it.
+
+Adopt it in the test package that runs `pgtest.Run`, with these two test names:
+qits-ci's entity-diagram and entity-exposure automations run exactly
+`TestEntityDiagram` and `TestEntityExposure` in update mode.
+
+```go
+var entityDocs = entitydocs.Options{
+	Units: []entitydocs.Unit{{Name: "things", Schema: "migrations"}},
+	Tables: map[string]entitydocs.Marking{
+		"thing":   entitydocs.Domain("getThing", "listThings"),
+		"project": entitydocs.Projection("qits-projects:Project"),
+	},
+}
+
+func TestEntityDiagram(t *testing.T) {
+	o := entityDocs
+	o.DSN = pgtest.DSN(t)
+	entitydocs.CheckDiagrams(t, o)
+}
+
+func TestEntityExposure(t *testing.T) {
+	o := entityDocs
+	o.DSN = pgtest.DSN(t)
+	entitydocs.CheckExposure(t, o)
+}
+```
+
+Then declare both in `.config/qits/release.yml`, as a Java service does (they
+need `golden-masters:` declared too):
+
+```yaml
+contracts:
+  entities: docs/entities.json
+  database: docs/database/
+```
