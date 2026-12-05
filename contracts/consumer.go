@@ -104,6 +104,10 @@ type ConsumerPact struct {
 	Via *Via
 	// Rows are the interactions.
 	Rows []Row
+	// Listeners are the ConsumerIDs of the durable listeners whose catch-up
+	// reads the rows hold (EventsPact sets them). Guard compares them with the
+	// eventstream.Listener literals in the code.
+	Listeners []string
 }
 
 // File is the committed pact's file name.

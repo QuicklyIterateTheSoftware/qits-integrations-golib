@@ -361,7 +361,11 @@ the package from one test package; it keeps no contract logic of its own.
   that builds a request with `net/http` is a call site
   (`<package dir>.<Func>` or `<package dir>.<Type>.<Method>`) and needs a row
   whose `Client` names it; a use of a library entry point in `Libraries` needs a
-  pact holding its operations; every pact's provider must be under
+  pact holding its operations; every `eventstream.Listener` literal needs its
+  ConsumerID in `EventsCalls.Listeners`, and every listener passed there must be
+  in the code, as the Java guard holds listener classes to the pact (so write
+  ConsumerID as a string literal or a string constant of the same package);
+  every pact's provider must be under
   `contracts.pacts`. A file importing `testing` is test support and not read.
   Exclusions need a reason. A library that gains a call adds its entry to
   `Libraries` with its kit.

@@ -200,10 +200,11 @@ func EventsPact(t *testing.T, calls EventsCalls) ConsumerPact {
 		t.Fatal(err)
 	}
 	return ConsumerPact{
-		Consumer: consumerName(t),
-		Provider: "qits-events-service",
-		Via:      ViaModule(t, "qits-eventstream-golib"),
-		Rows:     append(rows, catchUp...),
+		Consumer:  consumerName(t),
+		Provider:  "qits-events-service",
+		Via:       ViaModule(t, "qits-eventstream-golib"),
+		Rows:      append(rows, catchUp...),
+		Listeners: listenerIDs(calls.Listeners),
 	}
 }
 
@@ -289,6 +290,14 @@ func catchUpRows(calls EventsCalls) ([]Row, error) {
 		})
 	}
 	return rows, nil
+}
+
+func listenerIDs(ls []CatchUpListener) []string {
+	ids := make([]string, 0, len(ls))
+	for _, l := range ls {
+		ids = append(ids, l.ConsumerID)
+	}
+	return ids
 }
 
 // listenerNames are the names as the rows send them: trimmed and sorted, or

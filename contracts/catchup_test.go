@@ -141,30 +141,82 @@ const listenerCode = `package client
 
 import es "example.test/qits-eventstream-golib"
 
+const auditConsumer = "audit"
+
 func Start() {
-	_, _ = es.New(es.Options{Listeners: []es.Listener{{ConsumerID: "facts", Names: []string{"SCMRelease"}}}})
+	_, _ = es.New(es.Options{Listeners: []es.Listener{{ConsumerID: "facts", Names: []string{"SCMRelease"}}, audit()}})
+}
+
+func audit() es.Listener {
+	return es.Listener{ConsumerID: auditConsumer, Names: []string{"*"}}
 }
 `
+
+func TestScanListenersReadsTheConsumerIDs(t *testing.T) {
+	root := fakeRepo(t, map[string]string{
+		"internal/client/client.go": listenerCode,
+		"internal/other/other.go": "package other\n\nimport \"example.test/qits-eventstream-golib\"\n\n" +
+			"var id = \"x\"\n\nvar L = eventstream.Listener{ConsumerID: id}\n",
+		"internal/client/client_test.go": "package client\n\nimport (\n\t\"testing\"\n\tes \"example.test/qits-eventstream-golib\"\n)\n\n" +
+			"var _ = es.Listener{ConsumerID: \"test-only\"}\n\nfunc TestX(*testing.T) {}\n",
+	})
+	sites, err := ScanListeners(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range sites {
+		got = append(got, s.ConsumerID+"|"+s.Problem)
+	}
+	want := "facts|,audit|,|its ConsumerID id is not a string constant of its package"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("listeners = %s\nwant %s", strings.Join(got, ","), want)
+	}
+}
 
 func childListenerGuard(t *testing.T) {
 	fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease, "internal/client/client.go": listenerCode})
 	calls := fakeEventsCalls
-	if os.Getenv("CHILD_PASS") != "" {
-		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}})
+	switch os.Getenv("CHILD_CASE") {
+	case "one":
+		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}},
+			CatchUpListener{ConsumerID: "gone", Names: []string{"X"}})
+	case "all":
+		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}},
+			CatchUpListener{ConsumerID: "audit", Names: []string{"*"}})
 	}
 	Guard(t, GuardOptions{Pacts: []ConsumerPact{EventsPact(t, calls)}})
 }
 
-func TestGuardWantsTheCatchUpReadsOfAListener(t *testing.T) {
+func TestGuardWantsTheCatchUpReadsOfEveryListener(t *testing.T) {
 	if os.Getenv(childEnv) != "" {
 		childListenerGuard(t)
 		return
 	}
-	out, err := runChild(t, "TestGuardWantsTheCatchUpReadsOfAListener")
-	if want := "uses eventstream.Listener, which calls qits-events-service listEvents, and no pact holds that operation"; err == nil || !strings.Contains(out, want) {
-		t.Errorf("the guard did not say %q:\n%s", want, out)
+	name := "TestGuardWantsTheCatchUpReadsOfEveryListener"
+	out, err := runChild(t, name)
+	for _, want := range []string{
+		"uses eventstream.Listener, which calls qits-events-service listEvents, and no pact holds that operation",
+		"declares the durable listener facts, and no pact holds its catch-up reads",
+		"declares the durable listener audit, and no pact holds its catch-up reads",
+	} {
+		if err == nil || !strings.Contains(out, want) {
+			t.Errorf("the guard did not say %q:\n%s", want, out)
+		}
 	}
-	if out, err := runChild(t, "TestGuardWantsTheCatchUpReadsOfAListener", "CHILD_PASS=1"); err != nil {
-		t.Fatalf("the guard failed with the catch-up reads pacted:\n%s", out)
+	out, err = runChild(t, name, "CHILD_CASE=one")
+	for _, want := range []string{
+		"declares the durable listener audit, and no pact holds its catch-up reads",
+		"a pact holds the catch-up reads of the listener gone, which the code does not declare",
+	} {
+		if err == nil || !strings.Contains(out, want) {
+			t.Errorf("with one listener pacted, the guard did not say %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "listener facts, and no pact") {
+		t.Errorf("the guard named the pacted listener facts:\n%s", out)
+	}
+	if out, err := runChild(t, name, "CHILD_CASE=all"); err != nil {
+		t.Fatalf("the guard failed with every listener pacted:\n%s", out)
 	}
 }
