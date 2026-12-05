@@ -59,7 +59,7 @@ func TestReadDeclaration(t *testing.T) {
 	}
 }
 
-// The providers' golden masters the kits are built from here: copies of the
+// The providers' golden masters the kits are built from in these tests: copies of the
 // states the kits read, laid out as the golden-masters modules lay them out.
 var (
 	idpMasters    = os.DirFS(must(filepath.Abs("testdata/golden-masters/qits-idp")))
