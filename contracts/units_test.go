@@ -31,7 +31,7 @@ func marshal(t *testing.T, v any) string {
 }
 
 func TestParseJSONRefusesWhatIsNotOneValue(t *testing.T) {
-	for _, s := range []string{``, `]`, `{1:2}`, `{"a":}`, `{"a":1`, `[,]`, `[1`, `{} {}`} {
+	for _, s := range []string{``, `]`, `{"a":1]`, `[1}`, `{1:2}`, `{"a":}`, `{"a":1`, `[,]`, `[1`, `{} {}`} {
 		if v, err := parseJSON([]byte(s)); err == nil {
 			t.Errorf("%q read as %v", s, v)
 		}
