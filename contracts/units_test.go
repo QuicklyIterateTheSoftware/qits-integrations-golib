@@ -608,3 +608,10 @@ func TestMergeTwo(t *testing.T) {
 		t.Errorf("merge of equal-length arrays = %v %v", got, err)
 	}
 }
+
+func TestALeafOfAnotherTypeIsRefused(t *testing.T) {
+	c := &answerContext{op: answerOp(nil, nil, nil)}
+	if _, err := c.leaf(42, "$.n"); err == nil || !strings.Contains(err.Error(), "$.n is a int leaf, which the Go kit cannot express") {
+		t.Fatalf("err = %v", err)
+	}
+}
