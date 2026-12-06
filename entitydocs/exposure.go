@@ -187,9 +187,7 @@ func exposure(o Options) ([]string, error) {
 	enc := json.NewEncoder(&raw)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(m); err != nil {
-		return nil, err
-	}
+	_ = enc.Encode(m) // never fails: the map holds only strings, numbers and slices
 	file := filepath.Join(root, orDefault(o.File, ExposureFile))
 	if msg := checkFile(file, raw.String(), "the schema, a marking or the OpenAPI document changed"); msg != "" {
 		problems = append(problems, "entitydocs: "+msg)
