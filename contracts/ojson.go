@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 )
@@ -85,7 +84,7 @@ func readValue(dec *json.Decoder) (any, error) {
 				return nil, err
 			}
 			return o, nil
-		case '[':
+		default: // '[': the decoder hands out no other delimiter where a value starts
 			a := []any{}
 			for dec.More() {
 				v, err := readValue(dec)
@@ -99,7 +98,6 @@ func readValue(dec *json.Decoder) (any, error) {
 			}
 			return a, nil
 		}
-		return nil, fmt.Errorf("contracts: unexpected %v", t)
 	default:
 		return t, nil
 	}
@@ -153,17 +151,8 @@ func printValue(b *strings.Builder, v any, indent string) {
 		b.WriteByte(']')
 	case string:
 		b.WriteString(quoteJSON(t))
-	case nil:
-		b.WriteString("null")
-	case json.Number:
-		b.WriteString(t.String())
-	case bool:
-		if t {
-			b.WriteString("true")
-		} else {
-			b.WriteString("false")
-		}
 	default:
+		// null, a json.Number or a bool: encoding/json prints them as JSON.stringify does.
 		raw, _ := json.Marshal(t)
 		b.Write(raw)
 	}
