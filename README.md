@@ -8,6 +8,7 @@ std-lib-first packages.
 | --- | --- | --- |
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
+| `publicclaim` | Claims paths of `https://public.qits.<domain>/` on every qits-public task and serves them, with release and drain on shutdown. | none (yamux over mTLS) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
@@ -228,6 +229,47 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
   with the states `a public certificate is held` (200), `a holder of the
   current public certificate` (304) and `no public certificate yet` (503) of
   `getPublicCertificate`, with params `authorization` and `serial`.
+
+## publicclaim
+
+Serves paths of the public origin `https://public.qits.<domain>/` without
+the edge (qits-3262, contracts C3 and C5). The service dials qits-public;
+nothing dials the service, so it needs no published port.
+
+1. Declare the prefixes in the repository's `public.yml` (contract C1); a
+   claim of a prefix not declared there is refused.
+2. Run it beside the service's own server, with the workload certificate:
+
+   ```go
+   workload := &trust.Workload{...} // the service's workload certificate
+   go workload.Run(ctx)
+   go func() {
+   	err := publicclaim.Serve(ctx, publicclaim.Options{
+   		Prefixes: []string{"/myapp/public"}, Handler: publicHandler,
+   		Workload: workload, Anchors: anchors, Version: version,
+   	})
+   	...
+   }()
+   ```
+
+- One session per qits-public task: `tasks.<env>-qits-public:9443` is
+  resolved every 2 s, and each address gets its own session, dialled again
+  with backoff (0.5 s doubling to 30 s) while it is listed.
+- A session is TLS 1.3, client certificate from `Workload`, server checked
+  against `Anchors` only (name `<env>-qits-public`), ALPN `qits-public/1`, then
+  yamux with the service as the client. The first stream is the JSON-lines
+  control stream (`claim`, `release`; `claimed`, `refused`, `revoked`); every
+  stream qits-public opens is one request for `Handler`.
+- A refused claim closes the session and is tried again with backoff, so a
+  prefix the next deploy declares is taken without a restart.
+- On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
+  (1 s), lets running requests finish (`DrainTimeout`, 20 s), and only then
+  closes; `Serve` returns after that. Give the task a stop grace period longer
+  than both. A hijacked connection (WebSocket) is not waited for: it ends
+  when the session closes.
+- `Handler` sees the original path and the headers of contract C4
+  (`X-Forwarded-Host: public.qits.<domain>`, `X-Qits-Public-Prefix`). Check
+  the caller as on any other route: qits-public authenticates nobody.
 
 ## cors
 

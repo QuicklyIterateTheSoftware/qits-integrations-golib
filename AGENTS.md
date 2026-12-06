@@ -26,7 +26,8 @@ skips because of its environment: a test runs or fails (owner ruling).
   fails on any other occurrence, docs included.
 - **Std lib first.** Third-party only where it earns its place: pgx, otel-go,
   golang-jwt, pact-go (owner ruling: the official pact-go), fergusstrange/embedded-postgres
-  (tests only, in `pgtest`). Keep pact-go on the libpact_ffi minor the ci-slot
+  (tests only, in `pgtest`), hashicorp/yamux (`publicclaim`, the version
+  qits-public-service uses). Keep pact-go on the libpact_ffi minor the ci-slot
   image installs (0.5.x). Dependency bumps move internal modules only, never third-party
   ones (owner ruling); a third-party upgrade is a deliberate, separate change.
 - **Behaviour follows the Java libraries**, not their structure:
