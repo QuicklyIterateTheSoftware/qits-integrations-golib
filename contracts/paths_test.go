@@ -199,8 +199,11 @@ func copyMasters(t *testing.T, from fs.FS, edit func(string) string) fstest.MapF
 
 func TestIdpKitNeedsABasicCredential(t *testing.T) {
 	fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
+	// Every state that holds the credential gets the bearer: the issueToken
+	// state is not the first of them, and a row left with a Basic credential
+	// would dial the base below.
 	masters := copyMasters(t, idpMasters, func(s string) string {
-		return strings.Replace(s, "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==", "Bearer x", 1)
+		return strings.ReplaceAll(s, "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==", "Bearer x")
 	})
 	row := rowByVariant(t, IdpPact(t, masters, fakeIdpCalls), "auth.ClientCredentials: issueToken")
 	if err := row.Call(context.Background(), "http://x"); err == nil || !strings.Contains(err.Error(), `"Bearer x" is no HTTP Basic credential`) {
