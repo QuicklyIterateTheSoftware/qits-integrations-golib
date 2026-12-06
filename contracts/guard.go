@@ -97,6 +97,10 @@ func Guard(t *testing.T, opts GuardOptions) {
 		}
 	}
 	sites, uses, err := ScanCalls(root)
+	var listeners []ListenerSite
+	if err == nil {
+		listeners, err = ScanListeners(root)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +142,7 @@ func Guard(t *testing.T, opts GuardOptions) {
 			}
 		}
 	}
-	guardListeners(t, root, opts.Pacts)
+	guardListeners(t, listeners, opts.Pacts)
 	d, err := ReadDeclaration(root)
 	if err != nil {
 		t.Fatal(err)
@@ -156,12 +160,8 @@ func Guard(t *testing.T, opts GuardOptions) {
 
 // guardListeners fails on a durable listener in the code with no catch-up
 // rows, and on a listener a pact names that the code does not declare.
-func guardListeners(t *testing.T, root string, pacts []ConsumerPact) {
+func guardListeners(t *testing.T, sites []ListenerSite, pacts []ConsumerPact) {
 	t.Helper()
-	sites, err := ScanListeners(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	pacted := map[string]bool{}
 	for _, p := range pacts {
 		for _, id := range p.Listeners {

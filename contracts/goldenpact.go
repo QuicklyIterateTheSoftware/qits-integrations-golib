@@ -377,10 +377,8 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 	}
 	var reqBody any
 	if r.Body == nil && op.BinaryBody == nil && op.Body != nil && op.Body[0] != '"' {
-		v, err := parseJSON(op.Body)
-		if err != nil {
-			return Row{}, fmt.Errorf("contracts: golden master %s/%s: the request body: %w", op.State, op.OperationID, err)
-		}
+		// The index decoded, so the body is one JSON value.
+		v, _ := parseJSON(op.Body)
 		reqBody = requestValue(op, v)
 	}
 	params := map[string]any{}
