@@ -4,6 +4,7 @@
 //	auth       the service's own bearer, and bearer checks with roles;
 //	           the edge's credential checks for a service reached directly
 //	tlsserve   HTTPS on 443 with a reloading certificate, plain 8080 beside it
+//	tlscert    the public certificate from qits-certificates, in memory
 //	cors       the edge's CORS rules
 //	httpx      traceparent and the X-Qits-* headers, in and out
 //	telemetry  OTLP export to qits-observability

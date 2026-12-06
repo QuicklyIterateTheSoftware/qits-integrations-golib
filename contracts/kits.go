@@ -380,3 +380,53 @@ func consumerName(t *testing.T) string {
 	}
 	return d.Repository
 }
+
+// CertificatesCalls are qits-integrations-golib tlscert's calls to
+// qits-certificates (qits-3258). Pass tlscert.PactFetch.
+type CertificatesCalls struct {
+	Fetch func(ctx context.Context, client *http.Client, url, authorization, serial string) error
+}
+
+// The provider states of API A1 the certificates kit reads. qits-certificates
+// records them in its golden masters (qits-3257 F1.2) under operationId
+// getPublicCertificate, with the params authorization (the bearer as sent)
+// and serial.
+const (
+	certificateHeld    = "a public certificate is held"
+	certificateCurrent = "a holder of the current public certificate"
+	noCertificateYet   = "no public certificate yet"
+)
+
+// CertificatesPact is the pact of tlscert's fetch of the public certificate
+// with its key (API A1), built from qits-certificates' golden masters
+// (masters: the FS of qits-certificates-golden-masters): the certificate
+// answered, 304 to the serial held, and 503 while none is held.
+func CertificatesPact(t *testing.T, masters fs.FS, calls CertificatesCalls) ConsumerPact {
+	t.Helper()
+	certificates := MustReadGoldenMasters(t, masters, "qits-certificates-service")
+	row := func(variant, state string, headers map[string]string, consumes []string, serial func(Operation) string) GoldenRow {
+		return GoldenRow{
+			Trigger: OnCall("tlscert.Holder"), State: state, OperationID: "getPublicCertificate", Variant: variant,
+			RequestHeaders: headers, Consumes: consumes,
+			Call: func(ctx context.Context, base string, op Operation) error {
+				err := calls.Fetch(ctx, http.DefaultClient, base+op.Example(op.Path), op.Params["authorization"], serial(op))
+				if op.Status >= 400 {
+					if err == nil {
+						return fmt.Errorf("contracts: the fetch passed, and qits-certificates answers %d in '%s'", op.Status, state)
+					}
+					return nil
+				}
+				return err
+			},
+		}
+	}
+	none := func(Operation) string { return "" }
+	auth := map[string]string{"Authorization": "{authorization}"}
+	return certificates.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"),
+		row("(the certificate)", certificateHeld, auth, []string{"kind", "serial", "certificate", "chain", "key"}, none),
+		row("(the serial held)", certificateCurrent,
+			map[string]string{"Authorization": "{authorization}", "If-None-Match": `"{serial}"`}, nil,
+			func(op Operation) string { return op.Params["serial"] }),
+		row("(none yet)", noCertificateYet, auth, nil, none),
+	)
+}

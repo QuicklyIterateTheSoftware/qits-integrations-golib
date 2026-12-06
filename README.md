@@ -8,6 +8,7 @@ std-lib-first packages.
 | --- | --- | --- |
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
+| `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
@@ -61,7 +62,9 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `GOAUTH` (and `NETRC` for its netrc entry) | `pgtest` (the credential for qits-mirror, as go uses it) | `netrc` |
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `tlsserve.FileSourceFromEnv` (set by the deployer for `tls: wildcard`) | none: no TLS listener |
-| `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts) | none: no host check |
+| `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts), `tlscert` (which new certificates to take) | none: no host check; every certificate |
+| `QITS_RESOURCE_CERTIFICATE_PEM`, `_KEY`, `_SERIAL` | `tlscert.New` (the certificate the deployer injected) | none: a placeholder until the first fetch |
+| `QITS_ENVIRONMENT` (again) | `tlscert.DefaultURL` | `dev`: `https://dev-qits-certificates:8443/certificates/api/public-certificate` |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 
 ## A service, start to finish
@@ -174,6 +177,57 @@ counts). It returns nil when neither is set. A source with a `Run(ctx)` method
 
 Port 443 as user 1001 works because Docker 20.10 and later sets
 `net.ipv4.ip_unprivileged_port_start=0` in containers.
+
+## tlscert
+
+The public certificate from qits-certificates, held in memory (qits-3258).
+`*tlscert.Holder` is a `tlsserve.CertSource`.
+
+```go
+anchors := trust.NewAnchors("", tokens)
+go anchors.Run(ctx, 0, 0)
+holder, err := tlscert.New(tlscert.Options{Tokens: tokens, Anchors: anchors})
+probes.AddReadiness("public-certificate", func(context.Context) error {
+	if !holder.Ready() {
+		return errors.New("no public certificate yet")
+	}
+	return nil
+})
+err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Run
+```
+
+- **Boot:** the certificate the deployer injected
+  (`QITS_RESOURCE_CERTIFICATE_PEM`, `_KEY`, `_SERIAL`), else a fetch with
+  backoff (1 s doubling to 30 s), else an in-memory self-signed placeholder with
+  `Ready()` false, so the listener binds at once.
+- **Fetch:** API A1, `GET https://<env>-qits-certificates:8443/certificates/api/public-certificate`
+  with the service's bearer (a `qits:system` token of its application
+  principal) and `If-None-Match: "<serial>"`, over TLS checked against the
+  platform anchors. A certificate that ends before the held one is not taken.
+- **When:** at start, at `notAfter − 7 days` (hourly after that until a newer
+  one exists), and when `HandleEvent` asks:
+  - `CertificateIssued`: only when a name in `QITS_SERVED_HOSTS` is not
+    covered by the held certificate and is by the new one (one-label
+    wildcards). Without served names every new certificate is taken.
+  - `CertificateExpiring`: when it names the held serial and a newer one exists.
+- The package imports no eventstream. Wire it into your own listener:
+
+  ```go
+  eventstream.Listener{ConsumerID: "<service>-certificates",
+  	Names: []string{"CertificateIssued", "CertificateExpiring"},
+  	Handle: func(ctx context.Context, _ pgx.Tx, f eventstream.Frame) error {
+  		return holder.HandleEvent(f.Name, []byte(f.Payload))
+  	}}
+  ```
+
+  A service without eventstream relies on the deadline.
+- The swap is an atomic pointer: the next handshake gets the new certificate.
+- Pact: `contracts.CertificatesPact(t, certificatesgm.FS,
+  contracts.CertificatesCalls{Fetch: tlscert.PactFetch})`; `Guard` asks for it
+  when the code uses `tlscert.New`. It needs qits-certificates' golden masters
+  with the states `a public certificate is held` (200), `a holder of the
+  current public certificate` (304) and `no public certificate yet` (503) of
+  `getPublicCertificate`, with params `authorization` and `serial`.
 
 ## cors
 

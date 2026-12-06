@@ -6,12 +6,12 @@ import (
 	"testing"
 )
 
-// TestBearerHostCopiesAreEqual: httpx, telemetry and trust each carry the
+// TestBearerHostCopiesAreEqual: httpx, telemetry, trust and tlscert each carry the
 // bearer host rule, because the packages never import each other. The copies
 // must not drift apart.
 func TestBearerHostCopiesAreEqual(t *testing.T) {
 	var first string
-	for _, pkg := range []string{"httpx", "telemetry", "trust"} {
+	for _, pkg := range []string{"httpx", "telemetry", "trust", "tlscert"} {
 		raw, err := os.ReadFile(pkg + "/bearerhost.go")
 		if err != nil {
 			t.Fatal(err)

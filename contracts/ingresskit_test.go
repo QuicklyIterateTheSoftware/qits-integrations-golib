@@ -105,3 +105,43 @@ func TestGuardWantsTheIngressRowsForTheIngressParts(t *testing.T) {
 		t.Fatalf("the guard failed with the ingress rows:\n%s", out)
 	}
 }
+
+var certificatesMasters = os.DirFS(must(filepath.Abs("testdata/golden-masters/qits-certificates")))
+
+// fakeCertificatesCalls asks what tlscert asks: GET with the bearer and,
+// for the serial held, If-None-Match.
+var fakeCertificatesCalls = CertificatesCalls{
+	Fetch: func(ctx context.Context, c *http.Client, url, authorization, serial string) error {
+		req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req.Header.Set("Authorization", authorization)
+		want := 200
+		if serial != "" {
+			req.Header.Set("If-None-Match", `"`+serial+`"`)
+			want = 304
+		}
+		return send(c, req, want)
+	},
+}
+
+func TestCertificatesPactHoldsTheFetch(t *testing.T) {
+	root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease + "    qits-certificates-service: { packages: [maven] }\n"})
+	t.Setenv(UpdateEnv, "true")
+	CertificatesPact(t, certificatesMasters, fakeCertificatesCalls).Run(t)
+	if t.Failed() {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(root, PactsDir, "qits-demo-service_qits-integrations-golib_qits-certificates-service.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"tlscert.Holder: getPublicCertificate (the certificate)"`,
+		`"tlscert.Holder: getPublicCertificate (the serial held)"`,
+		`"tlscert.Holder: getPublicCertificate (none yet)"`,
+		`"If-None-Match"`, `"status": 304`, `"status": 503`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the pact lacks %s", want)
+		}
+	}
+}

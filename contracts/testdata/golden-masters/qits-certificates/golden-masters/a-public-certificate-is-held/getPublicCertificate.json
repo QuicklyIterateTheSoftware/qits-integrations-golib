@@ -1,0 +1,16 @@
+{
+  "kind": "public",
+  "serial": "0a1b2c",
+  "names": [
+    "example.test",
+    "*.example.test",
+    "*.qits.example.test"
+  ],
+  "notBefore": "2026-01-01T00:00:00Z",
+  "notAfter": "2026-01-01T00:00:00Z",
+  "issuer": "opaque",
+  "staging": false,
+  "certificate": "opaque",
+  "chain": "opaque",
+  "key": "opaque"
+}
