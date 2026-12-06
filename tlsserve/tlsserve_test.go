@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,10 +193,19 @@ func TestThePlainPortServesEverythingWhileTheEdgeRoutes(t *testing.T) {
 }
 
 func TestThePlainPortServesHealthOnlyWhenDirect(t *testing.T) {
-	s := start(t, Options{Ingress: IngressDirect})
+	s := start(t, Options{Ingress: IngressDirect, HealthPaths: []string{"/q/health/ready", "/githost/q/health/live"}})
 	for path, want := range map[string]int{
-		"/q/health/ready": 200, "/githost/q/health/live": 200, "/q/health": 200,
-		"/githost/api/x": 404, "/q/healthy": 404, "/q/metrics": 404,
+		"/q/health/ready": 200, "/githost/q/health/live": 200,
+		"/q/health": 404, "/githost/api/x": 404, "/q/metrics": 404,
+		// spellings of another path that a pattern or prefix match would pass
+		"/api/x/q/health/ready":           404,
+		"/q/health/ready/../../secret":    404,
+		"/q/health/ready/x":               404,
+		"/q/health/ready/":                404,
+		"//q/health/ready":                404,
+		"/./q/health/ready":               404,
+		"/q/health%2Fready":               404,
+		"/githost/q/health/live%2F..%2Fx": 404,
 	} {
 		if code, _ := get(t, "http://"+s.plainAddr+path, ""); code != want {
 			t.Errorf("%s: %d, want %d", path, code, want)
@@ -203,9 +213,26 @@ func TestThePlainPortServesHealthOnlyWhenDirect(t *testing.T) {
 	}
 }
 
-func TestExplicitHealthPaths(t *testing.T) {
-	if !IsHealthPath("/svc/health/ready", []string{"/svc/health/"}) || IsHealthPath("/svc/healthx", []string{"/svc/health"}) {
-		t.Fatal("prefix rule")
+func TestDirectWithNoHealthPathsServesNothing(t *testing.T) {
+	s := start(t, Options{Ingress: IngressDirect})
+	if code, _ := get(t, "http://"+s.plainAddr+"/q/health/ready", ""); code != 404 {
+		t.Fatalf("%d", code)
+	}
+}
+
+func TestIsHealthPathMatchesExactlyAndOnlyCleanPaths(t *testing.T) {
+	paths := []string{"/svc/q/health/ready"}
+	for raw, want := range map[string]bool{
+		"/svc/q/health/ready": true, "/svc/q/health/ready/": false, "/svc/q/health/ready/x": false,
+		"/x/svc/q/health/ready": false, "/svc/q/health/../health/ready": false, "/svc%2Fq/health/ready": false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsHealthPath(u, paths); got != want {
+			t.Errorf("%s: %v", raw, got)
+		}
 	}
 }
 

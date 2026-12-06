@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +52,8 @@ const (
 // Only the qits-platform audience is accepted. A refused credential gets 401
 // with a Bearer and a Basic challenge; idp out of reach gets 503 with
 // Retry-After, never 401. A request with no credential gets 401, except on
-// health paths, AnonymousPaths, and pages a SessionGate admitted.
+// HealthPaths (exact), AnonymousPaths (prefixes) and pages a SessionGate
+// admitted. A path with an encoded slash or a dot segment is never anonymous.
 //
 // It also takes a bearer from a WebSocket's Sec-WebSocket-Protocol offer
 // (['qits.bearer', token]) from a loopback page or a page under the domain
@@ -73,10 +76,12 @@ type Normalizer struct {
 	// Set it when the service serves DockerRealm.
 	Realm bool
 	// AnonymousPaths are path prefixes a request with no credential may
-	// reach. A credential that is presented is always checked.
+	// reach (the path itself or below it, on segment boundaries). A
+	// credential that is presented is always checked.
 	AnonymousPaths []string
-	// HealthPaths are prefixes that are always anonymous. Empty: any path
-	// that is or ends in /q/health, or holds /q/health/.
+	// HealthPaths are paths that are anonymous on an exact match, such as
+	// /myapp/q/health/ready. None by default: nothing is anonymous that the
+	// service did not name.
 	HealthPaths []string
 	// BasicTTL, TokenTTL and CacheSize default to DefaultBasicTTL,
 	// DefaultTokenTTL and DefaultCacheSize.
@@ -197,12 +202,23 @@ func (n *Normalizer) Middleware(next http.Handler) http.Handler {
 }
 
 func (n *Normalizer) anonymous(r *http.Request) bool {
-	if SessionFrom(r.Context()) != nil || isHealthPath(r.URL.Path, n.HealthPaths) {
+	if SessionFrom(r.Context()) != nil {
 		return true
 	}
-	for _, p := range n.AnonymousPaths {
-		p = strings.TrimRight(p, "/")
-		if p != "" && (r.URL.Path == p || strings.HasPrefix(r.URL.Path, p+"/")) {
+	p, ok := cleanPath(r.URL)
+	if !ok {
+		// An encoded slash or a dot segment is never anonymous: a router
+		// further in may read it as another path.
+		return false
+	}
+	for _, h := range n.HealthPaths {
+		if p == h {
+			return true
+		}
+	}
+	for _, a := range n.AnonymousPaths {
+		a = strings.TrimRight(a, "/")
+		if a != "" && (p == a || strings.HasPrefix(p, a+"/")) {
 			return true
 		}
 	}
@@ -471,17 +487,15 @@ func stripQitsHeaders(h http.Header) {
 	}
 }
 
-func isHealthPath(path string, prefixes []string) bool {
-	if len(prefixes) == 0 {
-		return strings.HasSuffix(path, "/q/health") || strings.Contains(path, "/q/health/")
+// cleanPath is the request's path when it is already clean: no encoded
+// characters in it (RawPath empty, so no %2F), no empty, "." or ".."
+// segment, no trailing slash. Anything else is not matched against a list.
+func cleanPath(u *url.URL) (string, bool) {
+	p := u.Path
+	if u.RawPath != "" || p == "" || p[0] != '/' || path.Clean(p) != p {
+		return "", false
 	}
-	for _, p := range prefixes {
-		p = strings.TrimRight(p, "/")
-		if p != "" && (path == p || strings.HasPrefix(path, p+"/")) {
-			return true
-		}
-	}
-	return false
+	return p, true
 }
 
 func isUpgrade(r *http.Request) bool {

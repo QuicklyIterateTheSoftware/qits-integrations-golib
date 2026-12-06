@@ -50,6 +50,11 @@ func SessionFrom(ctx context.Context) *Session {
 //     <LoginOrigin><LoginPath>?return_host=…&return_path=…; anything else
 //     gets 401 with a Bearer challenge and {"error","login"}.
 //
+// A WebSocket upgrade, or a request with a method other than GET, HEAD and
+// OPTIONS, that relies on the cookie gets 403 unless its Origin (without one,
+// on a navigation, its Referer) is a page under the domain; a loopback page
+// never counts for the cookie.
+//
 // The return host is the request's host when it is the domain or at most
 // three labels under it, else qits.<domain>. The return path is a same-origin
 // path only. Put it in front of the Normalizer.
@@ -146,6 +151,13 @@ func (g *SessionGate) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if cookie := cookieValue(r, g.CookieName); cookie != "" {
+			if needsOrigin(r) && !g.sameSite(r) {
+				// A cookie goes with every request the browser makes, also one
+				// another site starts: a write or a socket on the cookie alone
+				// must come from a page of the platform.
+				http.Error(w, "this request must come from a page under the platform domain", http.StatusForbidden)
+				return
+			}
 			if s := g.introspect(r.Context(), cookie); s != nil {
 				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
 				return
@@ -236,6 +248,32 @@ func cookieValue(r *http.Request, name string) string {
 		return ""
 	}
 	return strings.Trim(c.Value, `"`)
+}
+
+// needsOrigin: a WebSocket upgrade, or a method that is not safe.
+func needsOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return isUpgrade(r)
+	}
+	return true
+}
+
+// sameSite reports whether the request's Origin passes the CORS rule with
+// credentials (under the domain; never a loopback page). Without an Origin,
+// a navigation is judged by the origin of its Referer.
+func (g *SessionGate) sameSite(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return admitsOrigin(origin, g.domain)
+	}
+	if !isNavigation(r) {
+		return false
+	}
+	ref, err := url.Parse(r.Header.Get("Referer"))
+	if err != nil || ref.Scheme == "" || ref.Host == "" {
+		return false
+	}
+	return admitsOrigin(ref.Scheme+"://"+ref.Host, g.domain)
 }
 
 // refuse sends a navigation to the login page, and answers anything else 401.

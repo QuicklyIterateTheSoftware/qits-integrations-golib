@@ -122,8 +122,11 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   - Only audience `qits-platform`. A refusal is 401 with a Bearer and a Basic
     challenge; an idp out of reach is 503 with `Retry-After: 1`, never 401
     (git's credential helper erases a credential on 401).
-  - No credential: 401, except on health paths, `AnonymousPaths` and pages a
-    `SessionGate` admitted. A credential that is presented is always checked.
+  - No credential: 401, except on `HealthPaths` (exact match),
+    `AnonymousPaths` (prefixes) and pages a `SessionGate` admitted. Nothing is
+    anonymous by default. A path with an encoded character (`%2F`), an empty,
+    `.` or `..` segment, or a trailing slash is never anonymous. A credential
+    that is presented is always checked.
   - A browser WebSocket's `['qits.bearer', <token>]` subprotocol offer moves
     into `Authorization` (403 from a page that is neither on the loopback nor
     under the domain).
@@ -136,7 +139,10 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   cookie, introspected at `<idp>/api/sessions/introspect` with the service's
   own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
   session a navigation gets 302 to `https://idp.qits.<domain>/idp/login?return_host=…&return_path=…`,
-  anything else 401.
+  anything else 401. A WebSocket upgrade, or a method other than GET, HEAD and
+  OPTIONS, that relies on the cookie alone gets 403 unless its `Origin`
+  (without one, on a navigation, its `Referer`) is a page under the domain; a
+  loopback page never counts for the cookie.
 
 The service's own `Validator.Middleware(roles…)` stays as it is behind them.
 `Normalizer` without a `Validator`, and `SessionGate` without the service's idp
@@ -156,7 +162,7 @@ Their idp calls are in `contracts.IdpPact` (set `IdpCalls.Grant`,
 - **Plain HTTP on `:8080`.** With `Ingress: "edge"` (the default) it serves
   everything, because the edge still proxies there, also for a while after
   the service set `ingress: direct`. With `Ingress: "direct"` it answers only
-  health paths (any path with `/q/health`, or `Options.HealthPaths`).
+  `Options.HealthPaths`, on an exact match of a clean path (none by default).
 - **Shutdown:** keep-alive off and still serving for 5 s, so pooled clients
   move to the next task, then a drain of at most 20 s.
 
@@ -190,6 +196,7 @@ Content-Disposition, Link`.
    tokens, err := auth.FromEnv()
    validator := auth.NewValidator()
    norm := &auth.Normalizer{Validator: validator, Client: tokens,
+   	HealthPaths:    []string{"/myapp/q/health/live", "/myapp/q/health/ready"},
    	AnonymousPaths: []string{"/myapp/api/public"}} // audit: what may be anonymous?
 
    mux := http.NewServeMux()

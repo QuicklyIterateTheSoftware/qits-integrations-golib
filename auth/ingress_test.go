@@ -263,8 +263,20 @@ func TestAnAnonymousRequestIsRefusedExceptOnHealthAndDeclaredPaths(t *testing.T)
 	idp := newMockIdp(t)
 	n := idp.normalizer()
 	n.AnonymousPaths = []string{"/ci/api/public"}
+	n.HealthPaths = []string{"/q/health/ready", "/ci/q/health"}
 	for path, want := range map[string]int{
 		"/ci/api/runs": 401, "/q/health/ready": 200, "/ci/q/health": 200, "/ci/api/public/x": 200, "/ci/api/publicx": 401,
+		"/q/health": 401, "/q/health/live": 401,
+		// spellings that a pattern or prefix match would let through
+		"/api/x/q/health/ready":             401,
+		"/ci/api/x/q/health/../secret":      401,
+		"/q/health/ready/../../ci/api/runs": 401,
+		"/q/health/ready/":                  401,
+		"//q/health/ready":                  401,
+		"/q/health%2Fready":                 401,
+		"/ci/api/public/../runs":            401,
+		"/ci/api/public/%2E%2E/runs":        401,
+		"/ci/api/public%2F..%2Fruns":        401,
 	} {
 		var s seen
 		rec := do(n.Middleware(s.handler()), request("GET", path, ""))
@@ -331,6 +343,7 @@ func TestQitsHeadersPassOnlyWithAServiceBearer(t *testing.T) {
 		"anonymous":            {"", false},
 	} {
 		var s seen
+		n.HealthPaths = []string{"/q/health"}
 		r := request("GET", "/q/health", tc.authorization)
 		r.Header.Set("X-Qits-On-Behalf-Of", "someone")
 		r.Header.Set("X-Qits-Causation-Id", "c")
@@ -609,5 +622,67 @@ func TestBelieveUntil(t *testing.T) {
 	}
 	if got := believeUntil(now, 5*time.Minute, now.Add(10*time.Second)); !got.Equal(now) {
 		t.Fatal(got)
+	}
+}
+
+func TestNoDeclaredPathsMeansNothingIsAnonymous(t *testing.T) {
+	idp := newMockIdp(t)
+	for _, path := range []string{"/q/health", "/q/health/ready", "/x/q/health/live"} {
+		if rec := do(idp.normalizer().Middleware(http.NotFoundHandler()), request("GET", path, "")); rec.Code != 401 {
+			t.Errorf("%s: %d", path, rec.Code)
+		}
+	}
+}
+
+func TestACookieAloneMustComeFromAPlatformPageToWrite(t *testing.T) {
+	idp := newMockIdp(t)
+	var s seen
+	h := idp.gate().Middleware(idp.normalizer().Middleware(s.handler()))
+	for name, tc := range map[string]struct {
+		method, origin, referer string
+		upgrade                 bool
+		want                    int
+	}{
+		"GET, no origin":               {"GET", "", "", false, 200},
+		"POST from the platform":       {"POST", "https://docs.qits.example.test", "", false, 200},
+		"POST from the apex":           {"POST", "https://example.test", "", false, 200},
+		"POST from another site":       {"POST", "https://evil.test", "", false, 403},
+		"POST from a look-alike":       {"POST", "https://example.test.evil.test", "", false, 403},
+		"POST from a loopback page":    {"POST", "http://localhost:4200", "", false, 403},
+		"POST with no origin":          {"POST", "", "", false, 403},
+		"DELETE from another site":     {"DELETE", "https://evil.test", "", false, 403},
+		"socket from the platform":     {"GET", "https://docs.qits.example.test", "", true, 200},
+		"socket from another site":     {"GET", "https://evil.test", "", true, 403},
+		"socket with no origin":        {"GET", "", "", true, 403},
+		"socket from a loopback page":  {"GET", "http://localhost", "", true, 403},
+		"navigating POST, referer ok":  {"POST", "", "https://docs.qits.example.test/docs/x", false, 200},
+		"navigating POST, referer bad": {"POST", "", "https://evil.test/x", false, 403},
+	} {
+		s = seen{}
+		r := page("docs.qits.example.test", "/docs/x", "live-session")
+		r.Method = tc.method
+		if tc.method != "POST" || tc.referer == "" {
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
+		if tc.referer != "" {
+			r.Header.Set("Referer", tc.referer)
+		}
+		if tc.upgrade {
+			r.Header.Set("Upgrade", "websocket")
+		}
+		if rec := do(h, r); rec.Code != tc.want {
+			t.Errorf("%s: %d, want %d", name, rec.Code, tc.want)
+		}
+	}
+	// A request with its own credential is not held to the origin.
+	r := page("docs.qits.example.test", "/docs/x", "live-session")
+	r.Method = "POST"
+	r.Header.Set("Origin", "https://evil.test")
+	r.Header.Set("Authorization", basic(mavenID, mavenPW))
+	if rec := do(h, r); rec.Code != 200 {
+		t.Errorf("own credential: %d", rec.Code)
 	}
 }

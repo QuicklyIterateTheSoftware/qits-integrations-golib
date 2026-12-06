@@ -30,6 +30,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"os"
 	"strings"
 	"sync"
@@ -66,11 +68,11 @@ type Options struct {
 	// PlainAddr is the plain listen address; DefaultPlainAddr when empty.
 	PlainAddr string
 	// Ingress is "edge" (default) or "direct". With "direct" the plain
-	// listener answers health paths only and 404 for everything else.
+	// listener answers HealthPaths only and 404 for everything else.
 	Ingress string
-	// HealthPaths are path prefixes the plain listener always serves. Empty:
-	// any path that is or ends in /q/health, or has /q/health/ in it
-	// (/q/health/ready, /githost/q/health/live).
+	// HealthPaths are the paths the plain listener serves with "direct", on
+	// an exact match (/q/health/ready, /githost/q/health/live). None by
+	// default: with "direct" and none named it answers nothing.
 	HealthPaths []string
 	// Hosts are the names the service serves. A TLS request for another Host
 	// gets 421. Empty: QITS_SERVED_HOSTS (comma list); empty again: no check.
@@ -215,7 +217,7 @@ func plainHandler(next http.Handler, opts Options) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !IsHealthPath(r.URL.Path, opts.HealthPaths) {
+		if !IsHealthPath(r.URL, opts.HealthPaths) {
 			http.Error(w, "this port answers health probes only; use https", http.StatusNotFound)
 			return
 		}
@@ -223,16 +225,16 @@ func plainHandler(next http.Handler, opts Options) http.Handler {
 	})
 }
 
-// IsHealthPath reports whether path is a health path: under one of prefixes,
-// or, with no prefixes, any path that is or ends in /q/health or holds
-// /q/health/.
-func IsHealthPath(path string, prefixes []string) bool {
-	if len(prefixes) == 0 {
-		return strings.HasSuffix(path, "/q/health") || strings.Contains(path, "/q/health/")
+// IsHealthPath reports whether u's path is exactly one of paths. A path with
+// an encoded character (RawPath set, so %2F), an empty, "." or ".." segment
+// or a trailing slash never matches, so no spelling of another path passes.
+func IsHealthPath(u *url.URL, paths []string) bool {
+	p := u.Path
+	if u.RawPath != "" || p == "" || p[0] != '/' || path.Clean(p) != p {
+		return false
 	}
-	for _, p := range prefixes {
-		p = strings.TrimRight(p, "/")
-		if p != "" && (path == p || strings.HasPrefix(path, p+"/")) {
+	for _, h := range paths {
+		if p == h {
 			return true
 		}
 	}
