@@ -782,10 +782,9 @@ func (c *answerContext) leaf(v any, p string) (any, error) {
 		}
 		n, _ := v.Int64()
 		return map[string]any{"pact:matcher:type": "number", "value": n}, nil
-	case string, bool:
+	default: // a string or a bool: value() handles null, objects and arrays
 		return matchers.Like(v), nil
 	}
-	return nil, c.unsupported(p, fmt.Sprintf("a %T leaf", v))
 }
 
 func (c *answerContext) array(list []any, p string) (any, error) {
