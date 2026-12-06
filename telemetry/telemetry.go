@@ -113,13 +113,12 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		}
 	}
 
-	res, err := resource.New(ctx,
+	// resource.New always returns a resource; a detector error only leaves
+	// it partial, which is good enough to export with.
+	res, _ := resource.New(ctx,
 		resource.WithFromEnv(), // OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES
 		resource.WithTelemetrySDK(),
 	)
-	if err != nil && res == nil {
-		return noop, fmt.Errorf("telemetry: resource: %w", err)
-	}
 
 	enableSDKObservability()
 
@@ -148,7 +147,7 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
 			sdkmetric.WithProducer(runtime.NewProducer()))))
-	if err := startMetrics(mp); err != nil {
+	if err := startServiceMetrics(mp); err != nil {
 		return noop, errors.Join(err, mp.Shutdown(ctx))
 	}
 	// The meter provider is global before the trace and log providers are
