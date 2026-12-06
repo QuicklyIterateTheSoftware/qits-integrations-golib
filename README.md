@@ -6,7 +6,9 @@ std-lib-first packages.
 
 | Package | What it is | Java counterpart |
 | --- | --- | --- |
-| `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. | quarkus-oidc-client, qits-auth-core |
+| `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
+| `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
+| `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
@@ -58,6 +60,8 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_MAVEN_CENTRAL_URL` | `pgtest` (where the Postgres binaries come from) | `https://mirror.qits.$QITS_DOMAIN/mirror/maven/central` |
 | `GOAUTH` (and `NETRC` for its netrc entry) | `pgtest` (the credential for qits-mirror, as go uses it) | `netrc` |
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
+| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `tlsserve.FileSourceFromEnv` (set by the deployer for `tls: wildcard`) | none: no TLS listener |
+| `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts) | none: no host check |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 
 ## A service, start to finish
@@ -98,6 +102,124 @@ the trace, the caller, the causation id and the user headers go with it.
   roles is in the `groups` claim, 503 when the idp cannot be reached.
   `qits:system` is admitted to every API (owner ruling, qits-3092). The claims
   are on the context: `auth.ClaimsFrom(ctx)`.
+
+### Reached without the edge (qits-3260)
+
+When a service terminates its own TLS (`tls: wildcard`, then `ingress: direct`
+in its `deployments.yml`), nothing in front of it checks callers any more.
+These parts do what the edge did, with the same rules (ported from qits-edge's
+`EdgeAuth`, `EdgeSessions` and `EdgeWebSocketBearer`):
+
+- `Normalizer.Middleware` accepts every credential a platform client sends and
+  hands the handler `Authorization: Bearer <JWT>`:
+  - Bearer JWT, and git's Basic `oauth2:<JWT>`: checked offline.
+  - Bearer `qits_tok_…`, or Basic with a `qits_tok_…` password: introspected at
+    `<idp>/api/tokens/introspect` with the service's own idp client; idp's
+    answer, a refusal too, is cached 15 s.
+  - Basic client id and secret (maven, npm, git): a `client_credentials` grant
+    at `<idp>/token`; an acceptance is cached up to 300 s by a SHA-256 of the
+    credential, a refusal is not cached.
+  - Only audience `qits-platform`. A refusal is 401 with a Bearer and a Basic
+    challenge; an idp out of reach is 503 with `Retry-After: 1`, never 401
+    (git's credential helper erases a credential on 401).
+  - No credential: 401, except on health paths, `AnonymousPaths` and pages a
+    `SessionGate` admitted. A credential that is presented is always checked.
+  - A browser WebSocket's `['qits.bearer', <token>]` subprotocol offer moves
+    into `Authorization` (403 from a page that is neither on the loopback nor
+    under the domain).
+  - Every inbound `X-Qits-*` header is removed unless the caller presented a
+    JWT bearer with `qits:system`.
+- `DockerRealm` serves the docker token endpoint (`GET|POST /token`): Basic
+  in, `{token, access_token, expires_in, issued_at}` out. Set
+  `Normalizer.Realm`, so a 401 names `https://<host>/token`.
+- `SessionGate.Middleware`, for routes that serve pages: the `qits-session`
+  cookie, introspected at `<idp>/api/sessions/introspect` with the service's
+  own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
+  session a navigation gets 302 to `https://idp.qits.<domain>/idp/login?return_host=…&return_path=…`,
+  anything else 401.
+
+The service's own `Validator.Middleware(roles…)` stays as it is behind them.
+`Normalizer` without a `Validator`, and `SessionGate` without the service's idp
+client or the domain, panic when wired: there is no open mode (owner ruling).
+Their idp calls are in `contracts.IdpPact` (set `IdpCalls.Grant`,
+`IntrospectToken`, `IntrospectSession`); `contracts.Guard` asks for them.
+
+## tlsserve
+
+`Serve(ctx, handler, Options)` runs the service's listeners (qits-3260):
+
+- **TLS on `:443`** when `Options.Source` is set. The certificate comes from
+  `Source.GetCertificate` on every handshake, so a new one is served without a
+  restart. HTTP/2 is offered. A request whose Host is not one of
+  `Options.Hosts` (default `QITS_SERVED_HOSTS`) gets 421, so a coalesced
+  HTTP/2 connection never reaches the wrong service.
+- **Plain HTTP on `:8080`.** With `Ingress: "edge"` (the default) it serves
+  everything, because the edge still proxies there, also for a while after
+  the service set `ingress: direct`. With `Ingress: "direct"` it answers only
+  health paths (any path with `/q/health`, or `Options.HealthPaths`).
+- **Shutdown:** keep-alive off and still serving for 5 s, so pooled clients
+  move to the next task, then a drain of at most 20 s.
+
+`FileSourceFromEnv()` reads `QITS_TLS_CERT_FILE` and `QITS_TLS_KEY_FILE`
+(full chain and key, PEM), which the deployer sets for `tls: wildcard`, and
+reloads them when either file changes (checked every minute; a swapped symlink
+counts). It returns nil when neither is set. A source with a `Run(ctx)` method
+(`*tlsserve.Files`, `*tlscert.Holder`) is run by `Serve`.
+
+Port 443 as user 1001 works because Docker 20.10 and later sets
+`net.ipv4.ip_unprivileged_port_start=0` in containers.
+
+## cors
+
+`cors.Middleware(domain)` (domain `QITS_DOMAIN` when empty) gives browsers the
+edge's rules (`EdgeCors`): an `Origin` under the domain at any depth, or the
+domain itself, https and no port, is echoed with
+`Access-Control-Allow-Credentials`; a loopback page (`http://localhost[:port]`,
+`http://127.0.0.1[:port]`) is echoed without credentials; other origins get no
+`Access-Control-Allow-Origin`. An admitted preflight is answered 204 before any
+auth (max-age 600). The middleware owns every `Access-Control-*` header, sets
+`Vary: Origin` on every response, and exposes `Location, ETag, Retry-After,
+Content-Disposition, Link`.
+
+## Adopting direct access (qits-3260)
+
+1. Release A: add `tls: wildcard` to `.config/qits/deployments.yml` and serve
+   through the packages. The edge still owns the name and proxies to 8080.
+
+   ```go
+   tokens, err := auth.FromEnv()
+   validator := auth.NewValidator()
+   norm := &auth.Normalizer{Validator: validator, Client: tokens,
+   	AnonymousPaths: []string{"/myapp/api/public"}} // audit: what may be anonymous?
+
+   mux := http.NewServeMux()
+   probes.Register(mux)
+   mux.Handle("GET /myapp/api/things", validator.Middleware(auth.RoleAdmin)(things))
+   // registry or mirror only:
+   //   norm.Realm = true
+   //   mux.Handle("/token", &auth.DockerRealm{Normalizer: norm})  // outside the Normalizer
+   // pages only:
+   //   gate := &auth.SessionGate{Client: tokens, Paths: []string{"/myapp/ui"}}
+
+   var h http.Handler = norm.Middleware(mux)
+   // h = gate.Middleware(h)
+   h = cors.Middleware("")(h)
+   h = httpx.Middleware(h)
+
+   src, err := tlsserve.FileSourceFromEnv() // nil without tls: wildcard: plain only
+   err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: src})
+   ```
+
+   Done when `curl https://<host>…` through the service's VIP works, an
+   anonymous request is refused by the service itself, and the edge path
+   still works.
+2. Add the ingress rows to the idp pact: `contracts.IdpCalls{…, Grant:
+   auth.PactGrant, IntrospectToken: auth.PactIntrospectToken,
+   IntrospectSession: auth.PactIntrospectSession}`.
+3. Release B (cutover): `ingress: direct`. qits-dns points the name at the
+   service. Rollback is `ingress: edge`.
+4. After qits-3261 the plain port answers health only (a later default of this
+   library).
 
 ## httpx
 
@@ -311,6 +433,8 @@ the package from one test package; it keeps no contract logic of its own.
    func ownPacts(t *testing.T) []contracts.ConsumerPact {
    	return []contracts.ConsumerPact{
    		contracts.IdpPact(t, idpgm.FS, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
+   		// with auth.Normalizer, DockerRealm or SessionGate, also Grant: auth.PactGrant,
+   		// IntrospectToken: auth.PactIntrospectToken, IntrospectSession: auth.PactIntrospectSession
    		contracts.EventsPact(t, eventsgm.FS, contracts.EventsCalls{Publish: eventstream.PactPublish, Body: eventstream.PactEventBody}),
    		// and, for each client of its own, a pact built from that provider's golden masters:
    		// contracts.MustReadGoldenMasters(t, othergm.FS, "qits-other-service").Pact(t, "<this repository>", nil, rows...)
@@ -365,6 +489,7 @@ the package from one test package; it keeps no contract logic of its own.
   `IdpPact` and `EventsPact` are the
   kits of the calls `auth` and qits-eventstream-golib make for a service; their
   probes (`auth.PactDiscover`, `auth.PactJWKS`, `auth.PactMint`,
+  `auth.PactGrant`, `auth.PactIntrospectToken`, `auth.PactIntrospectSession`,
   `eventstream.PactPublish`, `eventstream.PactNewest`, `eventstream.PactAfter`)
   run the libraries' real request code. A service that listens for events also
   passes its durable listeners, so `EventsPact` holds their catch-up reads as

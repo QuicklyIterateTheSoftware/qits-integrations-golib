@@ -22,6 +22,13 @@
 // Middleware refuses a request without a valid bearer with 401, and one whose
 // roles do not match with 403. qits:system is admitted to every API
 // (owner ruling 2026-12-04, qits-3092).
+//
+// # Reached without the edge
+//
+// Normalizer, DockerRealm and SessionGate are the platform edge's credential
+// checks, for a service that terminates its own TLS (qits-3260): every
+// credential form becomes a Bearer JWT, docker gets its token realm, and
+// pages get the session gate. See their docs.
 package auth
 
 // The platform's roles, as they appear in a token's "groups" claim.

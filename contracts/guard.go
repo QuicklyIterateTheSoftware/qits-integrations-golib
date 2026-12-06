@@ -51,6 +51,14 @@ var Libraries = []Library{
 		Provider: "qits-idp-service", Operations: []string{"issueToken"}},
 	{Name: "auth.Validator", Import: "qits-integrations-golib/auth", Idents: []string{"NewValidator", "Validator"},
 		Provider: "qits-idp-service", Operations: []string{"getOpenIdConfiguration", "getJwks"}},
+	// The ingress parts (qits-3260): IdpPact with IdpCalls.Grant,
+	// IntrospectToken and IntrospectSession.
+	{Name: "auth.Normalizer", Import: "qits-integrations-golib/auth", Idents: []string{"Normalizer"},
+		Provider: "qits-idp-service", Operations: []string{"issueToken", "introspectToken"}},
+	{Name: "auth.DockerRealm", Import: "qits-integrations-golib/auth", Idents: []string{"DockerRealm"},
+		Provider: "qits-idp-service", Operations: []string{"issueToken", "introspectToken"}},
+	{Name: "auth.SessionGate", Import: "qits-integrations-golib/auth", Idents: []string{"SessionGate"},
+		Provider: "qits-idp-service", Operations: []string{"introspectSession"}},
 	{Name: "eventstream.New", Import: "qits-eventstream-golib", Idents: []string{"New"},
 		Provider: "qits-events-service", Operations: []string{"publishEvent"}},
 	// A durable listener's catch-up reads qits-events: EventsPact with EventsCalls.Listeners.

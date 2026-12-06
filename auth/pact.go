@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // The calls this package makes to qits-idp, one step each, for a consumer's
@@ -48,4 +49,46 @@ func PactMint(ctx context.Context, client *http.Client, tokenURL, clientID, clie
 		err = fmt.Errorf("auth: the idp answered no token")
 	}
 	return err
+}
+
+// PactGrant spends a caller's Basic client id and secret (authorization, as
+// the caller sent it) at <idpURL>/token, as Normalizer and DockerRealm do.
+// It fails unless idp issued a token; a refusal is an error too.
+func PactGrant(ctx context.Context, client *http.Client, idpURL, authorization string) error {
+	credential, ok := strings.CutPrefix(authorization, "Basic ")
+	if !ok {
+		return fmt.Errorf("auth: %q is no HTTP Basic credential", authorization)
+	}
+	status, token, _, err := grantCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), credential)
+	return pactAnswer("grant", status, token != "", err)
+}
+
+// PactIntrospectToken asks <idpURL>/api/tokens/introspect about token with
+// the service's own client, as Normalizer does for a qits_tok_ credential.
+// It fails unless idp answered the JWT the token stands for.
+func PactIntrospectToken(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, token string) error {
+	own := basicOf(&ClientCredentials{ClientID: clientID, ClientSecret: clientSecret})
+	status, jwt, _, err := tokenIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, token)
+	return pactAnswer("token introspection", status, jwt != "", err)
+}
+
+// PactIntrospectSession asks <idpURL>/api/sessions/introspect about a
+// session cookie with the service's own client, as SessionGate does. It
+// fails unless idp answered a session naming a user.
+func PactIntrospectSession(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, cookie string) error {
+	own := basicOf(&ClientCredentials{ClientID: clientID, ClientSecret: clientSecret})
+	status, s, err := sessionIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, cookie)
+	return pactAnswer("session introspection", status, s != nil, err)
+}
+
+func pactAnswer(call string, status int, held bool, err error) error {
+	switch {
+	case err != nil:
+		return err
+	case status != http.StatusOK:
+		return refusedBecause(fmt.Sprintf("auth: the idp refused the %s with %d", call, status))
+	case !held:
+		return fmt.Errorf("auth: the idp's %s answer holds nothing usable", call)
+	}
+	return nil
 }

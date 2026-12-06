@@ -1,0 +1,107 @@
+package contracts
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// The ingress calls as plain requests: what auth's Normalizer and SessionGate
+// ask qits-idp. auth's own probes are tested in auth.
+var fakeIngressCalls = func() IdpCalls {
+	c := fakeIdpCalls
+	post := func(ctx context.Context, client *http.Client, url, auth, ctype, body string) error {
+		req, _ := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(body))
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Content-Type", ctype)
+		return send(client, req, 200)
+	}
+	c.Grant = func(ctx context.Context, client *http.Client, idp, authorization string) error {
+		return post(ctx, client, idp+"/token", authorization, "application/x-www-form-urlencoded", "grant_type=client_credentials")
+	}
+	introspect := func(path string) func(context.Context, *http.Client, string, string, string, string) error {
+		return func(ctx context.Context, client *http.Client, idp, id, secret, value string) error {
+			req, _ := http.NewRequestWithContext(ctx, "POST", idp+path, strings.NewReader(`{"token":"`+value+`"}`))
+			req.SetBasicAuth(id, secret)
+			req.Header.Set("Content-Type", "application/json")
+			return send(client, req, 200)
+		}
+	}
+	c.IntrospectToken = introspect("/api/tokens/introspect")
+	c.IntrospectSession = introspect("/api/sessions/introspect")
+	return c
+}()
+
+func TestIdpPactHoldsTheIngressCalls(t *testing.T) {
+	root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
+	t.Setenv(UpdateEnv, "true")
+	IdpPact(t, idpMasters, fakeIngressCalls).Run(t)
+	if t.Failed() {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(root, PactsDir, "qits-demo-service_qits-integrations-golib_qits-idp-service.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pact struct {
+		Interactions []struct {
+			Description    string
+			ProviderState  string                  `json:"providerState"`
+			ProviderStates []struct{ Name string } `json:"providerStates"`
+			Response       struct{ Status int }
+		}
+	}
+	if err := json.Unmarshal(raw, &pact); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, i := range pact.Interactions {
+		got = append(got, i.Description)
+	}
+	sort.Strings(got)
+	want := []string{
+		"auth.ClientCredentials: issueToken",
+		"auth.Normalizer: introspectToken (a deleted token)",
+		"auth.Normalizer: introspectToken (a live token)",
+		"auth.Normalizer: issueToken (a caller's client id and secret)",
+		"auth.Normalizer: issueToken (a wrong secret)",
+		"auth.SessionGate: introspectSession (a live session)",
+		"auth.SessionGate: introspectSession (no session)",
+		"auth.Validator: getJwks",
+		"auth.Validator: getOpenIdConfiguration",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("interactions:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+func childIngressGuard(t *testing.T) {
+	fakeRepo(t, map[string]string{
+		ReleaseConfig: declaredRelease,
+		"main.go":     "package main\n\nimport \"example.test/qits-integrations-golib/auth\"\n\nvar _ = auth.SessionGate{}\n\nfunc main() {}\n",
+	})
+	calls := fakeIdpCalls
+	if os.Getenv("CHILD_PASS") != "" {
+		calls = fakeIngressCalls
+	}
+	Guard(t, GuardOptions{Pacts: []ConsumerPact{IdpPact(t, idpMasters, calls)}})
+}
+
+func TestGuardWantsTheIngressRowsForTheIngressParts(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		childIngressGuard(t)
+		return
+	}
+	out, err := runChild(t, "TestGuardWantsTheIngressRowsForTheIngressParts")
+	if want := "uses auth.SessionGate, which calls qits-idp-service introspectSession, and no pact holds that operation"; err == nil || !strings.Contains(out, want) {
+		t.Errorf("the guard did not say %q:\n%s", want, out)
+	}
+	if out, err := runChild(t, "TestGuardWantsTheIngressRowsForTheIngressParts", "CHILD_PASS=1"); err != nil {
+		t.Fatalf("the guard failed with the ingress rows:\n%s", out)
+	}
+}

@@ -1,0 +1,312 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Defaults of the SessionGate.
+const (
+	DefaultSessionCookie     = "qits-session"
+	DefaultLoginPath         = "/idp/login"
+	DefaultSessionTTL        = 30 * time.Second
+	DefaultSessionStaleGrace = 60 * time.Second
+)
+
+// Session is the browser session a SessionGate admitted. It is a gate only:
+// the service still decides on a bearer for anything that needs roles.
+type Session struct {
+	UserID, Username string
+	Roles            []string
+	ExpiresAt        time.Time
+}
+
+type sessionKey struct{}
+
+// SessionFrom returns the session a SessionGate admitted, or nil.
+func SessionFrom(ctx context.Context) *Session {
+	s, _ := ctx.Value(sessionKey{}).(*Session)
+	return s
+}
+
+// SessionGate is the platform edge's browser gate (EdgeSessions), done by
+// the service for the routes that serve pages (qits-3260). It reads the
+// opaque qits-session cookie, which idp sets for the whole domain, and asks
+// <idp>/api/sessions/introspect about it with this service's own idp client.
+//
+//   - A request that carries a Bearer or Basic credential, or offers the
+//     WebSocket bearer, passes on untouched: the Normalizer judges it.
+//   - A live session passes, with SessionFrom(ctx) set and no identity
+//     header written. idp's answer is cached for CacheTTL; while idp cannot
+//     be reached a cached session answers for StaleGrace more.
+//   - Without one, a navigation gets 302 to
+//     <LoginOrigin><LoginPath>?return_host=…&return_path=…; anything else
+//     gets 401 with a Bearer challenge and {"error","login"}.
+//
+// The return host is the request's host when it is the domain or at most
+// three labels under it, else qits.<domain>. The return path is a same-origin
+// path only. Put it in front of the Normalizer.
+type SessionGate struct {
+	// Client is this service's own idp client. Required.
+	Client *ClientCredentials
+	// IdpURL defaults to IdpURL().
+	IdpURL string
+	// Domain defaults to QITS_DOMAIN. Required.
+	Domain string
+	// Paths are the gated path prefixes; empty gates every path it wraps.
+	Paths []string
+	// CookieName defaults to qits-session, LoginPath to /idp/login,
+	// LoginOrigin to https://idp.qits.<domain>.
+	CookieName, LoginPath, LoginOrigin string
+	// CacheTTL, StaleGrace and CacheSize default to DefaultSessionTTL,
+	// DefaultSessionStaleGrace and DefaultCacheSize.
+	CacheTTL, StaleGrace time.Duration
+	CacheSize            int
+	// HTTPClient makes the idp calls; a 5 s timeout when nil.
+	HTTPClient *http.Client
+	// RetryWindow defaults to DefaultIdpRetryWindow.
+	RetryWindow time.Duration
+	// Now is the clock; time.Now when nil.
+	Now func() time.Time
+	// Log defaults to slog.Default().
+	Log *slog.Logger
+
+	once     sync.Once
+	domain   string
+	sessions *lru[cachedSession]
+	idp      idpCaller
+}
+
+type cachedSession struct {
+	session    *Session
+	freshUntil time.Time
+}
+
+func (g *SessionGate) setUp() {
+	if basicOf(g.Client) == "" {
+		panic("auth: a SessionGate needs this service's idp client (QITS_RESOURCE_IDP_CLIENT_ID and _SECRET) to introspect sessions")
+	}
+	g.domain = g.Domain
+	if g.domain == "" {
+		g.domain = os.Getenv("QITS_DOMAIN")
+	}
+	g.domain = strings.ToLower(strings.Trim(strings.TrimSpace(g.domain), "."))
+	if g.domain == "" {
+		panic("auth: a SessionGate needs the domain (QITS_DOMAIN)")
+	}
+	if g.CookieName == "" {
+		g.CookieName = DefaultSessionCookie
+	}
+	if g.LoginPath == "" {
+		g.LoginPath = DefaultLoginPath
+	}
+	if g.LoginOrigin == "" {
+		g.LoginOrigin = "https://idp.qits." + g.domain
+	}
+	if g.CacheTTL <= 0 {
+		g.CacheTTL = DefaultSessionTTL
+	}
+	if g.StaleGrace <= 0 {
+		g.StaleGrace = DefaultSessionStaleGrace
+	}
+	g.sessions = newLRU[cachedSession](g.CacheSize)
+	g.idp = newIdpCaller(g.HTTPClient, g.RetryWindow)
+}
+
+func (g *SessionGate) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
+}
+
+func (g *SessionGate) log() *slog.Logger {
+	if g.Log != nil {
+		return g.Log
+	}
+	return slog.Default()
+}
+
+// Middleware gates the paths as described on SessionGate. Wiring it without
+// the service's idp client or the domain panics: the gate must not start
+// open.
+func (g *SessionGate) Middleware(next http.Handler) http.Handler {
+	g.once.Do(g.setUp)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.gated(r.URL.Path) || carriesCredential(r.Header.Get("Authorization")) ||
+			(isUpgrade(r) && offersBearer(r.Header)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if cookie := cookieValue(r, g.CookieName); cookie != "" {
+			if s := g.introspect(r.Context(), cookie); s != nil {
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
+				return
+			}
+		}
+		g.refuse(w, r)
+	})
+}
+
+func (g *SessionGate) gated(path string) bool {
+	if len(g.Paths) == 0 {
+		return true
+	}
+	for _, p := range g.Paths {
+		p = strings.TrimRight(p, "/")
+		if p == "" || path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// introspect returns the live session cookie stands for, or nil.
+func (g *SessionGate) introspect(ctx context.Context, cookie string) *Session {
+	key := fingerprint(cookie)
+	now := g.now()
+	known, cached := g.sessions.get(key)
+	if cached && now.Before(known.freshUntil) && now.Before(known.session.ExpiresAt) {
+		return known.session
+	}
+	status, s, err := sessionIntrospectCall(ctx, g.idp, idpBase(g.IdpURL, nil), basicOf(g.Client), cookie)
+	if err != nil {
+		// Not an answer: idp is away, as a redeploy looks.
+		moment := g.now()
+		if cached && moment.Before(known.freshUntil.Add(g.StaleGrace)) && moment.Before(known.session.ExpiresAt) {
+			g.log().Warn("the idp is unreachable; a cached session answers for a while longer", "error", err)
+			return known.session
+		}
+		g.log().Error("could not introspect a session", "error", err)
+		return nil
+	}
+	if status != http.StatusOK || s == nil {
+		// idp decided: logout, revocation, expiry. The belief goes now.
+		g.sessions.remove(key)
+		return nil
+	}
+	g.sessions.put(key, cachedSession{s, g.now().Add(g.CacheTTL)})
+	return s
+}
+
+func readSession(body []byte) *Session {
+	var got struct {
+		UserID    string   `json:"userId"`
+		Username  string   `json:"username"`
+		Roles     []string `json:"roles"`
+		ExpiresAt string   `json:"expiresAt"`
+	}
+	if json.Unmarshal(body, &got) != nil || !headerSafe(got.UserID) || !headerSafe(got.Username) {
+		return nil
+	}
+	s := &Session{UserID: got.UserID, Username: got.Username, ExpiresAt: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)}
+	for _, role := range got.Roles {
+		if role = strings.TrimSpace(role); role != "" && headerSafe(role) && !strings.Contains(role, ",") {
+			s.Roles = append(s.Roles, role)
+		}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(got.ExpiresAt)); err == nil {
+		s.ExpiresAt = t
+	}
+	return s
+}
+
+func headerSafe(v string) bool {
+	if strings.TrimSpace(v) == "" {
+		return false
+	}
+	for _, c := range v {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func cookieValue(r *http.Request, name string) string {
+	c, err := r.Cookie(name)
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(c.Value, `"`)
+}
+
+// refuse sends a navigation to the login page, and answers anything else 401.
+func (g *SessionGate) refuse(w http.ResponseWriter, r *http.Request) {
+	location := g.loginLocation(r)
+	w.Header().Set("Cache-Control", "no-store")
+	if isNavigation(r) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusFound)
+		return
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer realm="qits"`)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication required", "login": location})
+}
+
+// isNavigation: Sec-Fetch-Mode navigate, or without that header a GET that
+// accepts text/html.
+func isNavigation(r *http.Request) bool {
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" {
+		return strings.EqualFold(strings.TrimSpace(mode), "navigate")
+	}
+	return r.Method == http.MethodGet && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+func (g *SessionGate) loginLocation(r *http.Request) string {
+	host := authorityOf(r.Host)
+	if host == "" || !browserHost(host, g.domain) {
+		host = "qits." + g.domain
+	}
+	return strings.TrimRight(g.LoginOrigin, "/") + g.LoginPath +
+		"?return_host=" + url.QueryEscape(host) + "&return_path=" + url.QueryEscape(redirectTarget(r.URL.RequestURI()))
+}
+
+// browserHost: the domain itself, or at most three labels under it, no port.
+func browserHost(host, domain string) bool {
+	if host == domain {
+		return true
+	}
+	lead, ok := strings.CutSuffix(host, "."+domain)
+	return ok && lead != "" && strings.Count(lead, ".") < 3
+}
+
+// authorityOf is a Host header as a lower-case host[:port], or "" when it is
+// not a plain authority.
+func authorityOf(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, `/\@?#`) {
+		return ""
+	}
+	u, err := url.Parse("https://" + raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// redirectTarget is uri when it is a same-origin path, else "/".
+func redirectTarget(uri string) string {
+	if strings.TrimSpace(uri) == "" {
+		return "/"
+	}
+	for _, c := range uri {
+		if c < 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
+	p := strings.ReplaceAll(uri, `\`, "/")
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/"
+	}
+	return uri
+}

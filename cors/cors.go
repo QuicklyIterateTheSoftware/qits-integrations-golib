@@ -1,0 +1,160 @@
+// Package cors gives a service the CORS rules the platform edge applied, so a
+// service that terminates its own TLS (qits-3260) answers browsers the same.
+//
+//   - An Origin under the platform domain, at any depth, or the domain itself,
+//     https and no port, is echoed with Access-Control-Allow-Credentials.
+//   - A loopback page (http://localhost[:port], http://127.0.0.1[:port]) is
+//     echoed without credentials: an SPA under ng serve calls with a bearer,
+//     never with the session cookie (owner ruling, epic qits-112).
+//   - Any other origin gets no Access-Control-Allow-Origin.
+//   - An admitted preflight (OPTIONS with Origin and
+//     Access-Control-Request-Method) is answered 204 here, before any auth.
+//   - The middleware owns every Access-Control-* header: whatever the handler
+//     set under that prefix is replaced.
+//   - Vary: Origin goes on every response.
+//
+// Exposed headers: Location, ETag, Retry-After, Content-Disposition, Link.
+// Preflight max-age: 600 s.
+package cors
+
+import (
+	"bufio"
+	"net"
+	"net/http"
+	"strings"
+)
+
+// The headers this package writes.
+const (
+	AllowOrigin      = "Access-Control-Allow-Origin"
+	AllowCredentials = "Access-Control-Allow-Credentials"
+	AllowMethods     = "Access-Control-Allow-Methods"
+	AllowHeaders     = "Access-Control-Allow-Headers"
+	ExposeHeaders    = "Access-Control-Expose-Headers"
+	MaxAge           = "Access-Control-Max-Age"
+	RequestMethod    = "Access-Control-Request-Method"
+	RequestHeaders   = "Access-Control-Request-Headers"
+
+	// Exposed is what a cross-origin script may read beyond the safelisted
+	// response headers.
+	Exposed = "Location, ETag, Retry-After, Content-Disposition, Link"
+	// PreflightMaxAge is ten minutes, in seconds.
+	PreflightMaxAge = "600"
+)
+
+const prefix = "access-control-"
+
+// Middleware applies the rules for domain (QITS_DOMAIN when empty).
+func Middleware(domain string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			credentials := admitsOrigin(origin, domain)
+			if !credentials && !isLoopback(origin) {
+				origin = ""
+			}
+			var pre *preflight
+			if origin != "" && isPreflight(r) {
+				pre = &preflight{method: r.Header.Get(RequestMethod), headers: r.Header.Get(RequestHeaders)}
+			}
+			rule := func(h http.Header) { applyRule(h, origin, credentials, pre) }
+			if pre != nil {
+				rule(w.Header())
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			cw := &writer{ResponseWriter: w, apply: rule}
+			next.ServeHTTP(cw, r)
+			cw.fix()
+		})
+	}
+}
+
+type preflight struct{ method, headers string }
+
+func isPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions && r.Header.Get("Origin") != "" && r.Header.Get(RequestMethod) != ""
+}
+
+// applyRule writes the rule onto one response's headers: every Access-Control-*
+// header is dropped, then this package's own are written. origin is the
+// admitted origin, or "" for a foreign or absent one; credentials is true
+// under the domain and false for a loopback page; pre is the preflight being
+// answered, or nil.
+func applyRule(h http.Header, origin string, credentials bool, pre *preflight) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), prefix) {
+			delete(h, name)
+		}
+	}
+	vary(h, "Origin")
+	if origin == "" {
+		return
+	}
+	h.Set(AllowOrigin, origin)
+	if credentials {
+		h.Set(AllowCredentials, "true")
+	}
+	if pre == nil {
+		h.Set(ExposeHeaders, Exposed)
+		return
+	}
+	h.Set(AllowMethods, pre.method)
+	if strings.TrimSpace(pre.headers) != "" {
+		h.Set(AllowHeaders, pre.headers)
+	}
+	h.Set(MaxAge, PreflightMaxAge)
+	vary(h, RequestMethod)
+	vary(h, RequestHeaders)
+}
+
+// vary adds one name to Vary, once.
+func vary(h http.Header, want string) {
+	for _, v := range h.Values("Vary") {
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "*" || strings.EqualFold(tok, want) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", want)
+}
+
+// writer applies the rule once, just before the head is written.
+type writer struct {
+	http.ResponseWriter
+	apply func(http.Header)
+	done  bool
+}
+
+func (w *writer) fix() {
+	if !w.done {
+		w.done = true
+		w.apply(w.ResponseWriter.Header())
+	}
+}
+
+func (w *writer) WriteHeader(code int) {
+	w.fix()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *writer) Write(b []byte) (int, error) {
+	w.fix()
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush keeps SSE working through the middleware.
+func (w *writer) Flush() {
+	w.fix()
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Hijack keeps WebSocket upgrades working. A WebSocket needs no CORS.
+func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+// Unwrap lets http.ResponseController reach the real writer.
+func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }

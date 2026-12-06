@@ -3,6 +3,78 @@
   "provider": "qits-idp",
   "states": [
     {
+      "name": "a commissioned token",
+      "slug": "a-commissioned-token",
+      "params": {
+        "authorization": "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==",
+        "callerClientId": "test-broad",
+        "token": "qits_tok_0000000000000000000000000000000000000000001",
+        "tokenId": "00000000-0000-4000-8000-000000000001"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "introspectToken",
+          "method": "POST",
+          "path": "/idp/api/tokens/introspect",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/json",
+          "body": {
+            "token": "{token}"
+          },
+          "status": 200,
+          "file": "a-commissioned-token/introspectToken.json",
+          "frozen": {
+            "ids": [
+              "$.tokenId"
+            ],
+            "instants": [],
+            "strings": [
+              "$.subject",
+              "$.roles[*]",
+              "$.accessToken"
+            ],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "a commissioned token that was deleted",
+      "slug": "a-commissioned-token-that-was-deleted",
+      "params": {
+        "authorization": "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==",
+        "callerClientId": "test-broad",
+        "token": "qits_tok_0000000000000000000000000000000000000000001",
+        "tokenId": "00000000-0000-4000-8000-000000000001"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "introspectToken",
+          "method": "POST",
+          "path": "/idp/api/tokens/introspect",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/json",
+          "body": {
+            "token": "{token}"
+          },
+          "status": 404,
+          "file": "a-commissioned-token-that-was-deleted/introspectToken.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
       "name": "a published signing key",
       "slug": "a-published-signing-key",
       "params": {
@@ -65,6 +137,107 @@
             "strings": [
               "$.access_token"
             ],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "a service client presenting a wrong secret",
+      "slug": "a-service-client-presenting-a-wrong-secret",
+      "params": {
+        "audience": "qits-platform",
+        "authorization": "Basic dGVzdC1icm9hZDpub3QtdGVzdC1icm9hZC1zZWNyZXQ=",
+        "callerClientId": "test-broad"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "issueToken",
+          "method": "POST",
+          "path": "/idp/token",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/x-www-form-urlencoded",
+          "body": "grant_type=client_credentials&audience={audience}",
+          "status": 401,
+          "file": "a-service-client-presenting-a-wrong-secret/issueToken.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "a signed-in person",
+      "slug": "a-signed-in-person",
+      "params": {
+        "authorization": "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==",
+        "callerClientId": "test-broad",
+        "sessionToken": "0000000000000000000000000000000000000000001",
+        "userId": "00000000-0000-4000-8000-000000000001"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "introspectSession",
+          "method": "POST",
+          "path": "/idp/api/sessions/introspect",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/json",
+          "body": {
+            "token": "{sessionToken}"
+          },
+          "status": 200,
+          "file": "a-signed-in-person/introspectSession.json",
+          "frozen": {
+            "ids": [
+              "$.userId"
+            ],
+            "instants": [
+              "$.expiresAt"
+            ],
+            "strings": [
+              "$.username"
+            ],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "no session with the given token",
+      "slug": "no-session-with-the-given-token",
+      "params": {
+        "authorization": "Basic dGVzdC1icm9hZDp0ZXN0LWJyb2FkLXNlY3JldA==",
+        "callerClientId": "test-broad",
+        "sessionToken": "contract-unknown-session"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "introspectSession",
+          "method": "POST",
+          "path": "/idp/api/sessions/introspect",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "contentType": "application/json",
+          "body": {
+            "token": "{sessionToken}"
+          },
+          "status": 404,
+          "file": "no-session-with-the-given-token/introspectSession.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
             "listFilteredTo": null
           }
         }

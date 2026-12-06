@@ -28,6 +28,12 @@ type IdpCalls struct {
 	Discover func(ctx context.Context, client *http.Client, idpURL string) error
 	JWKS     func(ctx context.Context, client *http.Client, jwksURL, kid string) error
 	Mint     func(ctx context.Context, client *http.Client, tokenURL, clientID, clientSecret string) error
+	// The ingress parts' calls (qits-3260). Set them when the service uses
+	// auth.Normalizer, auth.DockerRealm or auth.SessionGate: pass
+	// auth.PactGrant, auth.PactIntrospectToken and auth.PactIntrospectSession.
+	Grant             func(ctx context.Context, client *http.Client, idpURL, authorization string) error
+	IntrospectToken   func(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, token string) error
+	IntrospectSession func(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, cookie string) error
 }
 
 // IdpPact is the pact of auth's calls, built from qits-idp's golden masters
@@ -39,8 +45,8 @@ func IdpPact(t *testing.T, masters fs.FS, calls IdpCalls) ConsumerPact {
 	t.Helper()
 	idp := MustReadGoldenMasters(t, masters, "qits-idp-service")
 	const signingKey = "a published signing key"
-	return idp.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"),
-		GoldenRow{
+	rows := []GoldenRow{
+		{
 			Trigger: OnCall("auth.Validator"), State: signingKey, OperationID: "getOpenIdConfiguration",
 			Consumes: []string{"issuer", "jwks_uri"}, Exact: []string{"issuer"},
 			Call: func(ctx context.Context, base string, _ Operation) error {
@@ -66,7 +72,73 @@ func IdpPact(t *testing.T, masters fs.FS, calls IdpCalls) ConsumerPact {
 				return calls.Mint(ctx, http.DefaultClient, base+"/idp/token", id, secret)
 			},
 		},
-	)
+	}
+	rows = append(rows, ingressRows(calls)...)
+	return idp.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"), rows...)
+}
+
+// ingressRows are the calls of auth's ingress parts, for the calls set:
+// the grant of a caller's client id and secret (Normalizer, DockerRealm), the
+// introspection of a qits_tok_ token with the service's own client
+// (Normalizer, DockerRealm) and of a session cookie (SessionGate), each
+// accepted and refused. A refusal must reach the probe as an error.
+func ingressRows(calls IdpCalls) []GoldenRow {
+	var rows []GoldenRow
+	refusedOK := func(op Operation, err error) error {
+		if op.Status >= 300 {
+			if err == nil {
+				return fmt.Errorf("contracts: the call passed, and qits-idp answers %d", op.Status)
+			}
+			return nil
+		}
+		return err
+	}
+	if calls.Grant != nil {
+		grant := func(variant, state string, consumes []string) GoldenRow {
+			return GoldenRow{
+				Trigger: OnCall("auth.Normalizer"), State: state, OperationID: "issueToken", Variant: variant,
+				RequestHeaders: map[string]string{"Authorization": "{authorization}"},
+				Body:           []byte("grant_type=client_credentials"), BodyType: "application/x-www-form-urlencoded",
+				Consumes: consumes,
+				Call: func(ctx context.Context, base string, op Operation) error {
+					return refusedOK(op, calls.Grant(ctx, http.DefaultClient, base+"/idp", op.Params["authorization"]))
+				},
+			}
+		}
+		rows = append(rows,
+			grant("(a caller's client id and secret)", "a service client calling its peers", []string{"access_token"}),
+			grant("(a wrong secret)", "a service client presenting a wrong secret", nil))
+	}
+	introspect := func(trigger, operation, variant, state, valueParam string, consumes []string,
+		call func(ctx context.Context, client *http.Client, idpURL, id, secret, value string) error) GoldenRow {
+		return GoldenRow{
+			Trigger: OnCall(trigger), State: state, OperationID: operation, Variant: variant,
+			RequestHeaders: map[string]string{"Authorization": "{authorization}"},
+			Consumes:       consumes,
+			Call: func(ctx context.Context, base string, op Operation) error {
+				id, secret, err := basicCredential(op.Params["authorization"])
+				if err != nil {
+					return err
+				}
+				return refusedOK(op, call(ctx, http.DefaultClient, base+"/idp", id, secret, op.Params[valueParam]))
+			},
+		}
+	}
+	if calls.IntrospectToken != nil {
+		rows = append(rows,
+			introspect("auth.Normalizer", "introspectToken", "(a live token)", "a commissioned token", "token",
+				[]string{"accessToken", "expiresIn"}, calls.IntrospectToken),
+			introspect("auth.Normalizer", "introspectToken", "(a deleted token)", "a commissioned token that was deleted", "token",
+				nil, calls.IntrospectToken))
+	}
+	if calls.IntrospectSession != nil {
+		rows = append(rows,
+			introspect("auth.SessionGate", "introspectSession", "(a live session)", "a signed-in person", "sessionToken",
+				[]string{"userId", "username", "roles", "expiresAt"}, calls.IntrospectSession),
+			introspect("auth.SessionGate", "introspectSession", "(no session)", "no session with the given token", "sessionToken",
+				nil, calls.IntrospectSession))
+	}
+	return rows
 }
 
 // basicCredential is the client id and secret of an HTTP Basic authorization.
