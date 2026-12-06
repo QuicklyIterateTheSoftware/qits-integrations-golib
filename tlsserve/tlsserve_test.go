@@ -138,6 +138,66 @@ func TestACertificateSwapIsServedWithoutARestart(t *testing.T) {
 	}
 }
 
+// TestASymlinkSwapWithEqualSizeAndTimeIsSeen writes the edges' layout,
+// current -> versions/<gen>/ holding lets-encrypt.crt and .key, and moves
+// current to a new generation whose files have the same size and
+// modification time as the old ones.
+func TestASymlinkSwapWithEqualSizeAndTimeIsSeen(t *testing.T) {
+	root := t.TempDir()
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	gens := []string{filepath.Join(root, "versions", "1"), filepath.Join(root, "versions", "2")}
+	for i, dir := range gens {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writePair(t, dir, int64(i+1))
+		for _, n := range []string{"tls.crt", "tls.key"} {
+			if err := os.Rename(filepath.Join(dir, n), filepath.Join(dir, "lets-encrypt"+filepath.Ext(n))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Pad each pair of files to the same size (PEM ignores trailing lines).
+	for _, n := range []string{"lets-encrypt.crt", "lets-encrypt.key"} {
+		a, _ := os.ReadFile(filepath.Join(gens[0], n))
+		b, _ := os.ReadFile(filepath.Join(gens[1], n))
+		size := max(len(a), len(b))
+		for i, raw := range [][]byte{a, b} {
+			raw = append(raw, []byte(strings.Repeat("\n", size-len(raw)))...)
+			if err := os.WriteFile(filepath.Join(gens[i], n), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(filepath.Join(gens[i], n), stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	point := func(gen string) {
+		tmp := filepath.Join(root, "current.tmp")
+		if err := os.Symlink(filepath.Join("versions", gen), tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(root, "current")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point("1")
+	src, err := FileSource(filepath.Join(root, "current", "lets-encrypt.crt"), filepath.Join(root, "current", "lets-encrypt.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	point("2")
+	if changed, err := src.Reload(); err != nil || !changed {
+		t.Fatalf("the swap was missed: changed=%v err=%v", changed, err)
+	}
+	if c, _ := src.GetCertificate(nil); c.Leaf.SerialNumber.Int64() != 2 {
+		t.Fatalf("serial %v", c.Leaf.SerialNumber)
+	}
+	if changed, _ := src.Reload(); changed {
+		t.Fatal("reloaded with nothing changed")
+	}
+}
+
 func TestABrokenPairKeepsTheOneHeld(t *testing.T) {
 	dir := t.TempDir()
 	writePair(t, dir, 7)

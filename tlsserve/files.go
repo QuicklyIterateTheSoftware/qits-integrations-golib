@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +36,16 @@ type Files struct {
 	certFile, keyFile string
 	cert              atomic.Pointer[tls.Certificate]
 	mu                sync.Mutex
-	stamp             [2]os.FileInfo
+	stamp             [2]stamp
+}
+
+// stamp is what tells a file apart from the one loaded: the path the name
+// resolves to (a moved `current` symlink names other files), the inode,
+// size and modification time. Each alone can repeat: a new version may
+// have the same size and time, and a deleted file's inode can be reused.
+type stamp struct {
+	real string
+	info os.FileInfo
 }
 
 // FileSource loads the pair now and returns a source that keeps it current.
@@ -74,13 +84,17 @@ func (f *Files) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 func (f *Files) Reload() (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var now [2]os.FileInfo
+	var now [2]stamp
 	for i, name := range []string{f.certFile, f.keyFile} {
-		fi, err := os.Stat(name)
+		real, err := filepath.EvalSymlinks(name)
 		if err != nil {
 			return false, fmt.Errorf("tlsserve: %w", err)
 		}
-		now[i] = fi
+		fi, err := os.Stat(real)
+		if err != nil {
+			return false, fmt.Errorf("tlsserve: %w", err)
+		}
+		now[i] = stamp{real: real, info: fi}
 	}
 	if f.cert.Load() != nil && same(now[0], f.stamp[0]) && same(now[1], f.stamp[1]) {
 		return false, nil
@@ -130,6 +144,7 @@ func (f *Files) log() *slog.Logger {
 	return slog.Default()
 }
 
-func same(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+func same(a, b stamp) bool {
+	return a.info != nil && b.info != nil && a.real == b.real && os.SameFile(a.info, b.info) &&
+		a.info.ModTime().Equal(b.info.ModTime()) && a.info.Size() == b.info.Size()
 }
