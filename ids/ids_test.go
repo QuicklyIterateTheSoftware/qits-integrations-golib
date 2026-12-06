@@ -76,3 +76,14 @@ func TestParseRoundTrip(t *testing.T) {
 		t.Fatalf("JSON round trip: %s, %v", raw, err)
 	}
 }
+
+func TestUnmarshalTextRefusesGarbageAndKeepsTheOldValue(t *testing.T) {
+	u := New()
+	before := u
+	if err := u.UnmarshalText([]byte("nope")); err != ErrSyntax {
+		t.Fatalf("err = %v", err)
+	}
+	if u != before {
+		t.Fatalf("value changed to %s", u)
+	}
+}

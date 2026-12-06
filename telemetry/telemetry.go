@@ -148,7 +148,7 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
 			sdkmetric.WithProducer(runtime.NewProducer()))))
-	if err := startMetrics(mp); err != nil {
+	if err := startServiceMetrics(mp); err != nil {
 		return noop, errors.Join(err, mp.Shutdown(ctx))
 	}
 	// The meter provider is global before the trace and log providers are

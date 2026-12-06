@@ -101,19 +101,3 @@ func moduleRepository(root string) (string, error) {
 	path := string(m[1])
 	return path[strings.LastIndex(path, "/")+1:], nil
 }
-
-// moduleRoot is the nearest directory at or above dir that holds go.mod.
-func moduleRoot(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return dir
-	}
-	for d := abs; ; d = filepath.Dir(d) {
-		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
-			return d
-		}
-		if filepath.Dir(d) == d {
-			return abs
-		}
-	}
-}

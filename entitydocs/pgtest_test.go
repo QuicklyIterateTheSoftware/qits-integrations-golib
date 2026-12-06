@@ -50,7 +50,10 @@ type server struct {
 
 // Run runs the package's tests and then stops its Postgres, if one was
 // started. Call it from TestMain: os.Exit(pgtest.Run(m)).
-func Run(m *testing.M) int {
+func Run(m *testing.M) int { return run(m) }
+
+// run is Run for anything that runs tests, so a test can run it.
+func run(m interface{ Run() int }) int {
 	mu.Lock()
 	inRun = true
 	mu.Unlock()
@@ -179,7 +182,13 @@ type artifact struct{ os, arch, version string }
 
 // thisPlatform names the jar for this machine, as the library would.
 func thisPlatform() (artifact, error) {
-	a := artifact{os: runtime.GOOS, arch: runtime.GOARCH, version: Version}
+	_, err := os.Stat("/etc/alpine-release")
+	return platform(runtime.GOOS, runtime.GOARCH, err == nil)
+}
+
+// platform names the jar for an os, an arch and a libc (alpine's musl or not).
+func platform(goos, goarch string, alpine bool) (artifact, error) {
+	a := artifact{os: goos, arch: goarch, version: Version}
 	switch {
 	case a.os == "linux" && a.arch == "amd64":
 	case a.os == "linux" && a.arch == "arm64", a.os == "darwin" && a.arch == "arm64":
@@ -188,7 +197,7 @@ func thisPlatform() (artifact, error) {
 	default:
 		return a, fmt.Errorf("no zonky Postgres binaries for %s/%s", a.os, a.arch)
 	}
-	if _, err := os.Stat("/etc/alpine-release"); err == nil && a.os == "linux" {
+	if alpine && a.os == "linux" {
 		a.arch += "-alpine"
 	}
 	return a, nil

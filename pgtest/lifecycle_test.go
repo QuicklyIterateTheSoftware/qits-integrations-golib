@@ -1,0 +1,428 @@
+package pgtest
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/jackc/pgx/v5"
+)
+
+func TestPlatformNamesZonkysJar(t *testing.T) {
+	cases := []struct {
+		goos, goarch string
+		alpine       bool
+		want         string
+	}{
+		{"linux", "amd64", false, "embedded-postgres-binaries-linux-amd64"},
+		{"linux", "amd64", true, "embedded-postgres-binaries-linux-amd64-alpine"},
+		{"linux", "arm64", false, "embedded-postgres-binaries-linux-arm64v8"},
+		{"linux", "arm64", true, "embedded-postgres-binaries-linux-arm64v8-alpine"},
+		{"darwin", "arm64", false, "embedded-postgres-binaries-darwin-arm64v8"},
+		{"darwin", "amd64", true, "embedded-postgres-binaries-darwin-amd64"},
+	}
+	for _, c := range cases {
+		a, err := platform(c.goos, c.goarch, c.alpine)
+		if err != nil || a.name() != c.want || a.version != Version {
+			t.Errorf("platform(%s, %s, %v) = %s %s, %v; want %s", c.goos, c.goarch, c.alpine, a.name(), a.version, err, c.want)
+		}
+	}
+	if _, err := platform("windows", "amd64", false); err == nil || !strings.Contains(err.Error(), "windows/amd64") {
+		t.Fatalf("windows: %v", err)
+	}
+	a, err := thisPlatform()
+	if err != nil || a.os != runtime.GOOS {
+		t.Fatalf("this platform: %+v %v", a, err)
+	}
+}
+
+type fakeM struct{ code int }
+
+func (m fakeM) Run() int { return m.code }
+
+// swapServer puts s in place of the package's server for one test.
+func swapServer(t *testing.T, s *server) {
+	t.Helper()
+	mu.Lock()
+	saved, savedErr := current, startErr
+	current, startErr = s, nil
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		current, startErr = saved, savedErr
+		mu.Unlock()
+	})
+}
+
+// A server that cannot stop turns a green run red, keeps a red code, and
+// still loses its directory.
+func TestRunReportsAServerThatCannotStop(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		dir := t.TempDir()
+		// Never started, so Stop fails.
+		swapServer(t, &server{pg: embeddedpostgres.NewDatabase(), dir: dir})
+		want := code
+		if code == 0 {
+			want = 1
+		}
+		if got := run(fakeM{code}); got != want {
+			t.Errorf("run with code %d = %d, want %d", code, got, want)
+		}
+		if current != nil {
+			t.Error("the server is still current")
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the server's directory is still there: %v", err)
+		}
+	}
+	swapServer(t, nil)
+	if got := run(fakeM{5}); got != 5 {
+		t.Errorf("run without a server = %d", got)
+	}
+}
+
+// stop shuts the server down and removes its directory.
+func TestStopRemovesTheServer(t *testing.T) {
+	s, err := start(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, s.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close(ctx)
+	if err := s.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.dir); !os.IsNotExist(err) {
+		t.Fatalf("the directory is still there: %v", err)
+	}
+	if conn, err := pgx.Connect(ctx, s.dsn); err == nil {
+		conn.Close(ctx)
+		t.Fatal("the server still answers")
+	}
+}
+
+// fatalTB records the first Fatal and ends the goroutine, as testing.T does.
+type fatalTB struct {
+	testing.TB
+	msg string
+}
+
+func (f *fatalTB) Helper() {}
+func (f *fatalTB) Fatal(args ...any) {
+	f.msg = fmt.Sprint(args...)
+	runtime.Goexit()
+}
+func (f *fatalTB) Fatalf(format string, args ...any) {
+	f.msg = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+func dsnFails(t *testing.T) string {
+	t.Helper()
+	tb := &fatalTB{}
+	done := make(chan string)
+	go func() {
+		defer func() { done <- tb.msg }()
+		DSN(tb)
+		tb.msg = "DSN returned"
+	}()
+	return <-done
+}
+
+func TestDSNFailsWithoutRunOrPostgres(t *testing.T) {
+	mu.Lock()
+	inRun = false
+	mu.Unlock()
+	msg := dsnFails(t)
+	mu.Lock()
+	inRun = true
+	mu.Unlock()
+	if !strings.Contains(msg, "call os.Exit(pgtest.Run(m)) from TestMain") {
+		t.Errorf("without Run: %q", msg)
+	}
+
+	swapServer(t, nil)
+	mu.Lock()
+	startErr = errors.New("no binaries")
+	mu.Unlock()
+	if msg := dsnFails(t); msg != "pgtest: no Postgres for this test: no binaries" {
+		t.Errorf("without Postgres: %q", msg)
+	}
+}
+
+// mirror is a TLS server that answers for mirror.qits.example.test, and
+// httpClient pointed at it.
+func mirror(t *testing.T, h http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(h)
+	t.Cleanup(srv.Close)
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: tr.TLSClientConfig.RootCAs, ServerName: "example.com"}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	saved := httpClient
+	httpClient = &http.Client{Transport: tr, CheckRedirect: saved.CheckRedirect}
+	t.Cleanup(func() { httpClient = saved })
+	return srv
+}
+
+func TestStartFailures(t *testing.T) {
+	t.Run("no cache directory", func(t *testing.T) {
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("HOME", "")
+		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "no cache directory") {
+			t.Fatal(err)
+		}
+	})
+
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("QITS_MAVEN_CENTRAL_URL", "")
+	t.Setenv("GOAUTH", "off")
+
+	t.Run("no QITS_DOMAIN", func(t *testing.T) {
+		t.Setenv("QITS_DOMAIN", "")
+		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "QITS_DOMAIN is not set") {
+			t.Fatal(err)
+		}
+	})
+
+	t.Setenv("QITS_DOMAIN", "example.test")
+	t.Run("a failing GOAUTH command", func(t *testing.T) {
+		t.Setenv("GOAUTH", filepath.Join(t.TempDir(), "no-such-command"))
+		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "GOAUTH command") {
+			t.Fatal(err)
+		}
+	})
+
+	a, err := thisPlatform()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	var asked []string
+	redirect := true
+	mirror(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Host+r.URL.Path)
+		sum := sha256.Sum256(body)
+		switch {
+		case redirect:
+			http.Redirect(w, r, "https://elsewhere.example/x.jar", http.StatusFound)
+		case body == nil:
+			http.NotFound(w, r)
+		case strings.HasSuffix(r.URL.Path, ".sha256"):
+			w.Write([]byte(hex.EncodeToString(sum[:]) + "  file.jar\n"))
+		default:
+			w.Write(body)
+		}
+	})
+
+	t.Run("the mirror redirects", func(t *testing.T) {
+		// The credential never follows a redirect.
+		_, err := start(io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "answered 302") || len(asked) != 1 {
+			t.Fatalf("%v, asked %v", err, asked)
+		}
+		redirect, asked = false, nil
+	})
+
+	t.Run("the mirror has no jar", func(t *testing.T) {
+		_, err := start(io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "answered 404") {
+			t.Fatal(err)
+		}
+		if asked[0] != "mirror.qits.example.test/mirror/maven/central/"+a.path() {
+			t.Fatalf("asked %v", asked)
+		}
+	})
+
+	t.Run("binaries that do not run", func(t *testing.T) {
+		body = jar(t, []byte("not an archive"))
+		if _, err := start(io.Discard); err == nil {
+			t.Fatal("garbage binaries started")
+		}
+		if got, err := os.ReadFile(a.cacheFile(filepath.Join(cache, "qits-pgtest"))); err != nil || string(got) != "not an archive" {
+			t.Fatalf("cache: %q %v", got, err)
+		}
+	})
+
+	t.Run("no temporary directory", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(cache, "no-such-dir"))
+		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "no-such-dir") {
+			t.Fatal(err)
+		}
+	})
+}
+
+// rawJar is a jar with one .txz entry stored as given, compressed by method.
+func rawJar(t *testing.T, method uint16, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateRaw(&zip.FileHeader{Name: "postgres.txz", Method: method, CompressedSize64: uint64(len(raw)), UncompressedSize64: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(raw)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestFetchFailures(t *testing.T) {
+	a := artifact{os: "linux", arch: "amd64", version: Version}
+	var body []byte
+	sumMissing := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".sha256") {
+			if sumMissing {
+				http.NotFound(w, r)
+				return
+			}
+			sum := sha256.Sum256(body)
+			w.Write([]byte(hex.EncodeToString(sum[:])))
+			return
+		}
+		w.Write(body)
+	}))
+	defer srv.Close()
+	base, _ := url.Parse(srv.URL)
+
+	fetch := func(cache string) error { return a.fetch(srv.Client(), base, nil, cache) }
+	empty := func(t *testing.T, cache string) {
+		t.Helper()
+		if entries, _ := os.ReadDir(cache); len(entries) != 0 {
+			t.Errorf("the cache holds %v", entries)
+		}
+	}
+
+	body = jar(t, []byte("x"))
+	sumMissing = true
+	if err := fetch(t.TempDir()); err == nil || !strings.Contains(err.Error(), ".sha256 answered 404") {
+		t.Errorf("no sum: %v", err)
+	}
+	sumMissing = false
+
+	body = []byte("not a zip")
+	if err := fetch(t.TempDir()); err == nil || !strings.Contains(err.Error(), "zip") {
+		t.Errorf("not a zip: %v", err)
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	zw.Create("dir/")
+	w, _ := zw.Create("README")
+	w.Write([]byte("no binaries here"))
+	zw.Close()
+	body = buf.Bytes()
+	if err := fetch(t.TempDir()); err == nil || !strings.Contains(err.Error(), "holds no .txz") {
+		t.Errorf("no txz: %v", err)
+	}
+
+	body = jar(t, []byte("x"))
+	file := filepath.Join(t.TempDir(), "a-file")
+	os.WriteFile(file, nil, 0o644)
+	if err := fetch(filepath.Join(file, "cache")); err == nil {
+		t.Error("a cache under a file was accepted")
+	}
+
+	body = rawJar(t, 99, []byte("x"))
+	cache := t.TempDir()
+	if err := fetch(cache); !errors.Is(err, zip.ErrAlgorithm) {
+		t.Errorf("unknown compression: %v", err)
+	}
+	empty(t, cache)
+
+	body = rawJar(t, zip.Deflate, []byte("not deflate data at all"))
+	cache = t.TempDir()
+	if err := fetch(cache); err == nil {
+		t.Error("broken deflate data was accepted")
+	}
+	empty(t, cache)
+}
+
+func TestGetFailures(t *testing.T) {
+	if _, err := get(http.DefaultClient, "http://a b/", nil); err == nil {
+		t.Error("a bad URL was asked")
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	addr := srv.URL
+	srv.Close()
+	if _, err := get(http.DefaultClient, addr+"/x", nil); err == nil || !strings.HasPrefix(err.Error(), "GET "+addr+"/x: ") {
+		t.Errorf("a closed server: %v", err)
+	}
+}
+
+func TestCredentialFallsThrough(t *testing.T) {
+	t.Setenv("NETRC", filepath.Join(t.TempDir(), "missing"))
+	script := filepath.Join(t.TempDir(), "goauth")
+	os.WriteFile(script, []byte("#!/bin/sh\nprintf 'https://other.example.test\\n\\nAuthorization: Bearer no\\n\\n'\n"), 0o700)
+	t.Setenv("GOAUTH", " ; git ; netrc ; "+script)
+	h, err := credential(target)
+	if err != nil || len(h) != 0 {
+		t.Fatalf("%v %v", h, err)
+	}
+
+	t.Setenv("GOAUTH", "false")
+	if _, err := credential(target); err == nil || !strings.Contains(err.Error(), "GOAUTH command false") {
+		t.Fatalf("a failing command: %v", err)
+	}
+}
+
+func TestNetrcHeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "netrc")
+	t.Setenv("NETRC", path)
+	os.WriteFile(path, []byte("machine mirror.qits.example.test login a password b machine other.example.test login c password d\n"), 0o600)
+	req := http.Request{Header: netrcHeader(target)}
+	if user, pass, ok := req.BasicAuth(); !ok || user != "a" || pass != "b" {
+		t.Errorf("first entry: %q %q %v", user, pass, ok)
+	}
+	if h := netrcHeader("://no-url"); h != nil {
+		t.Errorf("a bad target: %v", h)
+	}
+
+	os.WriteFile(path, []byte("machine mirror.qits.example.test password b\n"), 0o600)
+	if h := netrcHeader(target); h != nil {
+		t.Errorf("an entry without login: %v", h)
+	}
+
+	t.Setenv("NETRC", filepath.Join(t.TempDir(), "missing"))
+	if h := netrcHeader(target); h != nil {
+		t.Errorf("a missing file: %v", h)
+	}
+
+	home := t.TempDir()
+	os.WriteFile(filepath.Join(home, ".netrc"), []byte("machine mirror.qits.example.test login h password p\n"), 0o600)
+	t.Setenv("NETRC", "")
+	t.Setenv("HOME", home)
+	req = http.Request{Header: netrcHeader(target)}
+	if user, _, ok := req.BasicAuth(); !ok || user != "h" {
+		t.Errorf("~/.netrc: %q %v", user, ok)
+	}
+	t.Setenv("HOME", "")
+	if h := netrcHeader(target); h != nil {
+		t.Errorf("no home: %v", h)
+	}
+}

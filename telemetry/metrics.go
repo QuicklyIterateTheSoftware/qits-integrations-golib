@@ -31,6 +31,10 @@ func enableSDKObservability() {
 	_ = os.Setenv(observabilityEnvs[0], "true")
 }
 
+// startServiceMetrics is startMetrics; a test replaces it to make Setup
+// meet a failure.
+var startServiceMetrics = startMetrics
+
 // startMetrics registers every metric Setup gives a service: the Go runtime
 // (go.memory.*, go.goroutine.count, go.processor.limit, go.config.gogc), GC
 // cycles and GC CPU, the process (process.cpu.time, process.memory.*), and
