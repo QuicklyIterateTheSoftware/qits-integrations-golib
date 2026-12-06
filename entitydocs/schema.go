@@ -104,14 +104,11 @@ func migrations(dir string) ([]script, error) {
 
 func applyAndRead(ctx context.Context, dsn string, scripts []script) ([]table, error) {
 	b := make([]byte, 6)
-	_, _ = rand.Read(b) // never fails: crypto/rand crashes the program instead
-	schema := "entitydocs_" + hex.EncodeToString(b)
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		// pgx's error may quote the DSN; say only that it does not parse.
-		return nil, fmt.Errorf("the DSN does not parse")
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
 	}
-	admin, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	schema := "entitydocs_" + hex.EncodeToString(b)
+	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("connecting: %w", err)
 	}
@@ -121,6 +118,10 @@ func applyAndRead(ctx context.Context, dsn string, scripts []script) ([]table, e
 	}
 	defer func() { _, _ = admin.Exec(context.WithoutCancel(ctx), "drop schema "+schema+" cascade") }()
 
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("the DSN does not parse")
+	}
 	cfg.RuntimeParams["search_path"] = schema
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
@@ -144,24 +145,27 @@ func applyAndRead(ctx context.Context, dsn string, scripts []script) ([]table, e
 	return readTables(ctx, conn, schema)
 }
 
-// The reads below hand Query's rows to pgx.CollectRows, which reports a
-// failed query, a failed scan and a broken connection alike.
-
 func readTables(ctx context.Context, conn *pgx.Conn, schema string) ([]table, error) {
+	rows, err := conn.Query(ctx, `
+		select c.oid, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+		where n.nspname = $1 and c.relkind in ('r', 'p') and not c.relispartition
+		order by c.relname`, schema)
+	if err != nil {
+		return nil, err
+	}
 	type rel struct {
 		oid  uint32
 		name string
 	}
-	rows, _ := conn.Query(ctx, `
-		select c.oid, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
-		where n.nspname = $1 and c.relkind in ('r', 'p') and not c.relispartition
-		order by c.relname`, schema)
-	rels, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (rel, error) {
+	var rels []rel
+	for rows.Next() {
 		var r rel
-		err := row.Scan(&r.oid, &r.name)
-		return r, err
-	})
-	if err != nil {
+		if err := rows.Scan(&r.oid, &r.name); err != nil {
+			return nil, err
+		}
+		rels = append(rels, r)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	var out []table
@@ -177,30 +181,30 @@ func readTables(ctx context.Context, conn *pgx.Conn, schema string) ([]table, er
 
 func readTable(ctx context.Context, conn *pgx.Conn, oid uint32, name string) (table, error) {
 	t := table{Name: name}
-	rows, _ := conn.Query(ctx, `
+	rows, err := conn.Query(ctx, `
 		select a.attname, t.typname, not a.attnotnull,
 		       case when t.typname in ('varchar', 'bpchar') and a.atttypmod > 4 then a.atttypmod - 4 else 0 end
 		from pg_attribute a join pg_type t on t.oid = a.atttypid
 		where a.attrelid = $1 and a.attnum > 0 and not a.attisdropped
 		order by a.attnum`, oid)
-	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (column, error) {
-		var c column
-		var typ string
-		err := row.Scan(&c.Name, &typ, &c.Nullable, &c.Length)
-		c.Type = typeName(typ)
-		return c, err
-	})
 	if err != nil {
 		return t, err
 	}
-	t.Columns = columns
+	for rows.Next() {
+		var c column
+		var typ string
+		if err := rows.Scan(&c.Name, &typ, &c.Nullable, &c.Length); err != nil {
+			return t, err
+		}
+		c.Type = typeName(typ)
+		t.Columns = append(t.Columns, c)
+	}
+	if err := rows.Err(); err != nil {
+		return t, err
+	}
 
 	// Primary and foreign keys, their columns in key order.
-	type key struct {
-		kind, ref string
-		cols      []string
-	}
-	rows, _ = conn.Query(ctx, `
+	rows, err = conn.Query(ctx, `
 		select con.contype::text,
 		       array(select a.attname::text from unnest(con.conkey) with ordinality k(n, i)
 		             join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.n order by k.i),
@@ -208,42 +212,51 @@ func readTable(ctx context.Context, conn *pgx.Conn, oid uint32, name string) (ta
 		from pg_constraint con left join pg_class fc on fc.oid = con.confrelid
 		where con.conrelid = $1 and con.contype in ('p', 'f')
 		order by con.conname`, oid)
-	keys, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (key, error) {
-		var k key
-		err := row.Scan(&k.kind, &k.cols, &k.ref)
-		return k, err
-	})
 	if err != nil {
 		return t, err
 	}
-	for _, k := range keys {
-		if k.kind == "p" {
-			t.PrimaryKey = k.cols
+	for rows.Next() {
+		var kind, ref string
+		var cols []string
+		if err := rows.Scan(&kind, &cols, &ref); err != nil {
+			return t, err
+		}
+		if kind == "p" {
+			t.PrimaryKey = cols
 			continue
 		}
-		fk := foreignKey{Columns: k.cols, References: k.ref}
-		for _, name := range k.cols {
+		fk := foreignKey{Columns: cols, References: ref}
+		for _, name := range cols {
 			if c, ok := t.column(name); ok && c.Nullable {
 				fk.Optional = true
 			}
 		}
 		t.Foreign = append(t.Foreign, fk)
 	}
+	if err := rows.Err(); err != nil {
+		return t, err
+	}
 
 	// A column is unique when a unique index (a constraint's or a plain one,
 	// without a predicate or an expression) holds it alone.
-	rows, _ = conn.Query(ctx, `
+	rows, err = conn.Query(ctx, `
 		select a.attname::text
 		from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
 		where i.indrelid = $1 and i.indisunique and not i.indisprimary and i.indnatts = 1
 		  and i.indpred is null and i.indexprs is null`, oid)
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return t, err
 	}
 	unique := map[string]bool{}
-	for _, n := range names {
-		unique[n] = true
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return t, err
+		}
+		unique[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return t, err
 	}
 	for i := range t.Columns {
 		t.Columns[i].Unique = unique[t.Columns[i].Name]

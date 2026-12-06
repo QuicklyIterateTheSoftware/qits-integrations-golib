@@ -52,9 +52,14 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 		c.CheckRedirect = keepBearerOnRedirect("", allowedHosts)
 		client = &c
 	}
-	// Making a P-256 key, its CSR and its PKCS #8 form cannot fail.
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	der, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
 	csr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 	body, _ := json.Marshal(map[string]string{"csr": string(csr)})
 
@@ -88,7 +93,10 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 	if err := json.Unmarshal(raw, &answer); err != nil || answer.Certificate == "" {
 		return tls.Certificate{}, fmt.Errorf("trust: the answer holds no certificate")
 	}
-	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
 	certPEM := strings.TrimSpace(answer.Certificate) + "\n"
 	if strings.TrimSpace(answer.Chain) != "" && !strings.Contains(answer.Chain, strings.TrimSpace(answer.Certificate)) {
 		certPEM += strings.TrimSpace(answer.Chain) + "\n"

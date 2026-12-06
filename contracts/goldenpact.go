@@ -377,8 +377,10 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 	}
 	var reqBody any
 	if r.Body == nil && op.BinaryBody == nil && op.Body != nil && op.Body[0] != '"' {
-		// The index decoded, so the body is one JSON value.
-		v, _ := parseJSON(op.Body)
+		v, err := parseJSON(op.Body)
+		if err != nil {
+			return Row{}, fmt.Errorf("contracts: golden master %s/%s: the request body: %w", op.State, op.OperationID, err)
+		}
 		reqBody = requestValue(op, v)
 	}
 	params := map[string]any{}
@@ -780,9 +782,10 @@ func (c *answerContext) leaf(v any, p string) (any, error) {
 		}
 		n, _ := v.Int64()
 		return map[string]any{"pact:matcher:type": "number", "value": n}, nil
-	default: // a string or a bool: value() handles null, objects and arrays
+	case string, bool:
 		return matchers.Like(v), nil
 	}
+	return nil, c.unsupported(p, fmt.Sprintf("a %T leaf", v))
 }
 
 func (c *answerContext) array(list []any, p string) (any, error) {

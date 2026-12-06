@@ -113,12 +113,13 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		}
 	}
 
-	// resource.New always returns a resource; a detector error only leaves
-	// it partial, which is good enough to export with.
-	res, _ := resource.New(ctx,
+	res, err := resource.New(ctx,
 		resource.WithFromEnv(), // OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES
 		resource.WithTelemetrySDK(),
 	)
+	if err != nil && res == nil {
+		return noop, fmt.Errorf("telemetry: resource: %w", err)
+	}
 
 	enableSDKObservability()
 

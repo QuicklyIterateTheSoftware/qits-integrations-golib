@@ -163,8 +163,10 @@ func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op 
 	var body io.Reader
 	contentType := ""
 	if len(op.Body) > 0 && string(op.Body) != "null" {
-		// The index decoded, so the body is one JSON value.
-		v, _ := parseJSON(op.Body)
+		v, err := parseJSON(op.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if s, ok := v.(string); ok {
 			body, contentType = strings.NewReader(expand(s)), "text/plain"
 		} else {

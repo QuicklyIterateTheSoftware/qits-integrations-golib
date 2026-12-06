@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -21,7 +22,13 @@ import (
 // its first bearer, and fails unless it names an issuer and a JWKS address.
 func PactDiscover(ctx context.Context, client *http.Client, idpURL string) error {
 	v := &Validator{IdpURL: idpURL, Client: client}
-	return v.discover(ctx)
+	if err := v.discover(ctx); err != nil {
+		return err
+	}
+	if v.issuer == "" || v.jwksURI == "" {
+		return fmt.Errorf("auth: the discovery document named no issuer or jwks_uri")
+	}
+	return nil
 }
 
 // PactJWKS reads the signing keys at jwksURL, as a Validator does for a key
@@ -36,6 +43,9 @@ func PactJWKS(ctx context.Context, client *http.Client, jwksURL, kid string) err
 // ClientCredentials.Token does, and fails unless the idp answered one.
 func PactMint(ctx context.Context, client *http.Client, tokenURL, clientID, clientSecret string) error {
 	c := &ClientCredentials{TokenURL: strings.TrimRight(tokenURL, "/"), ClientID: clientID, ClientSecret: clientSecret, Client: client}
-	_, err := c.Token(ctx)
+	token, err := c.Token(ctx)
+	if err == nil && token == "" {
+		err = fmt.Errorf("auth: the idp answered no token")
+	}
 	return err
 }

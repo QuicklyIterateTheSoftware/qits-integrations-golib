@@ -428,7 +428,7 @@ func TestApplyAndReadFailures(t *testing.T) {
 	ok := []script{{"V0001__a.sql", "create table a (id int);"}}
 
 	_, err := applyAndRead(ctx, "postgres://u:secret@db:notaport/x", ok)
-	if err == nil || err.Error() != "the DSN does not parse" {
+	if err == nil || !strings.HasPrefix(err.Error(), "connecting: ") || strings.Contains(err.Error(), "secret") {
 		t.Errorf("a bad DSN: %v", err)
 	}
 
