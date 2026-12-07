@@ -259,6 +259,7 @@ func TestStartFailures(t *testing.T) {
 
 	t.Run("binaries that do not run", func(t *testing.T) {
 		body = jar(t, []byte("not an archive"))
+		pin(t, a, body)
 		if _, err := start(io.Discard); err == nil {
 			t.Fatal("garbage binaries started")
 		}
@@ -294,23 +295,13 @@ func rawJar(t *testing.T, method uint16, raw []byte) []byte {
 func TestFetchFailures(t *testing.T) {
 	a := artifact{os: "linux", arch: "amd64", version: Version}
 	var body []byte
-	sumMissing := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, ".sha256") {
-			if sumMissing {
-				http.NotFound(w, r)
-				return
-			}
-			sum := sha256.Sum256(body)
-			w.Write([]byte(hex.EncodeToString(sum[:])))
-			return
-		}
 		w.Write(body)
 	}))
 	defer srv.Close()
 	base, _ := url.Parse(srv.URL)
 
-	fetch := func(cache string) error { return a.fetch(srv.Client(), base, nil, cache) }
+	fetch := func(cache string) error { pin(t, a, body); return a.fetch(srv.Client(), base, nil, cache) }
 	empty := func(t *testing.T, cache string) {
 		t.Helper()
 		if entries, _ := os.ReadDir(cache); len(entries) != 0 {
@@ -318,12 +309,10 @@ func TestFetchFailures(t *testing.T) {
 		}
 	}
 
-	body = jar(t, []byte("x"))
-	sumMissing = true
-	if err := fetch(t.TempDir()); err == nil || !strings.Contains(err.Error(), ".sha256 answered 404") {
-		t.Errorf("no sum: %v", err)
+	unpinned := artifact{os: "plan9", arch: "386", version: Version}
+	if err := unpinned.fetch(srv.Client(), base, nil, t.TempDir()); err == nil || !strings.Contains(err.Error(), "no pinned sha256") {
+		t.Errorf("no pin: %v", err)
 	}
-	sumMissing = false
 
 	body = []byte("not a zip")
 	if err := fetch(t.TempDir()); err == nil || !strings.Contains(err.Error(), "zip") {
@@ -436,6 +425,7 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := jar(t, []byte("not an archive"))
+	pin(t, a, body)
 	var asked, auth []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, r.URL.Path)
@@ -460,7 +450,7 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 		t.Fatal("garbage binaries started")
 	}
 	want := "/artifacts/mirror/mirror/maven/central/" + a.path()
-	if len(asked) != 2 || asked[0] != want || asked[1] != want+".sha256" {
+	if len(asked) != 1 || asked[0] != want {
 		t.Fatalf("asked %v", asked)
 	}
 	for _, h := range auth {
@@ -470,5 +460,36 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 	}
 	if got, err := os.ReadFile(a.cacheFile(filepath.Join(cache, "qits-pgtest"))); err != nil || string(got) != "not an archive" {
 		t.Fatalf("cache: %q %v", got, err)
+	}
+}
+
+// A jar from a node mirror that is not the pinned one is refused and
+// nothing is cached: the http channel cannot vouch for what it serves.
+func TestATamperedJarFromANodeMirrorIsRefused(t *testing.T) {
+	a, err := thisPlatform()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := jar(t, []byte("someone else's binaries"))
+	sum := sha256.Sum256(tampered)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".sha256") { // a matching sum from the same channel changes nothing
+			w.Write([]byte(hex.EncodeToString(sum[:])))
+			return
+		}
+		w.Write(tampered)
+	}))
+	defer srv.Close()
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("QITS_DOMAIN", "example.test")
+	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/mirror/mirror/maven/central")
+	t.Setenv("GOAUTH", "off")
+	_, err = start(io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "is not the pinned "+pinnedSHA256[a.name()+"-"+a.version+".jar"]) {
+		t.Fatalf("err %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(cache, "qits-pgtest")); len(entries) != 0 {
+		t.Fatalf("the cache holds %v", entries)
 	}
 }

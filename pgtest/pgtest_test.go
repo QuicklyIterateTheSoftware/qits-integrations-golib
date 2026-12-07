@@ -40,6 +40,22 @@ func TestDSNIsAWorkingPostgresOfTheJavaMajor(t *testing.T) {
 	}
 }
 
+// pin makes body the pinned jar of a for this test.
+func pin(t *testing.T, a artifact, body []byte) {
+	t.Helper()
+	file := a.name() + "-" + a.version + ".jar"
+	saved, had := pinnedSHA256[file]
+	sum := sha256.Sum256(body)
+	pinnedSHA256[file] = hex.EncodeToString(sum[:])
+	t.Cleanup(func() {
+		if had {
+			pinnedSHA256[file] = saved
+		} else {
+			delete(pinnedSHA256, file)
+		}
+	})
+}
+
 func jar(t *testing.T, txz []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -54,25 +70,22 @@ func jar(t *testing.T, txz []byte) []byte {
 	return buf.Bytes()
 }
 
-// The download asks for exactly the artifact's two URLs, with the
-// credential, and caches the verified .txz where the library looks.
+// The download asks for exactly the artifact's jar, with the credential,
+// and caches the .txz where the library looks once the jar matches its pin.
 func TestFetchDownloadsVerifiesAndCaches(t *testing.T) {
 	a := artifact{os: "linux", arch: "amd64", version: "18.6.0"}
 	body := jar(t, []byte("the binaries"))
-	sum := sha256.Sum256(body)
+	pin(t, a, body)
 	var paths []string
 	var auth atomic.Value
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		auth.Store(r.Header.Get("Authorization"))
-		switch r.URL.Path {
-		case "/mirror/maven/central/" + a.path():
+		if r.URL.Path == "/mirror/maven/central/"+a.path() {
 			w.Write(body)
-		case "/mirror/maven/central/" + a.path() + ".sha256":
-			w.Write([]byte(hex.EncodeToString(sum[:])))
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 	base, _ := url.Parse(srv.URL + "/mirror/maven/central")
@@ -80,11 +93,8 @@ func TestFetchDownloadsVerifiesAndCaches(t *testing.T) {
 	if err := a.fetch(srv.Client(), base, http.Header{"Authorization": {"Bearer tok"}}, cache); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"/mirror/maven/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.6.0/embedded-postgres-binaries-linux-amd64-18.6.0.jar",
-		"/mirror/maven/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.6.0/embedded-postgres-binaries-linux-amd64-18.6.0.jar.sha256",
-	}
-	if strings.Join(paths, " ") != strings.Join(want, " ") || auth.Load() != "Bearer tok" {
+	want := "/mirror/maven/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.6.0/embedded-postgres-binaries-linux-amd64-18.6.0.jar"
+	if strings.Join(paths, " ") != want || auth.Load() != "Bearer tok" {
 		t.Fatalf("%v %v", paths, auth.Load())
 	}
 	got, err := os.ReadFile(filepath.Join(cache, "embedded-postgres-binaries-linux-amd64-18.6.0.txz"))
@@ -95,14 +105,38 @@ func TestFetchDownloadsVerifiesAndCaches(t *testing.T) {
 		t.Fatalf("cache holds %v", entries)
 	}
 
-	// A jar whose sum does not match leaves nothing in the cache.
-	sum = [32]byte{}
+	// A jar that is not the pinned one leaves nothing in the cache.
+	body = jar(t, []byte("other binaries"))
 	other := t.TempDir()
-	if err := a.fetch(srv.Client(), base, nil, other); err == nil || !strings.Contains(err.Error(), "sha256") {
+	if err := a.fetch(srv.Client(), base, nil, other); err == nil || !strings.Contains(err.Error(), "is not the pinned") {
 		t.Fatalf("bad sum: %v", err)
 	}
 	if entries, _ := os.ReadDir(other); len(entries) != 0 {
 		t.Fatalf("cache holds %v", entries)
+	}
+}
+
+// Every jar thisPlatform can name has a pinned sum, and nothing else does.
+func TestEveryPlatformJarIsPinned(t *testing.T) {
+	want := map[string]bool{}
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, goarch := range []string{"amd64", "arm64"} {
+			for _, alpine := range []bool{false, true} {
+				a, err := platform(goos, goarch, alpine)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want[a.name()+"-"+a.version+".jar"] = true
+			}
+		}
+	}
+	for file := range want {
+		if sum := pinnedSHA256[file]; len(sum) != 64 {
+			t.Errorf("%s: pinned %q", file, sum)
+		}
+	}
+	if len(pinnedSHA256) != len(want) {
+		t.Errorf("pinned %d jars, the platforms name %d", len(pinnedSHA256), len(want))
 	}
 }
 
@@ -116,6 +150,9 @@ func TestTheMirrorMustBeAPlatformHostOrANodeMirror(t *testing.T) {
 		"https://mirror.qits.example.test/mirror/maven/central/":         "https://mirror.qits.example.test/mirror/maven/central",
 		"http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central":    "http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central",
 		"http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central/": "http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central",
+		"http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central": "http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central",
+		"http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central":   "http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central",
+		"http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central": "http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central",
 	} {
 		t.Setenv("QITS_MAVEN_CENTRAL_URL", raw)
 		u, platform, err := mavenCentral()
@@ -127,11 +164,14 @@ func TestTheMirrorMustBeAPlatformHostOrANodeMirror(t *testing.T) {
 		"https://repo1.maven.org/maven2", "http://mirror.qits.example.test/x", "https://qits.example.test.evil/x",
 		"https://u:p@mirror.qits.example.test/x", "https://mirror.qits.example.test/x?q=1", "https://mirror.qits.example.test/x#f",
 		// node mirror look-alikes
-		"http://10.0.3.1/artifacts/mirror/mirror/maven/central",      // no port
-		"http://10.0.3.1:0/artifacts/mirror/x",                       // port 0
-		"http://10.0.3.1:99999/artifacts/mirror/x",                   // port out of range
-		"http://gateway:47380/artifacts/mirror/mirror/maven/central", // a name, not an address
-		"http://[::1]:47380/artifacts/mirror/mirror/maven/central",   // IPv6
+		"http://10.0.3.1/artifacts/mirror/mirror/maven/central",         // no port
+		"http://10.0.3.1:0/artifacts/mirror/x",                          // port 0
+		"http://10.0.3.1:99999/artifacts/mirror/x",                      // port out of range
+		"http://gateway:47380/artifacts/mirror/mirror/maven/central",    // a name, not an address
+		"http://8.8.8.8:47380/artifacts/mirror/mirror/maven/central",    // a public address
+		"http://100.96.0.1:47380/artifacts/mirror/mirror/maven/central", // shared address space, not private
+		"http://0.0.0.0:47380/artifacts/mirror/mirror/maven/central",    // unspecified
+		"http://[::1]:47380/artifacts/mirror/mirror/maven/central",      // IPv6
 		"http://[::ffff:10.0.3.1]:47380/artifacts/mirror/mirror/maven/central",
 		"https://10.0.3.1:47380/artifacts/mirror/mirror/maven/central",     // https to an address: not the platform
 		"http://10.0.3.1:47380/artifacts/registry/artifacts/maven/maven",   // not the mirror part

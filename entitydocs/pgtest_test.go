@@ -221,21 +221,35 @@ var httpClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// fetch downloads the jar and its .sha256 from base, checks the sum, and
-// writes the .txz the jar holds to the cache. A file appears in the cache
-// only once it is verified.
+// pinnedSHA256 is the SHA-256 of every jar pgtest can ask for, by file
+// name (qits-3324). The jar's binaries run in the tests, and a node mirror
+// is plain http, so the sum must not come from the channel the jar came
+// through. Each was read from the platform's https mirror and matches Maven
+// Central's .sha1 for the same jar. A new Version needs new sums here.
+var pinnedSHA256 = map[string]string{
+	"embedded-postgres-binaries-linux-amd64-18.6.0.jar":          "008ee189eaa7ca2b58bd01dd950291e638b998392cf982297acd4779ec898ac1",
+	"embedded-postgres-binaries-linux-amd64-alpine-18.6.0.jar":   "1568b3805c3a3b99b5f4f0d7f6cf16e2a39075462ed47a614bfbabd92508350d",
+	"embedded-postgres-binaries-linux-arm64v8-18.6.0.jar":        "5f54e016723afa6213925a8acb939bac52944b1d348f65c7a20f0cd2928c31be",
+	"embedded-postgres-binaries-linux-arm64v8-alpine-18.6.0.jar": "dccf3c9c8438973e6e8cd9cd511af4a2c6a88d1c90a4cc0465a8f8797808e717",
+	"embedded-postgres-binaries-darwin-amd64-18.6.0.jar":         "690941008aac9ee360820fde9bb7870a4f3dcac5e9e2f9e45e42333a436ad0f9",
+	"embedded-postgres-binaries-darwin-arm64v8-18.6.0.jar":       "8f6ed6f38195b50a40712ada8b2a12060b6193c1a6977a6eb5cff053bb5a1b89",
+}
+
+// fetch downloads the jar from base, checks it against its pinned sum, and
+// caches the .txz inside it where the library looks. Nothing is cached
+// unless the sum matches.
 func (a artifact) fetch(client *http.Client, base *url.URL, header http.Header, cache string) error {
+	file := a.name() + "-" + a.version + ".jar"
+	want, ok := pinnedSHA256[file]
+	if !ok {
+		return fmt.Errorf("%s: no pinned sha256 in pgtest; pin it before using this version or platform", file)
+	}
 	jar, err := get(client, base.String()+"/"+a.path(), header)
 	if err != nil {
 		return err
 	}
-	sum, err := get(client, base.String()+"/"+a.path()+".sha256", header)
-	if err != nil {
-		return err
-	}
-	got := sha256.Sum256(jar)
-	if want := strings.TrimSpace(string(sum)); hex.EncodeToString(got[:]) != strings.Fields(want + " x")[0] {
-		return fmt.Errorf("%s: sha256 does not match its .sha256", a.path())
+	if got := sha256.Sum256(jar); hex.EncodeToString(got[:]) != want {
+		return fmt.Errorf("%s: sha256 %s is not the pinned %s; the jar is refused", file, hex.EncodeToString(got[:]), want)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(jar), int64(len(jar)))
 	if err != nil {
@@ -314,7 +328,8 @@ func source(a artifact) (*url.URL, http.Header, error) {
 //
 //   - https under qits.$QITS_DOMAIN: the platform. Only it gets the
 //     credential.
-//   - http://<IPv4>:<port>/artifacts/mirror/<path>: the node mirror the
+//   - http://<IPv4>:<port>/artifacts/mirror/<path>, the IPv4 private,
+//     loopback or link-local: the node mirror the
 //     runner routes a CI lease to (qits-3004, qits-3324). It gets no
 //     credential.
 //
@@ -341,14 +356,18 @@ func mavenCentral() (u *url.URL, platform bool, err error) {
 		"or a node mirror address http://<IPv4>:<port>/artifacts/mirror/<path>")
 }
 
-// nodeMirror: http, an IPv4 literal with a port, and a clean path under
-// /artifacts/mirror/.
+// nodeMirror: http, a private, loopback or link-local IPv4 literal with a
+// port, and a clean path under /artifacts/mirror/.
 func nodeMirror(u *url.URL) bool {
 	if u.Scheme != "http" || u.RawPath != "" {
 		return false
 	}
 	ip := net.ParseIP(u.Hostname())
 	if ip == nil || ip.To4() == nil || strings.Contains(u.Hostname(), ":") {
+		return false
+	}
+	// The node's own gateway: never an address on the internet.
+	if !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 		return false
 	}
 	if port, err := strconv.Atoi(u.Port()); err != nil || port < 1 || port > 65535 {
