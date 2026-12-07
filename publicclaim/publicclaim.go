@@ -377,6 +377,12 @@ func (c *claimer) session(ctx context.Context, addr string, log *slog.Logger) (c
 		}
 	}()
 	if err := ctl.send(Message{Op: "claim", Prefixes: c.opts.Prefixes, Service: c.opts.Service, Version: c.opts.Version}); err != nil {
+		// yamux reports a session that shuts down while the write waits for
+		// its confirmation as ErrSessionShutdown even when the claim was
+		// written; either way the session ended before an answer (qits-3444).
+		if errors.Is(err, yamux.ErrSessionShutdown) {
+			return false, fmt.Errorf("publicclaim: the session ended before an answer to the claim: %w", err)
+		}
 		return false, fmt.Errorf("publicclaim: the claim was not sent: %w", err)
 	}
 

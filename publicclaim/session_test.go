@@ -20,14 +20,38 @@ import (
 
 // lockedBuffer is a log sink a test reads while the claimer writes to it.
 type lockedBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu    sync.Mutex
+	b     bytes.Buffer
+	waits []wait
 }
 
 func (l *lockedBuffer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	kept := l.waits[:0]
+	for _, w := range l.waits {
+		if bytes.Contains(p, []byte(w.text)) {
+			close(w.ch)
+		} else {
+			kept = append(kept, w)
+		}
+	}
+	l.waits = kept
 	return l.b.Write(p)
+}
+
+// signalOn returns a channel closed once a write to l contains text.
+func (l *lockedBuffer) signalOn(text string) <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ch := make(chan struct{})
+	l.waits = append(l.waits, wait{text, ch})
+	return ch
+}
+
+type wait struct {
+	text string
+	ch   chan struct{}
 }
 
 func (l *lockedBuffer) String() string {
@@ -187,9 +211,13 @@ func TestARequestPastTheDrainIsCutAndSaid(t *testing.T) {
 		}
 	})
 	logged := &lockedBuffer{}
+	// End only once the claim is read and the request runs: the claimed
+	// answer and the request race each other into the session, and an end
+	// before the answer is read is a release without a claim.
+	granted := logged.signalOn("claimed public prefixes")
 	c := scriptedClaimer(t, p, port, handler, logged)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { <-entered; cancel() }()
+	go func() { <-entered; <-granted; cancel() }()
 	claimed, err := c.session(ctx, "127.0.0.1", c.log)
 	close(release)
 	if !claimed || err != nil {
