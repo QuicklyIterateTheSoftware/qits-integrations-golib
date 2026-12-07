@@ -1,0 +1,58 @@
+package auth
+
+// This file is the same in auth and cors (only the package line differs), as
+// origin.go is.
+
+import "testing"
+
+func TestOriginRuleEdges(t *testing.T) {
+	for origin, want := range map[string]bool{
+		"https://example.org":           true,
+		"https://ci.qits.example.org":   true,
+		"https://..example.org":         false,
+		"https://example.org:443":       false,
+		"https://user@ci.example.org":   false,
+		"https://ci.example.org/":       false,
+		"https://ci.example.org?q":      false,
+		"https://ci.example.org#f":      false,
+		"http://ci.example.org":         false,
+		"https:opaque.example.org":      false,
+		"https://ci.example.org%zz":     false,
+		"https://":                      false,
+		"":                              false,
+		"https://exampleXorg.evil.test": false,
+	} {
+		if got := admitsOrigin(origin, " .Example.ORG. "); got != want {
+			t.Errorf("admitsOrigin(%q) = %v, want %v", origin, got, want)
+		}
+	}
+	t.Setenv("QITS_DOMAIN", "example.org")
+	if !admitsOrigin("https://ci.example.org", "") {
+		t.Error("QITS_DOMAIN is not used when the domain is empty")
+	}
+	t.Setenv("QITS_DOMAIN", "")
+	if admitsOrigin("https://ci.example.org", "") {
+		t.Error("an origin was admitted with no domain at all")
+	}
+}
+
+func TestLoopbackRuleEdges(t *testing.T) {
+	for origin, want := range map[string]bool{
+		"http://localhost":         true,
+		"http://127.0.0.1":         true,
+		"http://127.0.0.1:4200":    true,
+		"http://localhost:65535":   true,
+		"http://localhost:65536":   false,
+		"http://localhost:":        false,
+		"http://localhost:1234567": false,
+		"http://localhost:42a0":    false,
+		"http://localhostx":        false,
+		"http://127.0.0.1.evil":    false,
+		"https://localhost":        false,
+		"http://[::1]:4200":        false,
+	} {
+		if got := isLoopback(origin); got != want {
+			t.Errorf("isLoopback(%q) = %v, want %v", origin, got, want)
+		}
+	}
+}
