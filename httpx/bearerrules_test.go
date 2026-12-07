@@ -1,6 +1,6 @@
 package httpx
 
-// This file is the same in httpx, telemetry and trust (only the package line
+// This file is the same in httpx, telemetry, trust and tlscert (only the package line
 // differs), as bearerhost.go is.
 
 import (
