@@ -22,8 +22,11 @@ type fakeToggles struct {
 	srv    *httptest.Server
 	mu     sync.Mutex
 	values map[string]string // slug → raw answer body; missing: 400
-	status int               // when set, every answer has this status
-	calls  []*http.Request
+	// bySubject answers a slug per X-Qits-On-Behalf-Of, as a USER rule does:
+	// slug → subject → raw answer body.
+	bySubject map[string]map[string]string
+	status    int // when set, every answer has this status
+	calls     []*http.Request
 }
 
 func newFake(t *testing.T) *fakeToggles {
@@ -44,6 +47,9 @@ func newFake(t *testing.T) *fakeToggles {
 			return
 		}
 		v, ok := f.values[slug]
+		if per, has := f.bySubject[slug][r.Header.Get("X-Qits-On-Behalf-Of")]; has {
+			v, ok = per, true
+		}
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -181,7 +187,7 @@ func TestAnswersAreKeptPerSlugTraceAndSubject(t *testing.T) {
 func TestCacheTimeIsSettable(t *testing.T) {
 	f := newFake(t)
 	c, clk := newClient(t, f, func(o *Options) { o.CacheFor = time.Minute })
-	ctx := context.Background()
+	ctx := withTrace(context.Background(), 1)
 	_, _ = c.Bool(ctx, "on")
 	clk.advance(59 * time.Second)
 	_, _ = c.Bool(ctx, "on")
@@ -417,5 +423,73 @@ func TestCacheStaysBounded(t *testing.T) {
 	}
 	if len(c.cache) > maxEntries {
 		t.Errorf("%d entries, more than %d", len(c.cache), maxEntries)
+	}
+}
+
+// A USER rule answers per person: two subjects with the same slug, and no
+// trace, each get their own answer, also from the cache.
+func TestTwoSubjectsGetTheirOwnAnswers(t *testing.T) {
+	f := newFake(t)
+	f.bySubject = map[string]map[string]string{"beta": {"alice": "true", "bob": "false"}}
+	type subjectKey struct{}
+	c, _ := newClient(t, f, func(o *Options) {
+		o.OnBehalfOf = func(ctx context.Context) string { s, _ := ctx.Value(subjectKey{}).(string); return s }
+		// The transport stamps its own subject; the client's must win.
+		o.HTTP = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("X-Qits-On-Behalf-Of") == "" {
+				r.Header.Set("X-Qits-On-Behalf-Of", "alice")
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})}
+	})
+	alice := context.WithValue(context.Background(), subjectKey{}, "alice")
+	bob := context.WithValue(context.Background(), subjectKey{}, "bob")
+	for range 2 {
+		if v, err := c.Bool(alice, "beta"); err != nil || !v {
+			t.Fatalf("alice: %v %v", v, err)
+		}
+		if v, err := c.Bool(bob, "beta"); err != nil || v {
+			t.Fatalf("bob got %v %v, want false", v, err)
+		}
+	}
+	if f.count() != 2 {
+		t.Errorf("%d calls, want one per subject", f.count())
+	}
+	if got := f.last().Header.Get("X-Qits-On-Behalf-Of"); got != "bob" {
+		t.Errorf("the request carried %q, not the subject of the key", got)
+	}
+}
+
+// With neither a trace id nor a subject, nothing tells one caller from the
+// next, so nothing is kept: also when the transport adds a subject the client
+// cannot see.
+func TestNoIdentityIsNotCached(t *testing.T) {
+	f := newFake(t)
+	f.bySubject = map[string]map[string]string{"beta": {"alice": "true", "bob": "false"}}
+	subject := "alice"
+	c, _ := newClient(t, f, func(o *Options) {
+		o.HTTP = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			r.Header.Set("X-Qits-On-Behalf-Of", subject)
+			return http.DefaultTransport.RoundTrip(r)
+		})}
+	})
+	ctx := context.Background()
+	if v, _ := c.Bool(ctx, "beta"); !v {
+		t.Fatal("alice got false")
+	}
+	subject = "bob"
+	if v, _ := c.Bool(ctx, "beta"); v {
+		t.Error("bob got alice's answer")
+	}
+	if f.count() != 2 || len(c.cache) != 0 {
+		t.Errorf("%d calls and %d kept answers, want 2 and 0", f.count(), len(c.cache))
+	}
+
+	// OnBehalfOf set but empty: the same.
+	empty, _ := newClient(t, f, func(o *Options) { o.OnBehalfOf = func(context.Context) string { return " " } })
+	_, _ = empty.Bool(ctx, "on")
+	_, _ = empty.Bool(ctx, "on")
+	if len(empty.cache) != 0 {
+		t.Error("an answer without trace or subject was kept")
 	}
 }

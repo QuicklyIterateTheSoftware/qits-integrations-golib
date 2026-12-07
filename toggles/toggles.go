@@ -47,6 +47,9 @@ type TokenSource interface {
 	Token(ctx context.Context) (string, error)
 }
 
+// headerOnBehalfOf is httpx's header of whom the chain acts for.
+const headerOnBehalfOf = "X-Qits-On-Behalf-Of"
+
 type invalidator interface{ Invalidate() }
 
 // Options configure New.
@@ -63,9 +66,11 @@ type Options struct {
 	// AllowedHosts are further origins that may get the bearer (tests, wire
 	// aliases). https under qits.$QITS_DOMAIN always may.
 	AllowedHosts []string
-	// OnBehalfOf reads whom the call chain acts for, as the transport sends
-	// it in X-Qits-On-Behalf-Of. It is part of the cache key. With
-	// qits-integrations-golib: func(ctx context.Context) string { return httpx.From(ctx).OnBehalfOf }
+	// OnBehalfOf reads whom the call chain acts for. The client sends it as
+	// X-Qits-On-Behalf-Of itself, so the request and the cache key always
+	// hold the same subject. Without it, a call with no trace id is not
+	// cached. With qits-integrations-golib:
+	// func(ctx context.Context) string { return httpx.From(ctx).OnBehalfOf }
 	OnBehalfOf func(ctx context.Context) string
 	// CacheFor is how long an answer is kept. 0: DefaultCacheFor. Negative: no cache.
 	CacheFor time.Duration
@@ -97,7 +102,11 @@ type Client struct {
 // one chain the answer of another, so the hops of one chain could disagree,
 // and one user could get another user's value. So the key also holds the
 // trace id (what qits-toggles takes as the origin when the transport sends
-// traceparent) and the on-behalf-of subject (for calls with no trace).
+// traceparent) and the on-behalf-of subject the request carries.
+//
+// Fail closed: with neither a trace id nor a subject, the answer is not
+// kept, because nothing tells one caller from the next. The subject comes
+// from Options.OnBehalfOf, which is also what the client sends.
 type cacheKey struct{ slug, trace, onBehalfOf string }
 
 type cached struct {
@@ -183,18 +192,23 @@ func (c *Client) Bool(ctx context.Context, slug string) (bool, error) {
 	}
 	key := cacheKey{slug: slug, trace: traceID(ctx)}
 	if c.opts.OnBehalfOf != nil {
-		key.onBehalfOf = c.opts.OnBehalfOf(ctx)
+		key.onBehalfOf = strings.TrimSpace(c.opts.OnBehalfOf(ctx))
 	}
-	if v, ok := c.cached(key); ok {
-		return v, nil
+	keep := key.trace != "" || key.onBehalfOf != ""
+	if keep {
+		if v, ok := c.cached(key); ok {
+			return v, nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
-	v, err := ask(ctx, c.http, c.base, c.opts.Tokens, slug)
+	v, err := ask(ctx, c.http, c.base, c.opts.Tokens, slug, key.onBehalfOf)
 	if err != nil {
 		return false, err
 	}
-	c.store(key, v)
+	if keep {
+		c.store(key, v)
+	}
 	return v, nil
 }
 
@@ -277,7 +291,9 @@ func checkSlug(slug string) error {
 
 // ask makes the call: GET <base>/toggles/api/toggle/<slug>/boolean with the
 // bearer, once more after a 401 when the token source can drop its token.
-func ask(ctx context.Context, client *http.Client, base string, tokens TokenSource, slug string) (bool, error) {
+// onBehalfOf, when set, is sent as X-Qits-On-Behalf-Of; a transport that adds
+// the platform headers does not overwrite it.
+func ask(ctx context.Context, client *http.Client, base string, tokens TokenSource, slug, onBehalfOf string) (bool, error) {
 	u := base + "/toggles/api/toggle/" + url.PathEscape(slug) + "/boolean"
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -290,6 +306,9 @@ func ask(ctx context.Context, client *http.Client, base string, tokens TokenSour
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
+		if onBehalfOf != "" {
+			req.Header.Set(headerOnBehalfOf, onBehalfOf)
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			// url.Error names the URL, which holds no secret here.

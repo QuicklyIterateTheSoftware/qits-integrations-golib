@@ -263,7 +263,10 @@ on := flags.BoolOr(ctx, "workspaces-go", false)          // the fallback, with a
 - **The cache** keeps an answer for `CacheFor` (5 s; negative: no cache) under
   (slug, trace id, on-behalf-of). Not under the slug alone: two chains may get
   different answers (a USER rule, a freeze made before a rule change), and one
-  chain must not get another chain's answer. Errors are not kept.
+  chain must not get another chain's answer. The subject is `OnBehalfOf(ctx)`,
+  and the client sends it as `X-Qits-On-Behalf-Of` itself, so the key and the
+  request agree. With neither a trace id nor a subject, nothing is kept.
+  Errors are not kept.
 - **Pact**: `contracts.TogglesPact(t, togglesgm.FS,
   contracts.TogglesCalls{Bool: toggles.PactBool}, "<slug>", …)`, one row per
   slug the service reads; `Guard` asks for it when the code uses

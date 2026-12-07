@@ -20,7 +20,7 @@ func PactBool(ctx context.Context, client *http.Client, baseURL, authorization, 
 	if err := checkSlug(slug); err != nil {
 		return false, err
 	}
-	return ask(ctx, client, strings.TrimSuffix(baseURL, "/"), staticToken(token), slug)
+	return ask(ctx, client, strings.TrimSuffix(baseURL, "/"), staticToken(token), slug, "")
 }
 
 type staticToken string
