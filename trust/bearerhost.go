@@ -1,6 +1,6 @@
 package trust
 
-// This file is the same in httpx, telemetry, trust and tlscert (only the package line
+// This file is the same in httpx, telemetry, trust, tlscert and toggles (only the package line
 // differs): the packages of this module never import each other, so the
 // domain stays in go.mod alone. bearerhost_test.go in the root holds the
 // copies equal.

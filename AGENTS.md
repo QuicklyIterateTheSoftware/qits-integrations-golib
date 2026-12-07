@@ -38,7 +38,7 @@ skips because of its environment: a test runs or fails (owner ruling).
 - **The bearer goes only to platform hosts** (`BearerAllowed`: https under
   `qits.$QITS_DOMAIN`, plus explicit `AllowedHosts` origins), and never across
   a redirect to another host. Check before fetching a token, also on a retry.
-  `bearerhost.go` is copied in httpx, telemetry, trust and tlscert; edit all four
+  `bearerhost.go` is copied in httpx, telemetry, trust, tlscert and toggles; edit all five
   (`bearerhost_test.go` holds them equal). `pgtest/pgtest.go` is copied as
   `db/pgtest_test.go` (`pgtestcopy_test.go` holds them equal). `origin.go`
   (the origin rule) is copied in auth and cors (`origin_test.go`).

@@ -10,6 +10,7 @@ std-lib-first packages.
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
 | `publicclaim` | Claims paths of `https://public.qits.<domain>/` on every qits-public task and serves them, with release and drain on shutdown. | none (yamux over mTLS) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
+| `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
@@ -67,6 +68,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_RESOURCE_CERTIFICATE_PEM`, `_KEY`, `_SERIAL` | `tlscert.New` (the certificate the deployer injected) | none: a placeholder until the first fetch |
 | `QITS_ENVIRONMENT` (again) | `tlscert.DefaultURL` | `dev`: `https://dev-qits-certificates:8443/certificates/api/public-certificate` |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
+| `QITS_TOGGLES_URL` | `toggles.New` (an origin, no path) | `https://toggles.qits.$QITS_DOMAIN`; neither set is an error |
 
 ## A service, start to finish
 
@@ -229,6 +231,47 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
   with the states `a public certificate is held` (200), `a holder of the
   current public certificate` (304) and `no public certificate yet` (503) of
   `getPublicCertificate`, with params `authorization` and `serial`.
+
+## toggles
+
+Reads a declared boolean toggle from qits-toggles:
+`GET /toggles/api/toggle/{slug}/boolean`, which answers `true` or `false`.
+
+```go
+flags, err := toggles.New(toggles.Options{
+	Tokens:     tokens,                                     // the service's own bearer
+	HTTP:       httpx.NewClient(nil),                       // traceparent, X-Qits-On-Behalf-Of, …
+	OnBehalfOf: func(ctx context.Context) string { return httpx.From(ctx).OnBehalfOf },
+})
+on, err := flags.Bool(ctx, "workspaces-go")             // an error when qits-toggles cannot answer
+on := flags.BoolOr(ctx, "workspaces-go", false)          // the fallback, with a warning
+```
+
+- **The address** is `QITS_TOGGLES_URL`, else
+  `https://toggles.qits.$QITS_DOMAIN`. With neither, `New` fails. The bearer
+  goes only where `BearerAllowed` admits; another address fails in `New`.
+- **Errors are not values.** `Bool` returns an error when qits-toggles cannot
+  be reached, times out (2 s, `Timeout`), refuses, or declares no such slug
+  (`ErrUndeclared`, its 400). `BoolOr` takes the fallback from the caller and
+  logs a warning, at most once a minute. A 401 drops the token
+  (`Invalidate()`) and tries once more.
+- **The chain.** qits-toggles freezes the first answer per origin trace id, so
+  every hop of a call chain sees the same value. Pass `httpx.NewClient(nil)`:
+  it sends `traceparent` and `X-Qits-On-Behalf-Of`. Without
+  `X-Qits-Origin-Trace-Id`, which `httpx` does not carry yet, qits-toggles
+  takes the trace id of `traceparent` as the origin.
+- **The cache** keeps an answer for `CacheFor` (5 s; negative: no cache) under
+  (slug, trace id, on-behalf-of). Not under the slug alone: two chains may get
+  different answers (a USER rule, a freeze made before a rule change), and one
+  chain must not get another chain's answer. Errors are not kept.
+- **Pact**: `contracts.TogglesPact(t, togglesgm.FS,
+  contracts.TogglesCalls{Bool: toggles.PactBool}, "<slug>", …)`, one row per
+  slug the service reads; `Guard` asks for it when the code uses
+  `toggles.New`. The pact's path names the slug, which is how qits-toggles'
+  retirement run sees that a toggle is still used. It needs qits-toggles'
+  golden masters as a Go module, `qits.<QITS_DOMAIN>/qits-toggles-golden-masters`,
+  with the states `toggle <slug> is declared` and `a toggle slug is not
+  declared` of `getToggleBoolean`.
 
 ## publicclaim
 
@@ -539,6 +582,7 @@ the package from one test package; it keeps no contract logic of its own.
    		// with auth.Normalizer, DockerRealm or SessionGate, also Grant: auth.PactGrant,
    		// IntrospectToken: auth.PactIntrospectToken, IntrospectSession: auth.PactIntrospectSession
    		contracts.EventsPact(t, eventsgm.FS, contracts.EventsCalls{Publish: eventstream.PactPublish, Body: eventstream.PactEventBody}),
+   		// with toggles.New: contracts.TogglesPact(t, togglesgm.FS, contracts.TogglesCalls{Bool: toggles.PactBool}, "<slug>")
    		// and, for each client of its own, a pact built from that provider's golden masters:
    		// contracts.MustReadGoldenMasters(t, othergm.FS, "qits-other-service").Pact(t, "<this repository>", nil, rows...)
    	}

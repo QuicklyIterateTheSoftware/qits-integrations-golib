@@ -1,0 +1,60 @@
+{
+  "formatVersion": 1,
+  "provider": "qits-toggles",
+  "states": [
+    {
+      "name": "a toggle slug is not declared",
+      "slug": "a-toggle-slug-is-not-declared",
+      "params": {
+        "authorization": "Bearer contract-qits-consumer",
+        "slug": "no-such-toggle"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "getToggleBoolean",
+          "method": "GET",
+          "path": "/toggles/api/toggle/{slug}/boolean",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "status": 400,
+          "file": "a-toggle-slug-is-not-declared/getToggleBoolean.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "toggle toggles-smoke is declared",
+      "slug": "toggle-toggles-smoke-is-declared",
+      "params": {
+        "authorization": "Bearer contract-qits-consumer",
+        "slug": "toggles-smoke"
+      },
+      "dependsOn": [],
+      "operations": [
+        {
+          "operationId": "getToggleBoolean",
+          "method": "GET",
+          "path": "/toggles/api/toggle/{slug}/boolean",
+          "headers": {
+            "Authorization": "{authorization}"
+          },
+          "status": 200,
+          "file": "toggle-toggles-smoke-is-declared/getToggleBoolean.json",
+          "frozen": {
+            "ids": [],
+            "instants": [],
+            "strings": [],
+            "listFilteredTo": null
+          }
+        }
+      ]
+    }
+  ]
+}

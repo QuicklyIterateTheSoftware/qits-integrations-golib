@@ -70,6 +70,8 @@ var Libraries = []Library{
 		Provider: "qits-certificates-service"},
 	{Name: "tlscert.New", Import: "qits-integrations-golib/tlscert", Idents: []string{"New", "Holder"},
 		Provider: "qits-certificates-service", Operations: []string{"getPublicCertificate"}},
+	{Name: "toggles.New", Import: "qits-integrations-golib/toggles", Idents: []string{"New", "Client"},
+		Provider: "qits-toggles-service", Operations: []string{"getToggleBoolean"}},
 	{Name: "telemetry.Setup", Import: "qits-integrations-golib/telemetry", Idents: []string{"Setup"},
 		Exempt: "the OTLP export to qits-observability is an exporter's protocol, not a REST API; the Java services exclude it too"},
 }

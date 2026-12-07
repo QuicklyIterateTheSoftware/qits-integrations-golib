@@ -430,3 +430,57 @@ func CertificatesPact(t *testing.T, masters fs.FS, calls CertificatesCalls) Cons
 		row("(none yet)", noCertificateYet, auth, nil, none),
 	)
 }
+
+// TogglesCalls are qits-integrations-golib toggles' calls to qits-toggles.
+// Pass toggles.PactBool.
+type TogglesCalls struct {
+	Bool func(ctx context.Context, client *http.Client, baseURL, authorization, slug string) (bool, error)
+}
+
+// The provider states of qits-toggles' golden masters the toggles kit reads.
+const (
+	toggleDeclared   = "toggle %s is declared"
+	toggleUndeclared = "a toggle slug is not declared"
+)
+
+// TogglesPact is the pact of a service's toggle reads through toggles.Client,
+// built from qits-toggles' golden masters (masters: the FS of
+// qits-toggles-golden-masters): one row per slug the service reads, under the
+// state "toggle <slug> is declared", and one for an undeclared slug, which
+// must reach the probe as an error. The pact's path names the slug, which is
+// how qits-toggles' retirement run sees that the toggle is still used.
+func TogglesPact(t *testing.T, masters fs.FS, calls TogglesCalls, slugs ...string) ConsumerPact {
+	t.Helper()
+	if len(slugs) == 0 {
+		t.Fatal("contracts: TogglesPact needs the slugs the service reads")
+	}
+	toggles := MustReadGoldenMasters(t, masters, "qits-toggles-service")
+	row := func(variant, state string, consumes []string) GoldenRow {
+		return GoldenRow{
+			Trigger: OnCall("toggles.Client"), State: state, OperationID: "getToggleBoolean", Variant: variant,
+			RequestHeaders: map[string]string{"Authorization": "{authorization}"},
+			Consumes:       consumes,
+			Call: func(ctx context.Context, base string, op Operation) error {
+				_, err := calls.Bool(ctx, http.DefaultClient, base, op.Params["authorization"], op.Params["slug"])
+				if op.Status >= 300 {
+					if err == nil {
+						return fmt.Errorf("contracts: the toggle read passed, and qits-toggles answers %d in '%s'", op.Status, state)
+					}
+					return nil
+				}
+				return err
+			},
+		}
+	}
+	var rows []GoldenRow
+	seen := map[string]bool{}
+	for _, slug := range slugs {
+		if seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		rows = append(rows, row("("+slug+")", fmt.Sprintf(toggleDeclared, slug), []string{"$"}))
+	}
+	rows = append(rows, row("(an undeclared slug)", toggleUndeclared, nil))
+	return toggles.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"), rows...)
+}
