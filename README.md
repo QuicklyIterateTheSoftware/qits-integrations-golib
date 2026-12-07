@@ -393,7 +393,8 @@ Content-Disposition, Link`.
   a well-formed `X-Qits-Origin-Trace-Id` (32 lowercase hex, not all zeros) and
   `X-Qits-On-Behalf-Of`; a person, an agent, an exchanged token or a `dyn-`
   client starts its own chain on behalf of its own `sub`; a route without
-  `Validator.Middleware` keeps the anonymous chain. The two packages meet
+  `Validator.Middleware` keeps the anonymous chain. A service that checks
+  bearers with `Validate` itself calls `auth.SettleChain(ctx, claims)`. The two packages meet
   through a context key (`chainseam.go`, copied in both), not an import.
 - `Transport` / `NewClient(tokens)` sends `traceparent`, `X-Qits-Caller`
   (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, `X-Qits-Origin-Trace-Id`, and

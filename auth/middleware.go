@@ -52,13 +52,22 @@ func (v *Validator) Middleware(roles ...string) func(http.Handler) http.Handler 
 				refuse(w, http.StatusForbidden, "the token's roles do not allow this")
 				return
 			}
-			ctx := WithClaims(r.Context(), claims)
-			if decide, ok := ctx.Value(chainSeam).(chainDecider); ok {
-				ctx = decide(ctx, claims.PlainServiceClient(), claims.Subject)
-			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(SettleChain(WithClaims(r.Context(), claims), claims)))
 		})
 	}
+}
+
+// SettleChain applies the call chain rule httpx.Middleware left on ctx for
+// the checked caller c (qits-3430, qits-auth-core's ChainRule): a plain
+// service client keeps the chain headers it sent, anyone else acts for its own
+// sub. Middleware calls it; a service that checks bearers with Validate itself
+// calls it with the request's context. Outside httpx.Middleware it returns ctx.
+func SettleChain(ctx context.Context, c *Claims) context.Context {
+	decide, ok := ctx.Value(chainSeam).(chainDecider)
+	if !ok || c == nil {
+		return ctx
+	}
+	return decide(ctx, c.PlainServiceClient(), c.Subject)
 }
 
 func admitted(c *Claims, roles []string) bool {

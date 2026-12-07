@@ -95,3 +95,17 @@ func TestMiddlewareSettlesTheChain(t *testing.T) {
 		t.Fatalf("no seam, yet %+v", got)
 	}
 }
+
+func TestSettleChainOutsideHttpxLeavesTheContext(t *testing.T) {
+	ctx := context.Background()
+	if SettleChain(ctx, &Claims{Groups: []string{RoleSystem}}) != ctx {
+		t.Fatal("no seam, yet the context changed")
+	}
+	seamed := context.WithValue(ctx, chainSeam, chainDecider(func(c context.Context, _ bool, _ string) context.Context {
+		t.Fatal("applied without claims")
+		return c
+	}))
+	if SettleChain(seamed, nil) != seamed {
+		t.Fatal("nil claims changed the context")
+	}
+}
