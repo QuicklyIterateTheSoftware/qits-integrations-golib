@@ -12,7 +12,7 @@ std-lib-first packages.
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
-| `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
+| `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`, `X-Qits-Origin-Trace-Id`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
@@ -257,9 +257,9 @@ on := flags.BoolOr(ctx, "workspaces-go", false)          // the fallback, with a
   (`Invalidate()`) and tries once more.
 - **The chain.** qits-toggles freezes the first answer per origin trace id, so
   every hop of a call chain sees the same value. Pass `httpx.NewClient(nil)`:
-  it sends `traceparent` and `X-Qits-On-Behalf-Of`. Without
-  `X-Qits-Origin-Trace-Id`, which `httpx` does not carry yet, qits-toggles
-  takes the trace id of `traceparent` as the origin.
+  it sends `traceparent`, `X-Qits-Origin-Trace-Id` and `X-Qits-On-Behalf-Of`,
+  so a chain a Java service started under another origin keeps that origin
+  through a Go hop (qits-3405).
 - **The cache** keeps an answer for `CacheFor` (5 s; negative: no cache) under
   (slug, trace id, on-behalf-of). Not under the slug alone: two chains may get
   different answers (a USER rule, a freeze made before a rule change), and one
@@ -376,9 +376,19 @@ Content-Disposition, Link`.
   without a telemetry setup), opens a SERVER span with `qits.caller`, and puts
   the headers on the context: `httpx.From(ctx)`. A malformed causation id is
   dropped, not refused.
+- **The origin trace id** (`X-Qits-Origin-Trace-Id`, qits-http-core's
+  `ChainContext`): the trace id of the chain's first call, which qits-toggles
+  freezes its answers for. `Middleware` takes a well-formed header (32
+  lowercase hex, not all zeros), else the request's own trace id, else a
+  random one, so `From(ctx).OriginTraceID` is set in every request, and
+  records it as `qits.origin_trace_id`. `Transport` sends the context's origin,
+  else (outside a request) the current span's trace id. `WithOrigin(ctx, id)`
+  continues a chain outside a request. Who may state the header is the edge's
+  to decide, as for `X-Qits-On-Behalf-Of`: the Java side's second wall
+  (`ChainRule`, only a plain service client's chain headers count) is not here.
 - `Transport` / `NewClient(tokens)` sends `traceparent`, `X-Qits-Caller`
-  (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, and the causation and user
-  headers from the context. It never overwrites a header the request already
+  (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, `X-Qits-Origin-Trace-Id`, and
+  the causation and user headers from the context. It never overwrites a header the request already
   has. With a token source it sends the bearer and, after a 401, gets a new
   token and tries once more when the body can be replayed.
 - **The bearer goes only to platform hosts.** It is the service's qits:system

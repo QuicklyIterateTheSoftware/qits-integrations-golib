@@ -8,7 +8,8 @@
 // qits-toggles freezes the first answer per origin trace id, so every hop of a
 // call chain sees the same value. The chain reaches qits-toggles through the
 // client's transport: pass qits-integrations-golib's httpx.NewClient(nil) as
-// Options.HTTP, which sends traceparent and X-Qits-On-Behalf-Of.
+// Options.HTTP, which sends traceparent, X-Qits-Origin-Trace-Id and
+// X-Qits-On-Behalf-Of.
 package toggles
 
 import (
@@ -101,8 +102,8 @@ type Client struct {
 // decides by whom the chain acts for. An answer kept by slug alone would give
 // one chain the answer of another, so the hops of one chain could disagree,
 // and one user could get another user's value. So the key also holds the
-// trace id (what qits-toggles takes as the origin when the transport sends
-// traceparent) and the on-behalf-of subject the request carries.
+// trace id (the hops of one request share it, and with it the origin the
+// transport sends) and the on-behalf-of subject the request carries.
 //
 // Fail closed: with neither a trace id nor a subject, the answer is not
 // kept, because nothing tells one caller from the next. The subject comes

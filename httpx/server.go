@@ -1,6 +1,9 @@
 package httpx
 
 import (
+	"encoding/binary"
+	"encoding/hex"
+	"math/rand/v2"
 	"net/http"
 
 	"go.opentelemetry.io/otel"
@@ -53,6 +56,8 @@ func Middleware(next http.Handler) http.Handler {
 		ctx, span := otel.Tracer(tracerName).Start(ctx, name,
 			trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))
 		defer span.End()
+		in.OriginTraceID = decideOrigin(r.Header.Get(HeaderOrigin), span.SpanContext())
+		span.SetAttributes(attribute.String(OriginAttribute, in.OriginTraceID))
 
 		done := serverStart(ctx, r)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -71,6 +76,37 @@ func Middleware(next http.Handler) http.Handler {
 			span.SetStatus(codes.Error, http.StatusText(rec.status))
 		}
 	})
+}
+
+// decideOrigin is the request's origin trace id, as qits-auth-core's
+// ChainRule decides it for a caller whose chain headers count: a well-formed
+// header is inherited; without one the request's own trace id starts the
+// chain (the caller's traceparent, or the span's new trace); with no trace id
+// at all a random one stands in, so a request always has an origin.
+//
+// Who may state the header is the edge's to decide: it strips X-Qits-* from
+// every caller but a qits:system bearer, as for X-Qits-On-Behalf-Of.
+func decideOrigin(header string, own trace.SpanContext) string {
+	if origin := parseOrigin(header); origin != "" {
+		return origin
+	}
+	if own.TraceID().IsValid() {
+		return own.TraceID().String()
+	}
+	return randomTraceID()
+}
+
+// randomTraceID is a valid trace id drawn per call. It needs no cryptographic
+// strength: it only keeps one chain apart from the next.
+func randomTraceID() string {
+	var b [16]byte
+	for {
+		binary.BigEndian.PutUint64(b[:8], rand.Uint64())
+		binary.BigEndian.PutUint64(b[8:], rand.Uint64())
+		if id := hex.EncodeToString(b[:]); id != invalidTraceID {
+			return id
+		}
+	}
 }
 
 type statusRecorder struct {

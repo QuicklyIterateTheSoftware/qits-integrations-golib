@@ -119,6 +119,21 @@ func (t *Transport) decorate(ctx context.Context, req *http.Request) {
 	setIfAbsent(req.Header, HeaderUser, in.User)
 	setIfAbsent(req.Header, HeaderRoles, in.Roles)
 	setIfAbsent(req.Header, HeaderOnBehalfOf, in.OnBehalfOf)
+	setIfAbsent(req.Header, HeaderOrigin, outgoingOrigin(ctx, in))
+}
+
+// outgoingOrigin is the origin trace id an outgoing call carries, as
+// ChainContext.outgoing() has it: the chain's inside a request (or one set
+// with WithOrigin); outside any, a chain starting at the current trace; ""
+// where there is neither.
+func outgoingOrigin(ctx context.Context, in Incoming) string {
+	if in.OriginTraceID != "" {
+		return in.OriginTraceID
+	}
+	if id := trace.SpanContextFromContext(ctx).TraceID(); id.IsValid() {
+		return id.String()
+	}
+	return ""
 }
 
 // authorize sets the bearer unless the request has its own Authorization or

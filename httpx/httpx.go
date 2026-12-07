@@ -11,6 +11,13 @@
 //	X-Qits-Environment   the caller's tier (QITS_ENVIRONMENT, else "platform")
 //	X-Qits-Causation-Id  the event or request that caused this one
 //	X-Qits-User, X-Qits-Roles, X-Qits-On-Behalf-Of   who the work is for
+//	X-Qits-Origin-Trace-Id   the trace id of the chain's first call
+//
+// The origin trace id is what qits-toggles freezes an answer for, so every hop
+// of one chain sees the same value. It follows qits-http-core's ChainContext:
+// Middleware takes a well-formed header, else the request's own trace id, else
+// a random one, so every request has an origin; Transport sends the context's
+// origin, else (outside a request) the current span's trace id.
 //
 // The user headers are information only. They never authorize anything: a
 // service decides on the caller's bearer (qits-543), and the edge drops every
@@ -35,10 +42,14 @@ const (
 	HeaderUser        = "X-Qits-User"
 	HeaderRoles       = "X-Qits-Roles"
 	HeaderOnBehalfOf  = "X-Qits-On-Behalf-Of"
+	HeaderOrigin      = "X-Qits-Origin-Trace-Id"
 )
 
 // CallerAttribute is the span attribute a received X-Qits-Caller is recorded as.
 const CallerAttribute = "qits.caller"
+
+// OriginAttribute is the span attribute the request's origin trace id is recorded as.
+const OriginAttribute = "qits.origin_trace_id"
 
 // maxCaller bounds a received caller name, as qits-http-core does.
 const maxCaller = 128
@@ -55,6 +66,9 @@ type Incoming struct {
 	User        string
 	Roles       string
 	OnBehalfOf  string
+	// OriginTraceID is the trace id of the chain's first call, 32 lowercase
+	// hex. Middleware always sets it; "" only outside a request.
+	OriginTraceID string
 }
 
 type incomingKey struct{}
@@ -76,6 +90,15 @@ func With(ctx context.Context, in Incoming) context.Context {
 func WithCausation(ctx context.Context, id string) context.Context {
 	in := From(ctx)
 	in.CausationID = parseCausation(id)
+	return With(ctx, in)
+}
+
+// WithOrigin returns a context whose outgoing calls carry traceID as
+// X-Qits-Origin-Trace-Id, for work that continues a chain outside a request.
+// A malformed id is ignored.
+func WithOrigin(ctx context.Context, traceID string) context.Context {
+	in := From(ctx)
+	in.OriginTraceID = parseOrigin(traceID)
 	return With(ctx, in)
 }
 
@@ -122,5 +145,22 @@ func parseCausation(s string) string {
 	}
 	return s
 }
+
+// parseOrigin returns s when it is a valid W3C trace id written as 32
+// lowercase hex, else "". Strict, as ChainContext.parseOrigin is: a value
+// that is not exactly a trace id is served like an absent one.
+func parseOrigin(s string) string {
+	if len(s) != 32 || s == invalidTraceID {
+		return ""
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return ""
+		}
+	}
+	return s
+}
+
+const invalidTraceID = "00000000000000000000000000000000"
 
 func clean(v string) string { return strings.TrimSpace(v) }

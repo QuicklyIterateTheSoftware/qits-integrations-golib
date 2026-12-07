@@ -28,6 +28,7 @@ func (f *fakeTokens) Invalidate() { f.invalidated.Add(1) }
 
 const (
 	traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	traceID     = "4bf92f3577b34da6a3ce929d0e0e4736" // traceparent's
 	cause       = "0190d6b2-8a3c-7d4e-9f00-112233445566"
 )
 
@@ -72,7 +73,7 @@ func TestHeadersPassThrough(t *testing.T) {
 	}
 	res.Body.Close()
 
-	want := Incoming{Caller: "qits-ci", Environment: "dev", CausationID: cause, User: "alice", Roles: "qits:admin", OnBehalfOf: "bob"}
+	want := Incoming{Caller: "qits-ci", Environment: "dev", CausationID: cause, User: "alice", Roles: "qits:admin", OnBehalfOf: "bob", OriginTraceID: traceID}
 	if seen != want {
 		t.Fatalf("incoming = %+v, want %+v", seen, want)
 	}
@@ -84,6 +85,7 @@ func TestHeadersPassThrough(t *testing.T) {
 		HeaderUser:        "alice",
 		HeaderRoles:       "qits:admin",
 		HeaderOnBehalfOf:  "bob",
+		HeaderOrigin:      traceID,
 		"Authorization":   "Bearer tok-1",
 	}
 	for name, value := range checks {
