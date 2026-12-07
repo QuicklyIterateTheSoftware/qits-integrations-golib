@@ -17,15 +17,23 @@ import (
 // receives it beside a traceparent of a different trace.
 const javaOrigin = "0af7651916cd43dd8448eb211c80319c"
 
-// hop is a Go service: it records what its middleware decided and calls down
-// with the request's context, returning the headers the downstream saw.
+// hop is a Go service called by a plain service client: it records what its
+// middleware decided and calls down with the request's context, returning the
+// headers the downstream saw.
 func hop(t *testing.T, in http.Header) (Incoming, http.Header) {
+	t.Helper()
+	return hopAs(t, serviceClient, in)
+}
+
+// hopAs is hop with the caller check auth would make (a wrap around the
+// handler), or none for an anonymous route.
+func hopAs(t *testing.T, caller func(http.Handler) http.Handler, in http.Header) (Incoming, http.Header) {
 	t.Helper()
 	var downstream http.Header
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { downstream = r.Header.Clone() }))
 	defer down.Close()
 	var seen Incoming
-	svc := httptest.NewServer(Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	svc := httptest.NewServer(Middleware(caller(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = From(r.Context())
 		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, down.URL, nil)
 		res, err := NewClient(nil).Do(req)
@@ -34,7 +42,7 @@ func hop(t *testing.T, in http.Header) (Incoming, http.Header) {
 			return
 		}
 		res.Body.Close()
-	})))
+	}))))
 	defer svc.Close()
 	req, _ := http.NewRequest(http.MethodGet, svc.URL, nil)
 	for k, v := range in {
@@ -138,7 +146,7 @@ func TestTheServerSpanRecordsTheOrigin(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.Header.Set("traceparent", traceparent)
 	r.Header.Set(HeaderOrigin, javaOrigin)
-	Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(httptest.NewRecorder(), r)
+	Middleware(serviceClient(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))).ServeHTTP(httptest.NewRecorder(), r)
 
 	spans := exp.GetSpans()
 	if len(spans) != 1 {

@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"math/rand/v2"
@@ -25,6 +26,13 @@ var propagator = propagation.NewCompositeTextMapPropagator(propagation.TraceCont
 // server metrics (metrics.go), with the route of the ServeMux it wraps. Without a telemetry setup
 // the span is a no-op, and the caller's traceparent still reaches outgoing
 // calls unchanged.
+//
+// The chain (OriginTraceID, OnBehalfOf) starts as an anonymous request's: the
+// request's own trace id, on behalf of nobody. The chain headers a caller
+// sent count only once auth.Validator.Middleware has checked its bearer, as
+// qits-auth-core's ChainRule has it: a plain service client's well-formed
+// headers are inherited; anyone else starts its own chain on behalf of its
+// own sub (qits-3430).
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
@@ -39,8 +47,9 @@ func Middleware(next http.Handler) http.Handler {
 			CausationID: parseCausation(r.Header.Get(HeaderCausation)),
 			User:        clean(r.Header.Get(HeaderUser)),
 			Roles:       clean(r.Header.Get(HeaderRoles)),
-			OnBehalfOf:  clean(r.Header.Get(HeaderOnBehalfOf)),
 		}
+		statedOrigin := parseOrigin(r.Header.Get(HeaderOrigin))
+		statedOnBehalfOf := parseOnBehalfOf(r.Header.Get(HeaderOnBehalfOf))
 
 		name := r.Method
 		if r.Pattern != "" {
@@ -56,12 +65,19 @@ func Middleware(next http.Handler) http.Handler {
 		ctx, span := otel.Tracer(tracerName).Start(ctx, name,
 			trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))
 		defer span.End()
-		in.OriginTraceID = decideOrigin(r.Header.Get(HeaderOrigin), span.SpanContext())
-		span.SetAttributes(attribute.String(OriginAttribute, in.OriginTraceID))
+		own := ownOrigin(span.SpanContext())
+		in.OriginTraceID = own
+		span.SetAttributes(attribute.String(OriginAttribute, own))
+		ctx = context.WithValue(With(ctx, in), chainSeam, chainDecider(func(c context.Context, plain bool, subject string) context.Context {
+			in := From(c)
+			in.OriginTraceID, in.OnBehalfOf = decideChain(plain, statedOrigin, statedOnBehalfOf, own, subject)
+			trace.SpanFromContext(c).SetAttributes(attribute.String(OriginAttribute, in.OriginTraceID))
+			return With(c, in)
+		}))
 
 		done := serverStart(ctx, r)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		inner := r.WithContext(With(ctx, in))
+		inner := r.WithContext(ctx)
 		next.ServeHTTP(rec, inner)
 
 		// A ServeMux inside sets the pattern on the request it was given.
@@ -78,18 +94,27 @@ func Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// decideOrigin is the request's origin trace id, as qits-auth-core's
-// ChainRule decides it for a caller whose chain headers count: a well-formed
-// header is inherited; without one the request's own trace id starts the
-// chain (the caller's traceparent, or the span's new trace); with no trace id
-// at all a random one stands in, so a request always has an origin.
-//
-// Who may state the header is the edge's to decide: it strips X-Qits-* from
-// every caller but a qits:system bearer, as for X-Qits-On-Behalf-Of.
-func decideOrigin(header string, own trace.SpanContext) string {
-	if origin := parseOrigin(header); origin != "" {
-		return origin
+// decideChain is qits-auth-core's ChainRule.decide for a checked caller.
+// Only a plain service client may state a chain: its well-formed origin is
+// inherited (else its own trace starts the chain) and so is its on-behalf-of
+// (else nobody). Everyone else speaks for itself: the chain starts at the
+// request's own trace id, on behalf of the bearer's sub. That is the second
+// wall; the first is the edge, which strips X-Qits-* from every caller but a
+// qits:system bearer.
+func decideChain(plain bool, statedOrigin, statedOnBehalfOf, own, subject string) (origin, onBehalfOf string) {
+	if !plain {
+		return own, parseOnBehalfOf(subject)
 	}
+	if statedOrigin != "" {
+		return statedOrigin, statedOnBehalfOf
+	}
+	return own, statedOnBehalfOf
+}
+
+// ownOrigin is the origin a request starts its own chain at: its trace id
+// (the caller's traceparent, or the span's new trace); with no trace id at all
+// a random one stands in, so a request always has an origin.
+func ownOrigin(own trace.SpanContext) string {
 	if own.TraceID().IsValid() {
 		return own.TraceID().String()
 	}

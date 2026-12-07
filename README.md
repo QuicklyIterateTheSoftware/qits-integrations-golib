@@ -378,14 +378,23 @@ Content-Disposition, Link`.
   dropped, not refused.
 - **The origin trace id** (`X-Qits-Origin-Trace-Id`, qits-http-core's
   `ChainContext`): the trace id of the chain's first call, which qits-toggles
-  freezes its answers for. `Middleware` takes a well-formed header (32
-  lowercase hex, not all zeros), else the request's own trace id, else a
-  random one, so `From(ctx).OriginTraceID` is set in every request, and
-  records it as `qits.origin_trace_id`. `Transport` sends the context's origin,
-  else (outside a request) the current span's trace id. `WithOrigin(ctx, id)`
-  continues a chain outside a request. Who may state the header is the edge's
-  to decide, as for `X-Qits-On-Behalf-Of`: the Java side's second wall
-  (`ChainRule`, only a plain service client's chain headers count) is not here.
+  freezes its answers for. `Middleware` starts every request's chain at its
+  own trace id (else a random one), on behalf of nobody, so
+  `From(ctx).OriginTraceID` is set in every request, and records it as
+  `qits.origin_trace_id`. `Transport` sends the context's origin, else
+  (outside a request) the current span's trace id. `WithOrigin(ctx, id)`
+  continues a chain outside a request.
+- **Only a plain service client states a chain** (qits-auth-core's
+  `ChainRule`, qits-3430). The edge strips `X-Qits-*` from every caller but a
+  qits:system bearer; this is the second wall. `auth.Validator.Middleware`,
+  inside `httpx.Middleware`, settles the chain once the bearer is checked: a
+  plain service client (`Claims.PlainServiceClient`: qits:system, no
+  `context_kind`, no `credential_type`, no `act`, not a `dyn-` client) inherits
+  a well-formed `X-Qits-Origin-Trace-Id` (32 lowercase hex, not all zeros) and
+  `X-Qits-On-Behalf-Of`; a person, an agent, an exchanged token or a `dyn-`
+  client starts its own chain on behalf of its own `sub`; a route without
+  `Validator.Middleware` keeps the anonymous chain. The two packages meet
+  through a context key (`chainseam.go`, copied in both), not an import.
 - `Transport` / `NewClient(tokens)` sends `traceparent`, `X-Qits-Caller`
   (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, `X-Qits-Origin-Trace-Id`, and
   the causation and user headers from the context. It never overwrites a header the request already

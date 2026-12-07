@@ -42,6 +42,8 @@ skips because of its environment: a test runs or fails (owner ruling).
   (`bearerhost_test.go` holds them equal). `pgtest/pgtest.go` is copied as
   `db/pgtest_test.go` (`pgtestcopy_test.go` holds them equal). `origin.go`
   (the origin rule) is copied in auth and cors (`origin_test.go`).
+  `chainseam.go` (the context key where httpx leaves the chain rule for
+  auth, qits-3430) is copied in httpx and auth (`chainseam_test.go`).
 - **`pgtest.Version` follows the Java services' embedded Postgres**
   (`zonky.postgres-binaries.version` in their poms).
 - **No secret in an error or log line**: no token, client secret, key, or

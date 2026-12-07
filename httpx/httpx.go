@@ -14,9 +14,12 @@
 //	X-Qits-Origin-Trace-Id   the trace id of the chain's first call
 //
 // The origin trace id is what qits-toggles freezes an answer for, so every hop
-// of one chain sees the same value. It follows qits-http-core's ChainContext:
-// Middleware takes a well-formed header, else the request's own trace id, else
-// a random one, so every request has an origin; Transport sends the context's
+// of one chain sees the same value. It follows qits-http-core's ChainContext
+// and qits-auth-core's ChainRule: a request starts its own chain at its trace
+// id (else a random one), so every request has an origin; a plain service
+// client's well-formed X-Qits-Origin-Trace-Id and X-Qits-On-Behalf-Of are
+// inherited once auth.Validator.Middleware has checked its bearer, and any
+// other caller acts on behalf of its own sub. Transport sends the context's
 // origin, else (outside a request) the current span's trace id.
 //
 // The user headers are information only. They never authorize anything: a
@@ -31,6 +34,8 @@ import (
 	"context"
 	"os"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Header names.
@@ -65,7 +70,9 @@ type Incoming struct {
 	CausationID string
 	User        string
 	Roles       string
-	OnBehalfOf  string
+	// OnBehalfOf is the subject the chain acts for: a plain service client's
+	// X-Qits-On-Behalf-Of, another checked caller's own sub, else "".
+	OnBehalfOf string
 	// OriginTraceID is the trace id of the chain's first call, 32 lowercase
 	// hex. Middleware always sets it; "" only outside a request.
 	OriginTraceID string
@@ -162,5 +169,25 @@ func parseOrigin(s string) string {
 }
 
 const invalidTraceID = "00000000000000000000000000000000"
+
+// maxOnBehalfOf bounds an on-behalf-of subject, as
+// ChainContext.ON_BEHALF_OF_MAX_LENGTH does.
+const maxOnBehalfOf = 255
+
+// parseOnBehalfOf returns s when it is a usable subject, else "". Strict, as
+// ChainContext.parseOnBehalfOf is: blank, longer than maxOnBehalfOf
+// characters, holding a control character or surrounded by whitespace is
+// served like an absent one.
+func parseOnBehalfOf(s string) string {
+	if strings.TrimSpace(s) != s || s == "" || utf8.RuneCountInString(s) > maxOnBehalfOf {
+		return ""
+	}
+	for _, c := range s {
+		if unicode.IsControl(c) {
+			return ""
+		}
+	}
+	return s
+}
 
 func clean(v string) string { return strings.TrimSpace(v) }

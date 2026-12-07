@@ -23,14 +23,38 @@ type Claims struct {
 	jwt.RegisteredClaims
 	// Groups holds the roles, e.g. qits:system.
 	Groups []string `json:"groups"`
-	// CredentialType is set by the idp, e.g. for an agent token.
+	// CredentialType is set by the idp, e.g. for a person's token.
 	CredentialType string `json:"credential_type,omitempty"`
+	// ContextKind is set by the idp for an agent's or a desk's token.
+	ContextKind string `json:"context_kind,omitempty"`
+	// Act is the RFC 8693 actor claim of a token exchanged for someone, as
+	// raw JSON; empty when the token was not exchanged.
+	Act json.RawMessage `json:"act,omitempty"`
 	// Raw is the token itself, for forwarding.
 	Raw string `json:"-"`
 }
 
 // HasRole reports whether the token carries role.
 func (c *Claims) HasRole(role string) bool { return slices.Contains(c.Groups, role) }
+
+// DynamicClientPrefix starts the subject of a commissioned (dyn-) client.
+const DynamicClientPrefix = "dyn-"
+
+// PlainServiceClient reports whether the token is a plain service client's,
+// the only caller whose chain headers (X-Qits-Origin-Trace-Id,
+// X-Qits-On-Behalf-Of) count, as qits-auth-core's
+// ChainRule.isPlainServiceClient has it: qits:system in groups, no
+// context_kind (agents, desks), no credential_type (people), no act (a token
+// exchanged for someone), and a subject that is not a dyn- client.
+func (c *Claims) PlainServiceClient() bool {
+	if c == nil || !c.HasRole(RoleSystem) {
+		return false
+	}
+	if c.ContextKind != "" || c.CredentialType != "" || len(c.Act) != 0 {
+		return false
+	}
+	return strings.TrimSpace(c.Subject) != "" && !strings.HasPrefix(c.Subject, DynamicClientPrefix)
+}
 
 // Validator checks bearers against the idp's JWKS. It reads the issuer and the
 // JWKS address from <idp>/.well-known/openid-configuration on first use, and

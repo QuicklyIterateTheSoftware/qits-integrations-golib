@@ -47,7 +47,7 @@ func TestHeadersPassThrough(t *testing.T) {
 	tokens := &fakeTokens{}
 	client := &http.Client{Transport: &Transport{Tokens: tokens, AllowedHosts: []string{down.URL}}}
 	var seen Incoming
-	svc := httptest.NewServer(Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	svc := httptest.NewServer(Middleware(serviceClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = From(r.Context())
 		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, down.URL, nil)
 		res, err := client.Do(req)
@@ -56,7 +56,7 @@ func TestHeadersPassThrough(t *testing.T) {
 			return
 		}
 		res.Body.Close()
-	})))
+	}))))
 	defer svc.Close()
 
 	req, _ := http.NewRequest(http.MethodGet, svc.URL+"/api/x", nil)
