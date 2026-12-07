@@ -426,3 +426,49 @@ func TestNetrcHeader(t *testing.T) {
 		t.Errorf("no home: %v", h)
 	}
 }
+
+// Through a node mirror the download goes over plain http to the routed
+// address, under /artifacts/mirror/, and carries no credential even when
+// GOAUTH answers for that address.
+func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
+	a, err := thisPlatform()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := jar(t, []byte("not an archive"))
+	var asked, auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		auth = append(auth, r.Header.Get("Authorization"))
+		sum := sha256.Sum256(body)
+		if strings.HasSuffix(r.URL.Path, ".sha256") {
+			w.Write([]byte(hex.EncodeToString(sum[:]) + "\n"))
+			return
+		}
+		w.Write(body)
+	}))
+	defer srv.Close()
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("QITS_DOMAIN", "example.test")
+	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/mirror/mirror/maven/central")
+	script := filepath.Join(t.TempDir(), "goauth")
+	os.WriteFile(script, []byte("#!/bin/sh\nprintf '"+srv.URL+"\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
+	t.Setenv("GOAUTH", script)
+
+	if _, err := start(io.Discard); err == nil {
+		t.Fatal("garbage binaries started")
+	}
+	want := "/artifacts/mirror/mirror/maven/central/" + a.path()
+	if len(asked) != 2 || asked[0] != want || asked[1] != want+".sha256" {
+		t.Fatalf("asked %v", asked)
+	}
+	for _, h := range auth {
+		if h != "" {
+			t.Fatalf("the node mirror got Authorization %q", h)
+		}
+	}
+	if got, err := os.ReadFile(a.cacheFile(filepath.Join(cache, "qits-pgtest"))); err != nil || string(got) != "not an archive" {
+		t.Fatalf("cache: %q %v", got, err)
+	}
+}

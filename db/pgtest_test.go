@@ -17,8 +17,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -106,11 +108,7 @@ func start(logs io.Writer) (*server, error) {
 		return nil, err
 	}
 	if _, err := os.Stat(a.cacheFile(cache)); err != nil {
-		base, err := mavenCentral()
-		if err != nil {
-			return nil, err
-		}
-		header, err := credential(base.String() + "/" + a.path())
+		base, header, err := source(a)
 		if err != nil {
 			return nil, err
 		}
@@ -292,24 +290,72 @@ func get(client *http.Client, raw string, header http.Header) ([]byte, error) {
 	return io.ReadAll(res.Body)
 }
 
+// source is where the binaries of a come from and the header to send there:
+// the platform's credential for the platform's mirror, nothing for a node
+// mirror (it reads the platform with its own credential).
+func source(a artifact) (*url.URL, http.Header, error) {
+	base, platform, err := mavenCentral()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !platform {
+		return base, http.Header{}, nil
+	}
+	header, err := credential(base.String() + "/" + a.path())
+	if err != nil {
+		return nil, nil, err
+	}
+	return base, header, nil
+}
+
 // mavenCentral is where the binaries come from: QITS_MAVEN_CENTRAL_URL (the
 // Java steps' variable), else qits-mirror's Maven Central under QITS_DOMAIN.
-// It must be https under qits.$QITS_DOMAIN, the only hosts the credential
-// may go to.
-func mavenCentral() (*url.URL, error) {
+// Two forms are accepted, and platform says which one it is:
+//
+//   - https under qits.$QITS_DOMAIN: the platform. Only it gets the
+//     credential.
+//   - http://<IPv4>:<port>/artifacts/mirror/<path>: the node mirror the
+//     runner routes a CI lease to (qits-3004, qits-3324). It gets no
+//     credential.
+//
+// Neither may carry user information, a query or a fragment.
+func mavenCentral() (u *url.URL, platform bool, err error) {
 	domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
 	if domain == "" {
-		return nil, errors.New("QITS_DOMAIN is not set: the Postgres binaries come from Maven Central through qits-mirror")
+		return nil, false, errors.New("QITS_DOMAIN is not set: the Postgres binaries come from Maven Central through qits-mirror")
 	}
 	raw := strings.TrimSpace(os.Getenv("QITS_MAVEN_CENTRAL_URL"))
 	if raw == "" {
 		raw = "https://mirror.qits." + domain + "/mirror/maven/central"
 	}
-	u, err := url.Parse(strings.TrimRight(raw, "/"))
-	if err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Hostname(), ".qits."+domain) || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("QITS_MAVEN_CENTRAL_URL must be an https address under qits.$QITS_DOMAIN")
+	u, err = url.Parse(strings.TrimRight(raw, "/"))
+	if err == nil && u.User == nil && u.Opaque == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" {
+		switch {
+		case u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".qits."+domain):
+			return u, true, nil
+		case nodeMirror(u):
+			return u, false, nil
+		}
 	}
-	return u, nil
+	return nil, false, errors.New("QITS_MAVEN_CENTRAL_URL must be an https address under qits.$QITS_DOMAIN " +
+		"or a node mirror address http://<IPv4>:<port>/artifacts/mirror/<path>")
+}
+
+// nodeMirror: http, an IPv4 literal with a port, and a clean path under
+// /artifacts/mirror/.
+func nodeMirror(u *url.URL) bool {
+	if u.Scheme != "http" || u.RawPath != "" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil || ip.To4() == nil || strings.Contains(u.Hostname(), ":") {
+		return false
+	}
+	if port, err := strconv.Atoi(u.Port()); err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(u.Path, "/artifacts/mirror/")
+	return ok && rest != "" && path.Clean(u.Path) == u.Path
 }
 
 // credential is what go itself would send to target: GOAUTH's answer (go
@@ -317,7 +363,11 @@ func mavenCentral() (*url.URL, error) {
 // unset, it is netrc. CI's GOAUTH is a command that answers the platform
 // hosts with the run's bearer. "git" entries are not supported and give
 // nothing.
+// Only an https target can get one.
 func credential(target string) (http.Header, error) {
+	if u, err := url.Parse(target); err != nil || u.Scheme != "https" {
+		return http.Header{}, nil
+	}
 	setting, ok := os.LookupEnv("GOAUTH")
 	if !ok {
 		setting = "netrc"
