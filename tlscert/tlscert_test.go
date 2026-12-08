@@ -152,6 +152,8 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvCertFile, "")
 	t.Setenv(EnvKeyFile, "")
 	t.Setenv(EnvSerial, "")
+	t.Setenv(EnvURL, "")
+	t.Setenv(EnvAllowedHosts, "")
 }
 
 // handOver writes c as the deployer's files and names them in the

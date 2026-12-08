@@ -214,6 +214,13 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
   with the service's bearer (a `qits:system` token of its application
   principal) and `If-None-Match: "<serial>"`, over TLS checked against the
   platform anchors. A certificate that ends before the held one is not taken.
+- **Where:** the address is this library's concern, and a service sets none.
+  `Options.URL`, else `QITS_CERTIFICATES_CLIENT_URL`, else the default above.
+  The bearer goes only to the default's origin, https under
+  `qits.$QITS_DOMAIN`, `Options.AllowedHosts` and
+  `QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS` (comma-separated). A test points the
+  holder at a fake with these two variables and `QITS_TRUST_ANCHORS`; a URL
+  that is not allowed fails before a bearer is minted.
 - **When:** at start, at `notAfter − 7 days` (hourly after that until a newer
   one exists), and when `HandleEvent` asks:
   - `CertificateIssued`: when the SAN rule below may hold for its names.

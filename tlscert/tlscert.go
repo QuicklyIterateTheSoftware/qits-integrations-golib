@@ -94,6 +94,18 @@ const (
 	EnvServedHosts = "QITS_SERVED_HOSTS"
 )
 
+// The settings for where the certificates API is, as the Java client's
+// qits.certificates.client.url. Options win over them; unset, DefaultURL()
+// holds. A test points the holder at a fake with them, so a service needs no
+// variable of its own for that.
+const (
+	// EnvURL is API A1's URL. It must be https.
+	EnvURL = "QITS_CERTIFICATES_CLIENT_URL"
+	// EnvAllowedHosts are further origins that may get the bearer,
+	// comma-separated, added to Options.AllowedHosts.
+	EnvAllowedHosts = "QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS"
+)
+
 // platformCA starts the issuer CN of qits-certificates' temporary
 // certificate, the one it serves until a Let's Encrypt one is held.
 const platformCA = "qits platform CA"
@@ -132,7 +144,8 @@ func defaultOrigin() string {
 
 // Options configure New.
 type Options struct {
-	// URL of API A1; DefaultURL() when empty. It must be https.
+	// URL of API A1; QITS_CERTIFICATES_CLIENT_URL, else DefaultURL(), when
+	// empty. It must be https.
 	URL string
 	// Tokens gives the bearer: a qits:system token of the service's own
 	// application principal. Required.
@@ -150,8 +163,9 @@ type Options struct {
 	// no file is named, for a service the deployer hands no files that
 	// fetches its certificate. Without it, New fails when no file is named.
 	StartWithoutFiles bool
-	// AllowedHosts are further origins that may get the bearer. The default
-	// URL's origin and https under qits.$QITS_DOMAIN always may.
+	// AllowedHosts are further origins that may get the bearer, with those in
+	// QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS. The default URL's origin and
+	// https under qits.$QITS_DOMAIN always may.
 	AllowedHosts []string
 	// Client replaces the HTTP client (tests). Its transport must check the
 	// server: the answer carries the private key.
@@ -166,6 +180,7 @@ type Options struct {
 type Holder struct {
 	opts    Options
 	url     string
+	allowed []string
 	served  []string
 	held    atomic.Pointer[held]
 	wake    chan struct{}
@@ -188,6 +203,9 @@ type held struct {
 func New(opts Options) (*Holder, error) {
 	u := opts.URL
 	if u == "" {
+		u = strings.TrimSpace(os.Getenv(EnvURL))
+	}
+	if u == "" {
 		u = DefaultURL()
 	}
 	parsed, err := url.Parse(u)
@@ -202,6 +220,12 @@ func New(opts Options) (*Holder, error) {
 		served = strings.Split(os.Getenv(EnvServedHosts), ",")
 	}
 	h := &Holder{opts: opts, url: u, wake: make(chan struct{}, 1)}
+	h.allowed = append([]string{defaultOrigin()}, opts.AllowedHosts...)
+	for _, a := range strings.Split(os.Getenv(EnvAllowedHosts), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			h.allowed = append(h.allowed, a)
+		}
+	}
 	for _, s := range served {
 		if s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".")); s != "" {
 			h.served = append(h.served, s)
@@ -466,9 +490,8 @@ func (h *Holder) client() (*http.Client, error) {
 			pool.AppendCertsFromPEM([]byte(env))
 		}
 	}
-	allowed := append([]string{defaultOrigin()}, h.opts.AllowedHosts...)
 	u, _ := url.Parse(h.url)
-	if !BearerAllowed(u, "", allowed) {
+	if !BearerAllowed(u, "", h.allowed) {
 		return nil, fmt.Errorf("tlscert: %s is not a platform host; the bearer is not sent there", redactURL(h.url))
 	}
 	return &http.Client{
