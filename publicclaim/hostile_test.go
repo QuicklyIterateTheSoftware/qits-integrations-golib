@@ -3,10 +3,12 @@ package publicclaim
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,7 +93,7 @@ func (h *hostileHost) send(t *testing.T, raw string) *http.Response {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	defer st.Close()
 	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(st, raw); err != nil {
 		return nil
@@ -156,6 +158,10 @@ func TestAPathThatCouldMeanAnotherPathIsRefused(t *testing.T) {
 		"/svc/api/public//x",
 		"/svc/api/public/a%00b",
 		"/svc/api/public/%zz",
+		"/svc/api/public/%252e%252e/admin",
+		"/svc/api/public/a%252fb",
+		"/svc/api/public/%c0%ae%c0%ae/x",
+		"/svc/api/public/%ff",
 	} {
 		if got := status(h.send(t, rawGet(path))); got != 400 {
 			t.Errorf("%s: %d, want 400", path, got)
@@ -622,4 +628,198 @@ func TestGoawayRedialsBackOffAndAtMostTwoSessionsLive(t *testing.T) {
 		t.Fatalf("%d claims in 2.5 s", n)
 	}
 	eventually(t, "at most two live sessions", func() bool { return f.live() <= MaxSessions })
+}
+
+// Second review (qits-3523): a host that floods ping requests while it
+// stops reading. yamux starts a goroutine per ping; LimitPings ends the
+// session first.
+func TestAPingFloodEndsTheSession(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	hostSide := make(chan net.Conn, 1)
+	go func() { c, _ := ln.Accept(); hostSide <- c }()
+	cc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	ys, err := yamux.Client(LimitPings(cc, DefaultPingsPerSecond, DefaultPingBurst), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ys.Close()
+	h := <-hostSide
+	defer h.Close()
+	g0 := runtime.NumGoroutine()
+	frame := make([]byte, 12)
+	frame[1] = yamuxTypePing
+	binary.BigEndian.PutUint16(frame[2:], yamuxFlagSYN)
+	batch := make([]byte, 0, 12*4096)
+	for i := range 4096 {
+		binary.BigEndian.PutUint32(frame[8:], uint32(i))
+		batch = append(batch, frame...)
+	}
+	_ = h.SetWriteDeadline(time.Now().Add(time.Second))
+	for {
+		if _, err := h.Write(batch); err != nil {
+			break
+		}
+	}
+	eventually(t, "the session closed", ys.IsClosed)
+	if g := runtime.NumGoroutine(); g > g0+DefaultPingBurst+10 {
+		t.Fatalf("goroutines %d -> %d", g0, g)
+	}
+}
+
+func TestPingsWithinTheLimitPass(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	client, err := yamux.Client(LimitPings(a, DefaultPingsPerSecond, DefaultPingBurst), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := yamux.Server(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	for range DefaultPingBurst {
+		if _, err := server.Ping(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if client.IsClosed() {
+		t.Fatal("pings within the burst closed the session")
+	}
+}
+
+// Refused streams the host keeps writing to must not pile up: a session
+// holding far more streams than the cap allows is closed.
+func TestRefusedStreamsCannotPileUp(t *testing.T) {
+	release := make(chan struct{})
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }),
+		func(o *Options) { o.MaxStreams = 1 })
+	defer close(release)
+	warned := h.logged.signalOn("too many streams")
+	st0, _ := h.ys.OpenStream()
+	_, _ = io.WriteString(st0, rawGet("/svc/api/public/x"))
+	chunk := make([]byte, 64<<10)
+	for i := 0; i < 200 && !h.ys.IsClosed(); i++ {
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			break
+		}
+		_ = st.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = st.Write(chunk)
+	}
+	select {
+	case <-warned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session held the refused streams")
+	}
+	eventually(t, "the host's session ended", h.ys.IsClosed)
+}
+
+// A body nobody reads after a 404 still has the body deadline: it frees the
+// stream slot.
+func TestABodyAfterA404HasTheBodyDeadline(t *testing.T) {
+	h := startHostile(t, nil, func(o *Options) {
+		o.MaxStreams = 1
+		o.BodyTimeout = 200 * time.Millisecond
+		o.IdleTimeout = 5 * time.Second
+	})
+	st, _ := h.ys.OpenStream()
+	defer st.Close()
+	_, _ = io.WriteString(st, "POST /elsewhere HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\n")
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+				_, _ = st.Write([]byte("a"))
+			}
+		}
+	}()
+	eventually(t, "a fresh request served", func() bool {
+		return status(h.send(t, rawGet("/svc/api/public/x"))) == 200
+	})
+}
+
+// A host that reads the answer one byte at a time holds no handler past the
+// write deadline.
+func TestASlowReaderIsCut(t *testing.T) {
+	done := make(chan error, 1)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := w.Write(buf); err != nil {
+				done <- err
+				return
+			}
+		}
+	}), func(o *Options) { o.WriteTimeout = 300 * time.Millisecond; o.IdleTimeout = time.Minute })
+	st, _ := h.ys.OpenStream()
+	defer st.Close()
+	_, _ = io.WriteString(st, rawGet("/svc/api/public/x"))
+	go func() {
+		one := make([]byte, 1)
+		for {
+			if _, err := st.Read(one); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler kept writing to a slow reader")
+	}
+}
+
+// After refused, the control reader ends even when the host keeps sending
+// lines; revoked lines are logged within bounds.
+func TestTheControlReaderEndsAndRevokedLogsAreBounded(t *testing.T) {
+	p := newPKI(t)
+	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
+		_, _ = io.WriteString(ctl, `{"op":"refused","reason":"x","prefix":"/p"}`+"\n")
+		for range 50 {
+			_, _ = io.WriteString(ctl, `{"op":"noise"}`+"\n")
+		}
+		time.Sleep(time.Second)
+	})
+	c := scriptedClaimer(t, p, port, nil, io.Discard)
+	_, _ = c.session(context.Background(), c.log, func() {})
+	eventually(t, "no control reader left", func() bool {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return !strings.Contains(string(buf[:n]), "publicclaim.(*claimer).session.func")
+	})
+
+	p2 := newPKI(t)
+	big := strings.Repeat("a", 60000)
+	port2 := scriptedTask(t, p2, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
+		_, _ = io.WriteString(ctl, `{"op":"claimed"}`+"\n")
+		for range 500 {
+			_, _ = io.WriteString(ctl, `{"op":"revoked","prefixes":["`+big+`"]}`+"\n")
+		}
+		_ = ys.Close()
+	})
+	logged := &lockedBuffer{}
+	c2 := scriptedClaimer(t, p2, port2, nil, logged)
+	_, _ = c2.session(context.Background(), c2.log, func() {})
+	if n := len(logged.String()); n > 16<<10 {
+		t.Fatalf("500 revoked lines wrote %d bytes of log", n)
+	}
 }

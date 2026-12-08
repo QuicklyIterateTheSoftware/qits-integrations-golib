@@ -385,7 +385,8 @@ client parses each request itself and checks it before `Handler` sees it:
   404 in the client. Still give `Handler` only the public routes, never the
   service's whole mux.
 - **400 before matching** for: `.` or `..` segments (also `%2e`), empty
-  segments, `;` (also `%3b`), encoded `/` or `\` (`%2f`, `%5c`), a raw `\`,
+  segments, a `%` left after decoding (double encoding such as `%252e`),
+  bytes that are not valid UTF-8 (overlong forms such as `%c0%ae`), `;` (also `%3b`), encoded `/` or `\` (`%2f`, `%5c`), a raw `\`,
   control bytes, a target that is not a path (absolute URL, `*`, authority),
   `CONNECT`, an `Upgrade` header or `Connection: upgrade` (no WebSocket, no
   h2c), any protocol but HTTP/1.x. Prefixes in `Options` follow qits-public's
@@ -423,10 +424,21 @@ client parses each request itself and checks it before `Handler` sees it:
   | `HeaderTimeout` | 10 s for the request line and headers | stream closed |
   | `BodyTimeout` | 60 s for the body, after the headers | read error |
   | `IdleTimeout` | 60 s with no byte moving either way | stream closed |
+  | `WriteTimeout` | 60 s to write one answer | stream closed |
   | `MaxStreams` | 64 streams at a time per session | stream closed, WARN |
   | `StreamsPerSecond` | 100 new streams per second per session | stream closed, WARN |
 
-  The stream caps hold for the whole client, across every session. The
+  The body deadline starts when the headers are read, so it also bounds a
+  body nobody reads after a 400 or 404. The stream caps hold for the whole
+  client, across every session.
+- **The session.** A session that holds more than `2 × MaxStreams + 16`
+  streams open (a refused stream lingers until qits-public closes it, at
+  most 5 s) is closed with a WARN. At most `MaxStreams` opened streams wait
+  to be accepted. `LimitPings` ends a session whose peer sends more than 5
+  ping requests a second (burst 20): hashicorp/yamux v0.1.2 starts a
+  goroutine per ping. qits-public can wrap its own connections with it. A
+  `revoked` line is logged at most once a second, 10 prefixes of 200 bytes
+  at most. The
   WARN (`refused streams from qits-public over the cap`) is logged at
   most once a second with `cap` (`concurrent` or `rate`), `refused`,
   `active` and the caps.

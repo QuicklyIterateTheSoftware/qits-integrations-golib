@@ -67,6 +67,7 @@ const (
 	firstBackoff        = 500 * time.Millisecond
 	maxBackoff          = 30 * time.Second
 	answerTimeout       = 15 * time.Second
+	streamCloseTimeout  = 5 * time.Second
 )
 
 // The refusal reasons of C3.
@@ -125,6 +126,7 @@ type Options struct {
 	HeaderTimeout    time.Duration
 	BodyTimeout      time.Duration
 	IdleTimeout      time.Duration
+	WriteTimeout     time.Duration
 	MaxStreams       int
 	StreamsPerSecond int
 	// ExtraHeaders names request headers, exactly, that reach Handler on
@@ -376,7 +378,13 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
-	ys, err := yamux.Client(conn, cfg)
+	// A stream the client closed keeps buffering what the host sends until
+	// the host closes it too or this timeout ends it; keep that short.
+	cfg.StreamCloseTimeout = streamCloseTimeout
+	cfg.AcceptBacklog = c.opts.MaxStreams
+	// yamux starts a goroutine per ping request; LimitPings ends a session
+	// that floods them.
+	ys, err := yamux.Client(LimitPings(conn, DefaultPingsPerSecond, DefaultPingBurst), cfg)
 	if err != nil {
 		_ = conn.Close()
 		return false, err
@@ -389,6 +397,10 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	}
 	ctl := &control{stream: stream}
 	replies := make(chan Message, 8)
+	// The reader ends with the session: nobody reads replies after session
+	// returns, and a host that keeps sending lines must not hold it.
+	ended := make(chan struct{})
+	defer close(ended)
 	go func() {
 		defer close(replies)
 		s := bufio.NewScanner(stream)
@@ -398,7 +410,11 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			if json.Unmarshal(s.Bytes(), &m) != nil {
 				return
 			}
-			replies <- m
+			select {
+			case replies <- m:
+			case <-ended:
+				return
+			}
 		}
 	}()
 	if err := ctl.send(Message{Op: "claim", Prefixes: c.opts.Prefixes, Service: c.opts.Service, Version: c.opts.Version, Instance: c.instance}); err != nil {
@@ -413,7 +429,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	// The listener serves streams from now on: qits-public may route to
 	// the session as soon as it has granted the claim, before we read it.
-	ln := newListener(ys, c.gate, c.opts.IdleTimeout)
+	ln := newListener(ys, c.gate, c.opts.IdleTimeout, 2*c.opts.MaxStreams+16)
 	srv := c.server(log)
 	served := make(chan struct{})
 	go func() {
@@ -453,6 +469,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	}
 
 	movedOn := false
+	revoked := &revokedLog{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -470,7 +487,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 					goaway()
 				}
 			case "revoked":
-				log.Warn("qits-public revoked public prefixes", "revoked", strings.Join(m.Prefixes, ","))
+				revoked.log(log, m.Prefixes)
 			}
 		}
 	}
@@ -481,7 +498,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 func (c *claimer) server(log *slog.Logger) *http.Server {
 	srv := &http.Server{
 		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
-			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, extra: c.extra,
+			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, writeWait: c.opts.WriteTimeout, extra: c.extra,
 			next: c.opts.Handler},
 		ReadHeaderTimeout: c.opts.HeaderTimeout,
 		IdleTimeout:       c.opts.IdleTimeout,
@@ -525,12 +542,23 @@ type listener struct {
 	once    sync.Once
 }
 
-func newListener(sess *yamux.Session, g *gate, idle time.Duration) *listener {
+// newListener serves the session's streams. A session holding more than
+// maxOpen streams (served, refused but not yet closed by the host, or
+// waiting) is closed: each may buffer a 256 KiB window.
+func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) *listener {
 	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
 			if err != nil {
+				_ = l.Close()
+				return
+			}
+			if n := sess.NumStreams(); n > maxOpen {
+				g.log.Warn("qits-public holds too many streams open; the session is closed",
+					"streams", n, "maxOpen", maxOpen)
+				_ = st.Close()
+				_ = sess.Close()
 				_ = l.Close()
 				return
 			}
@@ -565,3 +593,32 @@ func (l *listener) Close() error {
 }
 
 func (l *listener) Addr() net.Addr { return l.sess.Addr() }
+
+// revokedLog logs revoked prefixes at most once a second, at most 10 of
+// them, each cut to 200 bytes: qits-public writes these lines, not us.
+type revokedLog struct {
+	last       time.Time
+	suppressed int
+}
+
+func (r *revokedLog) log(log *slog.Logger, prefixes []string) {
+	now := time.Now()
+	if now.Sub(r.last) < time.Second {
+		r.suppressed++
+		return
+	}
+	shown := make([]string, 0, 10)
+	for i, p := range prefixes {
+		if i == 10 {
+			shown = append(shown, fmt.Sprintf("… %d more", len(prefixes)-10))
+			break
+		}
+		if len(p) > 200 {
+			p = p[:200] + "…"
+		}
+		shown = append(shown, p)
+	}
+	log.Warn("qits-public revoked public prefixes", "revoked", strings.Join(shown, ","), "suppressedSinceLast", r.suppressed)
+	r.last = now
+	r.suppressed = 0
+}

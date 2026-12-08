@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // qits-public sees public traffic in plain text, so the client treats it as
@@ -30,6 +31,8 @@ const (
 	// DefaultIdleTimeout closes a stream on which no byte moved either way
 	// for that long.
 	DefaultIdleTimeout = 60 * time.Second
+	// DefaultWriteTimeout bounds writing one answer to qits-public.
+	DefaultWriteTimeout = 60 * time.Second
 	// DefaultMaxStreams caps the streams one session serves at a time.
 	DefaultMaxStreams = 64
 	// DefaultStreamsPerSecond caps the streams one session opens per second
@@ -106,11 +109,20 @@ type guard struct {
 	publicHost string
 	maxBody    int64
 	bodyWait   time.Duration
+	writeWait  time.Duration
 	extra      map[string]bool
 	next       http.Handler
 }
 
 func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The headers are read; from now on the body has bodyWait, also the
+	// body net/http discards after a 400 or 404, and the answer has
+	// writeWait, so a host reading one byte at a time holds no handler.
+	rc := http.NewResponseController(w)
+	if rc.SetReadDeadline(time.Now().Add(g.bodyWait)) != nil || rc.SetWriteDeadline(time.Now().Add(g.writeWait)) != nil {
+		http.Error(w, "500 no deadline", http.StatusInternalServerError)
+		return
+	}
 	if r.Method == http.MethodConnect || r.ProtoMajor != 1 {
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
@@ -143,11 +155,6 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength > g.maxBody {
 		http.Error(w, "413 request body too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	// The headers are read; from now on the body has bodyWait.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.bodyWait)); err != nil {
-		http.Error(w, "500 no read deadline", http.StatusInternalServerError)
 		return
 	}
 	// Handler gets a copy with its own header and no trailer map. net/http
@@ -195,7 +202,9 @@ func canonicalPath(raw string) (string, bool) {
 		return "", false
 	}
 	p, err := url.PathUnescape(raw)
-	if err != nil {
+	// A '%' left after decoding is a double encoding (%252e, %252f); bytes
+	// that are not valid UTF-8 include overlong forms such as %c0%ae.
+	if err != nil || strings.ContainsRune(p, '%') || !utf8.ValidString(p) {
 		return "", false
 	}
 	for i := 0; i < len(p); i++ {
@@ -367,6 +376,7 @@ func (o *Options) limits() error {
 		{"HeaderTimeout", &o.HeaderTimeout, DefaultHeaderTimeout},
 		{"BodyTimeout", &o.BodyTimeout, DefaultBodyTimeout},
 		{"IdleTimeout", &o.IdleTimeout, DefaultIdleTimeout},
+		{"WriteTimeout", &o.WriteTimeout, DefaultWriteTimeout},
 	}
 	for _, d := range durs {
 		if *d.v < 0 {
