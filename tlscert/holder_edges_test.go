@@ -77,9 +77,7 @@ func TestThePlaceholderWithoutServedNamesNamesNothingReal(t *testing.T) {
 
 func TestTheClockAndTheLogAreTheOptions(t *testing.T) {
 	c := issue(t, 0xc1, time.Now().Add(60*24*time.Hour), "*.qits.example.test")
-	t.Setenv(EnvPEM, c.chainPEM)
-	t.Setenv(EnvKey, c.keyPE)
-	t.Setenv(EnvSerial, "")
+	handOver(t, c.chainPEM, c.keyPE, "")
 	var logged bytes.Buffer
 	now := time.Now()
 	h, err := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{},

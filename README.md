@@ -65,7 +65,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `tlsserve.FileSourceFromEnv` (set by the deployer for `tls: wildcard`) | none: no TLS listener |
 | `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts), `tlscert` (which new certificates to take) | none: no host check; every certificate |
-| `QITS_RESOURCE_CERTIFICATE_PEM`, `_KEY`, `_SERIAL` | `tlscert.New` (the certificate the deployer injected) | none: a placeholder until the first fetch |
+| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` (again), `QITS_RESOURCE_CERTIFICATE_SERIAL` | `tlscert.New` (the certificate the deployer handed over) | none: a placeholder until the first fetch |
 | `QITS_ENVIRONMENT` (again) | `tlscert.DefaultURL` | `dev`: `https://dev-qits-certificates:8443/certificates/api/public-certificate` |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 | `QITS_TOGGLES_URL` | `toggles.New` (an origin, no path) | `https://toggles.qits.$QITS_DOMAIN`; neither set is an error |
@@ -199,8 +199,8 @@ probes.AddReadiness("public-certificate", func(context.Context) error {
 err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Run
 ```
 
-- **Boot:** the certificate the deployer injected
-  (`QITS_RESOURCE_CERTIFICATE_PEM`, `_KEY`, `_SERIAL`), else a fetch with
+- **Boot:** the files the deployer hands over (`QITS_TLS_CERT_FILE`,
+  `QITS_TLS_KEY_FILE`: `/run/secrets/qits-tls.crt|key`), else a fetch with
   backoff (1 s doubling to 30 s), else an in-memory self-signed placeholder with
   `Ready()` false, so the listener binds at once.
 - **Fetch:** API A1, `GET https://<env>-qits-certificates:8443/certificates/api/public-certificate`
@@ -209,10 +209,18 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
   platform anchors. A certificate that ends before the held one is not taken.
 - **When:** at start, at `notAfter − 7 days` (hourly after that until a newer
   one exists), and when `HandleEvent` asks:
-  - `CertificateIssued`: only when a name in `QITS_SERVED_HOSTS` is not
-    covered by the held certificate and is by the new one (one-label
-    wildcards). Without served names every new certificate is taken.
+  - `CertificateIssued`: when the SAN rule below may hold for its names.
   - `CertificateExpiring`: when it names the held serial and a newer one exists.
+- **What is taken (the SAN rule):** a fetched certificate replaces the held one
+  only when nothing usable is held, the held one is the temporary one
+  (platform CA) and the new one is public or ends later, the held one ends
+  within 7 days, or a name in `QITS_SERVED_HOSTS` is not covered by the held
+  one and is by the new one (one-label wildcards). Without served names every
+  newer certificate is taken. Anything else is ignored; so is a certificate
+  that ends earlier, or a temporary one while a public one is held.
+- **Acknowledgement:** after a swap, `Run` asks once more with the new serial.
+  qits-certificates counts that 304 as taken and stops its
+  `CertificateExpiring` warnings for this service.
 - The package imports no eventstream. Wire it into your own listener:
 
   ```go
@@ -225,6 +233,10 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
 
   A service without eventstream relies on the deadline.
 - The swap is an atomic pointer: the next handshake gets the new certificate.
+- **Adopt it** with `tls: wildcard` and `certificate_reload: memory` in
+  `.config/qits/deployments.yml`. Only an explicit `memory` stops the deployer
+  from redeploying the service for each new serial (deployer change of
+  qits-3258, part D).
 - Pact: `contracts.CertificatesPact(t, certificatesgm.FS,
   contracts.CertificatesCalls{Fetch: tlscert.PactFetch})`; `Guard` asks for it
   when the code uses `tlscert.New`. It needs qits-certificates' golden masters

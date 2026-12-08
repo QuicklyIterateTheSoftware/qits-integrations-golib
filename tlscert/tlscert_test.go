@@ -13,6 +13,8 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,9 +149,26 @@ func run(t *testing.T, h *Holder) {
 }
 
 func clearEnv(t *testing.T) {
-	t.Setenv(EnvPEM, "")
-	t.Setenv(EnvKey, "")
+	t.Setenv(EnvCertFile, "")
+	t.Setenv(EnvKeyFile, "")
 	t.Setenv(EnvSerial, "")
+}
+
+// handOver writes c as the deployer's files and names them in the
+// environment, as `tls: wildcard` does.
+func handOver(t *testing.T, chainPEM, keyPEM, serial string) {
+	t.Helper()
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "qits-tls.crt"), filepath.Join(dir, "qits-tls.key")
+	if err := os.WriteFile(cert, []byte(chainPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte(keyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvCertFile, cert)
+	t.Setenv(EnvKeyFile, key)
+	t.Setenv(EnvSerial, serial)
 }
 
 func TestABootWithNothingHoldsAPlaceholderUntilAFetch(t *testing.T) {
@@ -177,9 +196,7 @@ func TestABootWithNothingHoldsAPlaceholderUntilAFetch(t *testing.T) {
 
 func TestTheDeployersCertificateIsServedFirst(t *testing.T) {
 	c := issue(t, 0xd1, time.Now().Add(60*24*time.Hour), "*.qits.example.test")
-	t.Setenv(EnvPEM, c.chainPEM)
-	t.Setenv(EnvKey, c.keyPE)
-	t.Setenv(EnvSerial, "D1")
+	handOver(t, c.chainPEM, c.keyPE, "D1")
 	f := newFake(t)
 	h := f.holder(t)
 	if !h.Ready() || serialOf(t, h) != "d1" {
@@ -197,9 +214,7 @@ func TestTheDeployersCertificateIsServedFirst(t *testing.T) {
 
 func TestABrokenInjectedCertificateFallsBackToThePlaceholder(t *testing.T) {
 	c := issue(t, 1, time.Now().Add(time.Hour), "x.qits.example.test")
-	t.Setenv(EnvPEM, c.chainPEM)
-	t.Setenv(EnvKey, "garbage")
-	t.Setenv(EnvSerial, "")
+	handOver(t, c.chainPEM, "garbage", "")
 	h := newFake(t).holder(t)
 	if h.Ready() {
 		t.Fatal("ready with a broken pair")
@@ -269,7 +284,8 @@ func TestWithoutServedNamesEveryIssuedCertificateIsTaken(t *testing.T) {
 func TestAnExpiringEventForTheHeldSerialReloads(t *testing.T) {
 	clearEnv(t)
 	f := newFake(t)
-	f.set(issue(t, 1, time.Now().Add(60*24*time.Hour), "*.qits.example.test"))
+	// qits-certificates warns a holder from notAfter − 7 days.
+	f.set(issue(t, 1, time.Now().Add(6*24*time.Hour), "*.qits.example.test"))
 	h := f.holder(t, "ci.qits.example.test")
 	run(t, h)
 	eventually(t, "first", func() bool { return h.Serial() == "1" })

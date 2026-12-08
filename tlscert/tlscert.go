@@ -5,8 +5,8 @@
 // Boot order, so a listener binds at once and serves a real certificate as
 // early as it can:
 //
-//  1. the certificate the deployer injected at deploy time
-//     (QITS_RESOURCE_CERTIFICATE_PEM, _KEY, _SERIAL);
+//  1. the files the deployer hands over for `tls: wildcard`
+//     (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE: /run/secrets/qits-tls.crt|key);
 //  2. a fetch from qits-certificates (API A1, port 8443), with backoff from
 //     1 s doubling to 30 s;
 //  3. until one of them holds a certificate: a self-signed placeholder, and
@@ -14,16 +14,26 @@
 //
 // A new certificate is fetched at notAfter − 7 days (hourly after that while
 // qits-certificates still has no newer one), and when HandleEvent hears that
-// one is needed:
+// one is needed (CertificateIssued, CertificateExpiring).
 //
-//   - CertificateIssued: only when one of the names this service serves
-//     (QITS_SERVED_HOSTS) is not covered by the held certificate and is by
-//     the new one. Without served names every new certificate is taken.
-//   - CertificateExpiring: when it names the held serial and a newer one exists.
+// A fetched certificate is swapped in only when (the SAN rule of qits-3258):
+//
+//   - nothing usable is held (the placeholder, or an expired certificate);
+//   - the held one is the temporary one (platform CA) and the new one is
+//     public, or ends later;
+//   - the held one is within 7 days of its notAfter; or
+//   - a name this service serves (QITS_SERVED_HOSTS) is not covered by the
+//     held certificate and is by the new one. Without served names every
+//     newer certificate is taken.
+//
+// Otherwise it is ignored, and so is any certificate that ends earlier or
+// is temporary while a public one is held.
 //
 // The fetch is GET with the service's bearer and If-None-Match "<serial>",
 // over TLS checked against the platform anchors. A certificate is swapped in
-// with an atomic pointer: the next handshake gets it, with no restart.
+// with an atomic pointer: the next handshake gets it, with no restart. Run
+// then asks once more with the new serial: that 304 tells qits-certificates
+// this holder took it, which ends its CertificateExpiring warnings.
 //
 // The package imports no eventstream. Wire HandleEvent into the service's
 // own listener:
@@ -70,13 +80,21 @@ type AnchorPool interface {
 
 type invalidator interface{ Invalidate() }
 
-// The deployer's variables (qits-3258, D1).
+// The deployer's variables for `tls: wildcard` (qits-3258, D1). The
+// certificate and key are files (swarm secrets), never variables.
 const (
-	EnvPEM         = "QITS_RESOURCE_CERTIFICATE_PEM"
-	EnvKey         = "QITS_RESOURCE_CERTIFICATE_KEY"
+	EnvCertFile    = "QITS_TLS_CERT_FILE"
+	EnvKeyFile     = "QITS_TLS_KEY_FILE"
 	EnvSerial      = "QITS_RESOURCE_CERTIFICATE_SERIAL"
 	EnvServedHosts = "QITS_SERVED_HOSTS"
 )
+
+// platformCA starts the issuer CN of qits-certificates' temporary
+// certificate, the one it serves until a Let's Encrypt one is held.
+const platformCA = "qits platform CA"
+
+// maxFile bounds a read of the deployer's files.
+const maxFile = 1 << 20
 
 // The event names HandleEvent acts on.
 const (
@@ -119,6 +137,9 @@ type Options struct {
 	Anchors AnchorPool
 	// ServedHosts are the names the service serves; QITS_SERVED_HOSTS when nil.
 	ServedHosts []string
+	// CertFile and KeyFile are the deployer's PEM files, read once at New;
+	// QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE when empty.
+	CertFile, KeyFile string
 	// AllowedHosts are further origins that may get the bearer. The default
 	// URL's origin and https under qits.$QITS_DOMAIN always may.
 	AllowedHosts []string
@@ -142,11 +163,12 @@ type Holder struct {
 }
 
 type held struct {
-	cert     *tls.Certificate
-	serial   string
-	names    []string
-	notAfter time.Time
-	real     bool
+	cert      *tls.Certificate
+	serial    string
+	names     []string
+	notAfter  time.Time
+	real      bool
+	temporary bool
 }
 
 // New returns a Holder that holds the deployer's certificate, or a
@@ -173,10 +195,17 @@ func New(opts Options) (*Holder, error) {
 			h.served = append(h.served, s)
 		}
 	}
-	if pemChain := os.Getenv(EnvPEM); pemChain != "" {
-		got, err := build([]byte(pemChain), []byte(os.Getenv(EnvKey)), strings.TrimSpace(os.Getenv(EnvSerial)))
+	certFile, keyFile := opts.CertFile, opts.KeyFile
+	if certFile == "" {
+		certFile = strings.TrimSpace(os.Getenv(EnvCertFile))
+	}
+	if keyFile == "" {
+		keyFile = strings.TrimSpace(os.Getenv(EnvKeyFile))
+	}
+	if certFile != "" && keyFile != "" {
+		got, err := fromFiles(certFile, keyFile, strings.TrimSpace(os.Getenv(EnvSerial)))
 		if err != nil {
-			h.log().Warn("the certificate the deployer injected does not load; starting with a placeholder", "error", err)
+			h.log().Warn("the deployer's certificate files do not load; starting with a placeholder", "error", err)
 		} else {
 			h.held.Store(got)
 			h.log().Info("public certificate taken from the deployment", "serial", got.serial, "notAfter", got.notAfter)
@@ -238,11 +267,14 @@ func (h *Holder) Refresh() {
 }
 
 // Run fetches at start, at the deadline and when asked, until ctx ends.
+// After a swap it asks once more with the new serial, which acknowledges it.
 func (h *Holder) Run(ctx context.Context) {
 	backoff := firstBackoff
 	due := true
+	acked := true
 	for {
 		if due {
+			before := h.held.Load()
 			if err := h.Fetch(ctx); err != nil {
 				h.report(err)
 				select {
@@ -255,6 +287,11 @@ func (h *Holder) Run(ctx context.Context) {
 			}
 			h.report(nil)
 			backoff = firstBackoff
+			if h.held.Load() != before && acked {
+				acked = false
+				continue
+			}
+			acked = true
 			due = false
 		}
 		wait := h.untilDeadline()
@@ -340,24 +377,58 @@ func (h *Holder) Fetch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return h.take(got)
+	got.temporary = got.temporary || answer.Temporary
+	h.take(got)
+	return nil
 }
 
-// take swaps in got unless the held certificate is real, unexpired and
-// lives at least as long.
-func (h *Holder) take(got *held) error {
+// take swaps in got when accept says so.
+func (h *Holder) take(got *held) {
 	current := h.held.Load()
-	if current.real && got.serial == current.serial {
-		return nil
+	ok, why := h.accept(current, got)
+	switch {
+	case ok:
+		h.held.Store(got)
+		h.log().Info("public certificate swapped in", "serial", got.serial, "previous", current.serial,
+			"notAfter", got.notAfter, "why", why)
+	case why != "":
+		h.log().Info("a newer public certificate is not taken", "held", current.serial, "answered", got.serial, "why", why)
 	}
-	if current.real && h.now().Before(current.notAfter) && got.notAfter.Before(current.notAfter) {
-		h.log().Warn("qits-certificates answered a certificate that ends before the one held; keeping the held one",
-			"held", current.serial, "answered", got.serial)
-		return nil
+}
+
+// accept is the SAN rule (see the package comment). It returns whether got
+// replaces current, and why; "" when got is the held certificate.
+func (h *Holder) accept(current, got *held) (bool, string) {
+	now := h.now()
+	switch {
+	case current.real && got.serial == current.serial:
+		return false, ""
+	case !current.real || !now.Before(current.notAfter):
+		return true, "nothing usable is held"
+	case current.temporary && !got.temporary:
+		return true, "a public certificate replaces the temporary one"
+	case !got.notAfter.After(current.notAfter):
+		return false, "it ends no later than the held one"
+	case current.temporary:
+		return true, "a temporary certificate that ends later"
+	case got.temporary:
+		return false, "it is temporary and a public one is held"
+	case h.due(current):
+		return true, "the held certificate ends within 7 days"
+	case len(h.served) == 0:
+		return true, "no served names are known"
 	}
-	h.held.Store(got)
-	h.log().Info("public certificate swapped in", "serial", got.serial, "previous", current.serial, "notAfter", got.notAfter)
-	return nil
+	for _, host := range h.served {
+		if !Covers(current.names, host) && Covers(got.names, host) {
+			return true, "it covers " + host + ", which the held one does not"
+		}
+	}
+	return false, "the held certificate covers every served name"
+}
+
+// due reports whether c is within RenewBefore of its notAfter.
+func (h *Holder) due(c *held) bool {
+	return !h.now().Before(c.notAfter.Add(-RenewBefore))
 }
 
 func (h *Holder) client() (*http.Client, error) {
@@ -396,6 +467,7 @@ type answer struct {
 	Certificate string   `json:"certificate"`
 	Chain       string   `json:"chain"`
 	Key         string   `json:"key"`
+	Temporary   bool     `json:"temporary"`
 }
 
 // fetchCall is the request: GET url with the bearer and If-None-Match.
@@ -453,7 +525,39 @@ func build(chain, key []byte, serial string) (*held, error) {
 	for _, n := range leaf.DNSNames {
 		names = append(names, strings.ToLower(n))
 	}
-	return &held{cert: &pair, serial: own, names: names, notAfter: leaf.NotAfter, real: true}, nil
+	temporary := strings.HasPrefix(leaf.Issuer.CommonName, platformCA)
+	return &held{cert: &pair, serial: own, names: names, notAfter: leaf.NotAfter, real: true, temporary: temporary}, nil
+}
+
+// fromFiles builds a held certificate from the deployer's PEM files.
+func fromFiles(certFile, keyFile, serial string) (*held, error) {
+	chain, err := readCapped(certFile)
+	if err != nil {
+		return nil, err
+	}
+	key, err := readCapped(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	return build(chain, key, serial)
+}
+
+// readCapped reads a file of at most maxFile bytes. Its error names the
+// path only, never the content.
+func readCapped(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("tlscert: %s cannot be read", path)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	if err != nil {
+		return nil, fmt.Errorf("tlscert: %s cannot be read", path)
+	}
+	if len(b) > maxFile {
+		return nil, fmt.Errorf("tlscert: %s is longer than %d bytes", path, maxFile)
+	}
+	return b, nil
 }
 
 // placeholder is an in-memory self-signed certificate, so a listener can
@@ -521,7 +625,8 @@ func (h *Holder) HandleEvent(name string, payload []byte) error {
 	return nil
 }
 
-// wants applies the SAN rule to a new certificate's serial and names.
+// wants applies the SAN rule to a new certificate's serial and names, as
+// far as an event tells them: a fetch decides again on what it gets.
 func (h *Holder) wants(serial string, names []string) bool {
 	current := h.held.Load()
 	if !current.real {
@@ -530,7 +635,7 @@ func (h *Holder) wants(serial string, names []string) bool {
 	if serial == current.serial {
 		return false
 	}
-	if len(h.served) == 0 {
+	if current.temporary || h.due(current) || len(h.served) == 0 {
 		return true
 	}
 	for _, host := range h.served {
