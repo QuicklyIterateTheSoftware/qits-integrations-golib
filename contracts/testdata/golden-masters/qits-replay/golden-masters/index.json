@@ -1,0 +1,82 @@
+{
+  "formatVersion": 1,
+  "provider": "qits-projects",
+  "publishesRecorded": true,
+  "states": [
+    {
+      "name": "a ticket in detail",
+      "slug": "a-ticket-in-detail",
+      "params": {
+        "authorization": "Bearer contract-ui-builder",
+        "mergedSha": "bd6360a2c6b42a991c62e3418b7f6d4ac5d89f14",
+        "projectId": "00000000-0000-4000-8000-000000000001",
+        "projectSlug": "contract-00000001",
+        "qualifiedId": "contract-00000001-1",
+        "ticketId": "00000000-0000-4000-8000-000000000004"
+      },
+      "operations": [
+        {
+          "operationId": "getWork",
+          "method": "GET",
+          "path": "/projects/api/work/{qualifiedId}",
+          "query": {"projectId": "{projectId}"},
+          "body": null,
+          "status": 200,
+          "file": "a-ticket-in-detail/getWork.json",
+          "publishes": null,
+          "frozen": {"ids": ["$.id", "$.projectId"], "instants": ["$.createdAt"], "strings": ["$.qualifiedId", "$.projectSlug"], "listFilteredTo": null}
+        },
+        {
+          "operationId": "getWorkAudit",
+          "method": "GET",
+          "path": "/projects/api/work/{qualifiedId}/audit",
+          "body": null,
+          "status": 200,
+          "file": "a-ticket-in-detail/getWorkAudit.json",
+          "frozen": {"ids": [], "instants": ["$.entries[*].at"], "strings": ["$.entries[*].snapshot"], "listFilteredTo": "$.entries"}
+        },
+        {
+          "operationId": "transitionWork",
+          "method": "POST",
+          "path": "/projects/api/work/transition",
+          "body": {"qualifiedIds": ["{qualifiedId}"], "to": "DONE"},
+          "status": 200,
+          "file": "a-ticket-in-detail/transitionWork.json",
+          "publishes": ["WorkChanged"],
+          "frozen": {"ids": [], "instants": [], "strings": [], "keys": ["$.results"], "listFilteredTo": null}
+        },
+        {
+          "operationId": "addWorkComment",
+          "method": "POST",
+          "path": "/projects/api/work/{qualifiedId}/comments",
+          "headers": {"Authorization": "{authorization}"},
+          "body": {"body": "Looks good"},
+          "status": 201,
+          "file": "a-ticket-in-detail/addWorkComment.json",
+          "publishes": ["WorkChanged"],
+          "frozen": {"ids": ["$.id", "$.workId"], "instants": ["$.at"], "strings": [], "listFilteredTo": null}
+        },
+        {
+          "operationId": "deleteWork",
+          "method": "DELETE",
+          "path": "/projects/api/work/{qualifiedId}",
+          "body": null,
+          "status": 204,
+          "file": "a-ticket-in-detail/deleteWork.json",
+          "publishes": ["WorkChanged", "WorkDeleted"],
+          "frozen": {"ids": [], "instants": [], "strings": [], "listFilteredTo": null}
+        },
+        {
+          "operationId": "listReleaseRequests",
+          "method": "GET",
+          "path": "/projects/api/release-requests",
+          "body": null,
+          "status": 200,
+          "file": "a-ticket-in-detail/listReleaseRequests.json",
+          "publishes": null,
+          "frozen": {"ids": [], "instants": [], "strings": [], "listFilteredTo": null}
+        }
+      ]
+    }
+  ]
+}

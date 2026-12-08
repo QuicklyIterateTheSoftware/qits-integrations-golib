@@ -118,7 +118,7 @@ func TestTheFreezerKeepsTheNumbersTheIndexFroze(t *testing.T) {
 	if got := f.text(uuidB); got != frozenID(7) {
 		t.Errorf("b = %s", got)
 	}
-	// d lists two ids against one frozen number: no seed, so uuidC is new.
+	// d holds more than a UUID: no pin, so uuidC is new.
 	if got := f.text(uuidC); got != frozenID(8) {
 		t.Errorf("c = %s, want the next number after the highest seen", got)
 	}
@@ -132,16 +132,17 @@ func TestTheFreezerGivesATakenNumberToNoOtherID(t *testing.T) {
 	}
 }
 
-func TestFrozenNumbersReadOnlyFrozenIDs(t *testing.T) {
-	for committed, want := range map[string][]int{
-		frozenID(3) + " " + frozenID(10):       {3, 10},
-		uuidA:                                  nil,
-		"00000000-0000-4000-8000-000000000000": nil,
-		"00000000-0000-4000-8000-ffffffffffff": {0xffffffffffff},
-		"":                                     nil,
+func TestFrozenNumberReadsOnlyAFrozenID(t *testing.T) {
+	for committed, want := range map[string]int{
+		frozenID(3):                            3,
+		frozenID(3) + " " + frozenID(10):       0,
+		uuidA:                                  0,
+		"00000000-0000-4000-8000-000000000000": 0,
+		"00000000-0000-4000-8000-ffffffffffff": 0xffffffffffff,
+		"":                                     0,
 	} {
-		if got := frozenNumbers(committed); !reflect.DeepEqual(got, want) {
-			t.Errorf("frozenNumbers(%q) = %v, want %v", committed, got, want)
+		if got := frozenNumber(committed); got != want {
+			t.Errorf("frozenNumber(%q) = %v, want %v", committed, got, want)
 		}
 	}
 }
@@ -158,7 +159,10 @@ func TestTheFreezerFreezesLowerCaseShasOnly(t *testing.T) {
 	if got := f.text(long); got != long {
 		t.Errorf("a 41-digit run was frozen: %s", got)
 	}
-	v := f.value(pj(t, `{"at":"2026-12-04T10:11:12.5+01:00","n":3,"l":[true,null]}`))
+	v, err := f.value(pj(t, `{"at":"2026-12-04T10:11:12.5+01:00","n":3,"l":[true,null]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := printJSON(v); got != "{\n  \"at\": \""+FrozenInstant+"\",\n  \"n\": 3,\n  \"l\": [\n    true,\n    null\n  ]\n}\n" {
 		t.Errorf("frozen value:\n%s", got)
 	}

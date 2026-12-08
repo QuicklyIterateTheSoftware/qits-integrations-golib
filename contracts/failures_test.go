@@ -47,6 +47,29 @@ func goldenCheck(t *testing.T, index string, files map[string]string, handler ht
 	CheckGoldenMasters(t, GoldenOptions{BaseURL: srv.URL, Setup: func(*testing.T, string) map[string]any { return nil }})
 }
 
+// moduleCheck runs CheckGoldenMasters on index and files as a module's
+// read-only tree against handler, the options changed by change.
+func moduleCheck(t *testing.T, index string, files map[string]string, handler http.HandlerFunc, change func(*GoldenOptions)) {
+	masters := fstest.MapFS{}
+	for name, content := range fsMasters(index, files) {
+		masters[name] = &fstest.MapFile{Data: []byte(content)}
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	opts := GoldenOptions{FS: masters, BaseURL: srv.URL, Setup: func(*testing.T, string) map[string]any { return nil }}
+	if change != nil {
+		change(&opts)
+	}
+	CheckGoldenMasters(t, opts)
+}
+
+// moduleDiffers answers other than a module's master records, under an update.
+func moduleDiffers(t *testing.T) {
+	t.Setenv(UpdateEnv, "true")
+	moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":200,"file":"s/a.json"}`),
+		map[string]string{"s/a.json": "{\n  \"a\": 1\n}\n"}, answer(200, `{"a":2}`), nil)
+}
+
 func answer(status int, body string, headers ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		for i := 0; i+1 < len(headers); i += 2 {
@@ -144,6 +167,56 @@ var failures = map[string]failure{
 	"golden: a filter on a leaf": {func(t *testing.T) {
 		goldenCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":200,"file":"s/a.json","frozen":{"listFilteredTo":"$.a"}}`), nil, answer(200, `{"a":1}`))
 	}, "listFilteredTo $.a is not an array"},
+	"golden: FS and Dir": {func(t *testing.T) {
+		CheckGoldenMasters(t, GoldenOptions{FS: fstest.MapFS{}, Dir: "golden-masters"})
+	}, "contracts: GoldenOptions.FS and GoldenOptions.Dir both name the golden masters; set one"},
+	"golden: neither Setup nor State": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204}`), nil, answer(204, ""), func(o *GoldenOptions) { o.Setup = nil })
+	}, "contracts: GoldenOptions needs exactly one of Setup and State"},
+	"golden: both Setup and State": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204}`), nil, answer(204, ""), func(o *GoldenOptions) {
+			o.State = func(*testing.T, string) GoldenState { return GoldenState{} }
+		})
+	}, "contracts: GoldenOptions needs exactly one of Setup and State"},
+	"golden: a served operation nothing records": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204}`), nil, answer(204, ""), func(o *GoldenOptions) {
+			o.Operations = []string{"b", "a"}
+		})
+	}, "contracts: b is served but no golden master records it"},
+	"golden: a UUID in a member name": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":200,"file":"s/a.json"}`), map[string]string{"s/a.json": "{}"},
+			answer(200, `{"by":{"`+uuidA+`":1}}`), nil)
+	}, "contracts: a UUID in a member name cannot be frozen: $.by / " + uuidA},
+	"golden: an empty token": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204}`), nil, answer(204, ""), func(o *GoldenOptions) {
+			o.Setup, o.State = nil, func(*testing.T, string) GoldenState { return GoldenState{Tokens: []string{"x", ""}} }
+		})
+	}, `contracts: the state "s" hands over an empty unique token, which would match everywhere`},
+	"golden: other publishes": {func(t *testing.T) {
+		index := strings.Replace(oneOperation(`{"operationId":"a","method":"POST","path":"/a","status":204,"publishes":["B","A"]}`), `"formatVersion":1`, `"formatVersion":1,"publishesRecorded":true`, 1)
+		calls := 0
+		moduleCheck(t, index, nil, answer(204, ""), func(o *GoldenOptions) {
+			o.Published = func() []string {
+				calls++
+				if calls == 1 {
+					return []string{"SetUp"} // what the set-up published
+				}
+				return []string{"C", "A", "C"}
+			}
+		})
+	}, `contracts: a in the state "s" published [A C], the golden master records [A B]`},
+	"golden: a recorded header the state does not return": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204,"headers":{"Authorization":"{auth}"}}`), nil, answer(204, ""), nil)
+	}, `contracts: {auth} names {auth}, which the state "s" does not return`},
+	"golden: a module's master that differs, even when updating": {moduleDiffers,
+		`contracts: a in the state "s" answers, frozen, not what golden-masters/s/a.json records (read-only here: the recorder that owns it rewrites it).`},
+	"golden: a module's master that differs, with the diff": {moduleDiffers, `+   "a": 2`},
+	"golden: a module without the file": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":200,"file":"s/a.json"}`), nil, answer(200, `{}`), nil)
+	}, `contracts: a in the state "s" records golden-masters/s/a.json, which the golden masters do not hold`},
+	"golden: a module's master that is no JSON": {func(t *testing.T) {
+		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":200,"file":"s/a.json"}`), map[string]string{"s/a.json": "{"}, answer(200, `{}`), nil)
+	}, `contracts: golden-masters/s/a.json is not JSON`},
 
 	// ConsumerPact.Run and ViaModule
 	"consumer: no rows": {func(t *testing.T) {

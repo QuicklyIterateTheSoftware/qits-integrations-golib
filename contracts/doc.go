@@ -11,7 +11,8 @@
 //     Java consumer publishes.
 //   - Guard: fails when an outbound call has no pact (the Java call-guard
 //     tests, the JS lint rule).
-//   - CheckGoldenMasters: replays golden-masters/ against the provider.
+//   - CheckGoldenMasters: replays golden-masters/ against the provider, or,
+//     with GoldenOptions.FS, a golden-masters module read-only.
 //   - CheckOpenAPI: holds docs/openapi.yml to the routes.
 //
 // Golden masters and pacts are rewritten with QITS_GOLDEN_UPDATE=true.
@@ -46,6 +47,23 @@
 //
 // No pact at all skips the test, or fails it when Options.Required is set.
 // A declared provider is always required: it has consumers.
+//
+// # A provider that takes another over route by route
+//
+// A Go provider that replaces a Java one a few routes at a time answers 501 on
+// the routes it does not serve yet. It lists the operations it serves:
+//
+//   - Options.Operations: only the interactions whose
+//     comments.references.qits-call.operationId is listed are verified and
+//     reported; the others are counted in the log. An interaction that names
+//     no operation fails.
+//   - GoldenOptions.Operations: only those operations are replayed; the others
+//     are counted in the log. A listed operation that no golden master records
+//     fails.
+//
+// It replays the Java golden masters from their module (GoldenOptions.FS),
+// read-only, and its state set-ups hand over the unique tokens they put into
+// names (GoldenOptions.State), which freeze as the Java recorder freezes them.
 //
 // # The report
 //

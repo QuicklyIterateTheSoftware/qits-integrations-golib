@@ -29,6 +29,9 @@ type Pact struct {
 type Interaction struct {
 	// Description is the interaction's description, which the verifier filters on.
 	Description string
+	// OperationID is the provider operation the interaction calls, from its
+	// comments.references.qits-call.operationId; empty when it names none.
+	OperationID string
 	// Raw is the interaction exactly as the pact file holds it.
 	Raw json.RawMessage
 }
@@ -110,11 +113,15 @@ func ReadPact(file string) (Pact, error) {
 	for _, r := range append(doc.Interactions, doc.Messages...) {
 		var i struct {
 			Description string `json:"description"`
+			Comments    struct {
+				References map[string]map[string]any `json:"references"`
+			} `json:"comments"`
 		}
 		if err := json.Unmarshal(r, &i); err != nil {
 			return Pact{}, fmt.Errorf("contracts: an interaction in %s is not an object: %w", file, err)
 		}
-		pact.Interactions = append(pact.Interactions, Interaction{Description: i.Description, Raw: r})
+		op, _ := i.Comments.References["qits-call"]["operationId"].(string)
+		pact.Interactions = append(pact.Interactions, Interaction{Description: i.Description, OperationID: op, Raw: r})
 	}
 	return pact, nil
 }

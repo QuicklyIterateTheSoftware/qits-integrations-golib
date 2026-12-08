@@ -634,7 +634,11 @@ the package from one test package; it keeps no contract logic of its own.
   `<repository root>/.qits-reports/pact-verification/go-<provider>.json`, in
   Pact-JVM's JsonReporter shape, one execution per interaction with
   `verification.result` `OK` or `failed` (PactGoVerificationReportParser in
-  qits-platform-access-monorepo reads it).
+  qits-platform-access-monorepo reads it). A provider that takes another over
+  route by route sets `Options.Operations` to the operations it serves: only
+  the interactions whose `qits-call` reference names one are verified and
+  reported, the others are counted in the log, and an interaction that names
+  no operation fails.
 - **Consumer pacts (`ConsumerPact`, `Row`).** One row per call: the trigger,
   the provider state and its params (as the provider's golden masters record
   them), the operationId, the request and answer (pact-go's V4 builder), and
@@ -686,11 +690,36 @@ the package from one test package; it keeps no contract logic of its own.
   Exclusions need a reason. A library that gains a call adds its entry to
   `Libraries` with its kit.
 - **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
-  every recorded interaction (state, request, status, response headers, answer
-  file). Each is replayed with the provider's own state handlers, the answer
-  frozen as the Java recorders freeze it (ids, shas, instants; the
-  `listFilteredTo` array reduced to the state's entries) and compared with the
-  committed file. The index is the declaration and is not rewritten.
+  every recorded interaction (state, request and its headers, status, response
+  headers, answer file, publishes). Each is replayed with the provider's own
+  state handlers, the recorded headers set after `Prepare` (a recorded
+  `Authorization` replaces the default caller's). The answer is frozen as the
+  Java recorders freeze it and compared with the committed file, key order
+  aside: UUIDs numbered by first sight (a param that is a UUID keeps the
+  number the index gives it), shas, the state's unique tokens as an 8-digit
+  hex counter (in values, member names and params), instants (inside text
+  too); the `listFilteredTo` array reduced to the state's entries; an empty
+  answer is `null`. A UUID in a member name fails. The frozen params must be
+  the index's, except `VolatileParams`. With `Published` set and
+  `publishesRecorded` in the index, the events each request published must be
+  the recorded ones. The index is the declaration and is not rewritten.
+  - `Setup` returns a state's params; `State` returns them with the state's
+    unique tokens (`GoldenState`) and, optionally, the provider started for it.
+    Set one.
+  - `Operations` replays only the operations the provider serves; a listed one
+    that nothing records fails. Stale files are still judged by every file the
+    index names.
+  - `FS` reads a golden-masters module (`<module>.FS`) instead of `Dir`, as a
+    Go provider replays the Java provider it takes over. It is read-only:
+    `QITS_GOLDEN_UPDATE=true` writes nothing, a difference fails with the diff,
+    no file is stale, and `contracts.golden-masters` need not be declared.
+
+  ```go
+  contracts.CheckGoldenMasters(t, contracts.GoldenOptions{
+  	FS: javagm.FS, State: setUp, Prepare: bearer, Published: bus.Drain,
+  	Operations: []string{"getWork", "createWork"}, VolatileParams: []string{"mergedSha"},
+  })
+  ```
 - **OpenAPI (`CheckOpenAPI`, `apidocs`).** Every documented operation is routed,
   every route with a method is documented, and every operation has an
   operationId. A pattern without a method is a subtree the service serves

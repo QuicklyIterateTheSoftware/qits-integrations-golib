@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/pact-foundation/pact-go/v2/provider"
@@ -42,6 +43,12 @@ type Options struct {
 	// ReportDir is where go-<provider>.json goes; when empty,
 	// <repository root>/.qits-reports/pact-verification.
 	ReportDir string
+
+	// Operations, when set, are the operations the provider serves: only the
+	// interactions whose qits-call reference names one of them are verified.
+	// The others are not run and not reported, only counted. An interaction
+	// that names no operation fails, since it cannot be told apart.
+	Operations []string
 }
 
 // VerifyFunc verifies one request in a test, as pact-go's
@@ -49,7 +56,9 @@ type Options struct {
 type VerifyFunc func(t *testing.T, request provider.VerifyRequest) error
 
 // Verify verifies every pact against opts.Provider, each interaction in its
-// own subtest, and writes the report. It returns what it wrote.
+// own subtest, and writes the report. It returns what it wrote. With
+// opts.Operations set, only the interactions of those operations are verified
+// and reported.
 func Verify(t *testing.T, opts Options) []Execution {
 	t.Helper()
 	return VerifyWith(t, opts, func(t *testing.T, request provider.VerifyRequest) error {
@@ -98,6 +107,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 	}
 
 	executions := []Execution{}
+	leftOut := 0
 	for _, file := range files {
 		pact, err := ReadPact(file)
 		if err != nil {
@@ -105,8 +115,16 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 			continue
 		}
 		for _, interaction := range pact.Interactions {
+			if len(opts.Operations) > 0 && interaction.OperationID != "" && !slices.Contains(opts.Operations, interaction.OperationID) {
+				leftOut++
+				continue
+			}
 			result := ResultFailed
 			t.Run(pact.Consumer+"/"+interaction.Description, func(t *testing.T) {
+				if len(opts.Operations) > 0 && interaction.OperationID == "" {
+					t.Errorf("contracts: the interaction %q in %s names no qits-call operationId, so Options.Operations cannot tell whether it is served", interaction.Description, file)
+					return
+				}
 				if interaction.Description == "" {
 					t.Errorf("contracts: an interaction in %s has no description, so it cannot be verified on its own", file)
 					return
@@ -137,6 +155,9 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 		}
 	}
 
+	if len(opts.Operations) > 0 {
+		t.Logf("contracts: %d interactions left out: their operations are not in Options.Operations", leftOut)
+	}
 	dir := opts.ReportDir
 	if dir == "" {
 		dir = filepath.Join(RepositoryRoot("."), ReportSubdir)

@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -22,20 +24,55 @@ type GoldenOptions struct {
 	BaseURL string
 	// Setup sets a provider state up, fresh, and returns its params: the
 	// provider's own state handlers, the ones its pact verification uses.
+	// Set exactly one of Setup and State.
 	Setup func(t *testing.T, state string) map[string]any
+	// State is Setup for a state that also hands over the unique tokens it
+	// put into names, which freeze as the Java recorders freeze them.
+	State func(t *testing.T, state string) GoldenState
 	// Prepare changes each request before it is sent, e.g. to add a bearer.
+	// The headers the index records for a request are set after it.
 	Prepare func(*http.Request)
 	// Dir is the golden-masters directory, relative to the repository root;
 	// when empty, contracts.golden-masters.from of .config/qits/release.yml.
 	Dir string
+	// FS is a golden-masters module's tree (its FS): golden-masters/index.json
+	// and the files beside it, read instead of Dir. It is read-only: nothing is
+	// rewritten under QITS_GOLDEN_UPDATE=true, a difference fails, and no file
+	// is held stale. Set FS or Dir, not both.
+	FS fs.FS
+	// Operations, when set, are the operations the provider serves: only
+	// their interactions are replayed, the others are counted and left out.
+	// A listed operation the index does not record fails.
+	Operations []string
+	// Published, when set and the index records publishes, returns the names
+	// of the events published since its last call. It is called right before
+	// each request, to drop what the set-up published, and right after it;
+	// the names, sorted and without repeats, must be those the index records.
+	Published func() []string
+	// VolatileParams are params left out of the check against the params the
+	// index records. They are still expanded and frozen.
+	VolatileParams []string
+}
+
+// GoldenState is a provider state as GoldenOptions.State sets it up.
+type GoldenState struct {
+	// Params are the state's params, by name.
+	Params map[string]any
+	// Tokens are the random tokens the state put into names to keep them
+	// unique; each freezes to an 8-digit hex counter by first appearance.
+	Tokens []string
+	// BaseURL, when set, is where this state's requests go instead of
+	// GoldenOptions.BaseURL: a provider started for the state.
+	BaseURL string
 }
 
 // The golden-masters index (golden-masters/index.json), as the Java recorders
 // write it and qits-ci packs it. Consumers write their pacts against it.
 type goldenIndex struct {
-	FormatVersion int           `json:"formatVersion"`
-	Provider      string        `json:"provider"`
-	States        []goldenState `json:"states"`
+	FormatVersion     int           `json:"formatVersion"`
+	Provider          string        `json:"provider"`
+	PublishesRecorded bool          `json:"publishesRecorded"`
+	States            []goldenState `json:"states"`
 }
 
 type goldenState struct {
@@ -50,44 +87,72 @@ type goldenOperation struct {
 	Method          string            `json:"method"`
 	Path            string            `json:"path"`
 	Query           map[string]any    `json:"query"`
+	Headers         map[string]string `json:"headers"`
 	Body            json.RawMessage   `json:"body"`
 	Status          int               `json:"status"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
 	File            *string           `json:"file"`
+	Publishes       []string          `json:"publishes"`
 	Frozen          struct {
 		ListFilteredTo *string `json:"listFilteredTo"`
 	} `json:"frozen"`
 }
 
+// goldenSource is where the golden masters are read: a directory of the
+// repository, which an update rewrites, or a module's read-only tree.
+type goldenSource struct {
+	dir  string
+	fsys fs.FS
+}
+
+func (s goldenSource) read(name string) ([]byte, error) {
+	if s.fsys != nil {
+		return fs.ReadFile(s.fsys, path.Join("golden-masters", name))
+	}
+	return os.ReadFile(filepath.Join(s.dir, filepath.FromSlash(name)))
+}
+
 // CheckGoldenMasters keeps the provider's golden masters current. The index
 // (golden-masters/index.json) declares every recorded interaction: a provider
-// state, the request, the status, the response headers consumers read and the
-// file holding the answer. For each one this sets the state up, sends the
-// request, and checks the status, the frozen headers and the frozen answer
+// state, the request, the status, the response headers consumers read, the
+// file holding the answer and the events it published. For each one this sets
+// the state up, sends the request (with the headers the index records), and
+// checks the status, the publishes, the frozen headers and the frozen answer
 // against the committed file, which it rewrites under QITS_GOLDEN_UPDATE=true.
-// The answer is frozen as the Java recorders freeze it (ids, shas, instants),
-// its listFilteredTo array reduced to the entries naming a param of the state.
-// A committed answer file that no interaction names fails as stale.
+// The answer is frozen as the Java recorders freeze it (ids, shas, unique
+// tokens, instants), its listFilteredTo array reduced to the entries naming a
+// param of the state; an empty answer is null. A committed answer file that
+// no interaction names fails as stale.
+//
+// With GoldenOptions.FS the masters are a module's, read-only: a Go provider
+// that takes a Java one over replays the Java recordings, of the operations it
+// serves (GoldenOptions.Operations), and never rewrites them.
 //
 // The index itself is the declaration and is never rewritten here. A Go
 // provider that takes over a Java one starts from the Java index and files, so
 // its consumers keep reading the same golden masters.
 func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	t.Helper()
-	root := RepositoryRoot(".")
-	dir := opts.Dir
-	if dir == "" {
-		d, err := ReadDeclaration(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if d.GoldenMasters == "" {
-			t.Fatalf("contracts: %s declares no contracts.golden-masters", ReleaseConfig)
-		}
-		dir = d.GoldenMasters
+	if opts.FS != nil && opts.Dir != "" {
+		t.Fatal("contracts: GoldenOptions.FS and GoldenOptions.Dir both name the golden masters; set one")
 	}
-	dir = filepath.Join(root, dir)
-	raw, err := os.ReadFile(filepath.Join(dir, "index.json"))
+	src := goldenSource{fsys: opts.FS}
+	if src.fsys == nil {
+		root := RepositoryRoot(".")
+		dir := opts.Dir
+		if dir == "" {
+			d, err := ReadDeclaration(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.GoldenMasters == "" {
+				t.Fatalf("contracts: %s declares no contracts.golden-masters", ReleaseConfig)
+			}
+			dir = d.GoldenMasters
+		}
+		src.dir = filepath.Join(root, dir)
+	}
+	raw, err := src.read("index.json")
 	if err != nil {
 		t.Fatalf("contracts: reading the golden-masters index: %v", err)
 	}
@@ -95,25 +160,51 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	if err := json.Unmarshal(raw, &index); err != nil {
 		t.Fatalf("contracts: the golden-masters index is not JSON: %v", err)
 	}
+	if (opts.Setup == nil) == (opts.State == nil) {
+		t.Fatal("contracts: GoldenOptions needs exactly one of Setup and State")
+	}
+	served := map[string]bool{}
+	for _, op := range opts.Operations {
+		served[op] = true
+	}
+	recorded := map[string]bool{}
+	replayed, leftOut := 0, 0
 	named := map[string]bool{"index.json": true}
 	for _, state := range index.States {
 		for _, op := range state.Operations {
 			if op.File != nil {
 				named[filepath.ToSlash(*op.File)] = true
 			}
+			recorded[op.OperationID] = true
+			if len(served) > 0 && !served[op.OperationID] {
+				leftOut++
+				continue
+			}
+			replayed++
 			t.Run(state.Slug+"/"+op.OperationID, func(t *testing.T) {
-				replay(t, opts, dir, state, op)
+				replay(t, opts, src, index, state, op)
 			})
 		}
 	}
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+	if len(served) > 0 {
+		for _, op := range sortedKeys(served) {
+			if !recorded[op] {
+				t.Errorf("contracts: %s is served but no golden master records it", op)
+			}
+		}
+		t.Logf("contracts: %d recorded interactions replayed, %d left out: their operations are not in GoldenOptions.Operations", replayed, leftOut)
+	}
+	if src.fsys != nil {
+		return
+	}
+	_ = filepath.WalkDir(src.dir, func(file string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(file, ".json") {
 			return err
 		}
-		rel, _ := filepath.Rel(dir, path)
+		rel, _ := filepath.Rel(src.dir, file)
 		if !named[filepath.ToSlash(rel)] {
 			if Updating() {
-				return os.Remove(path)
+				return os.Remove(file)
 			}
 			t.Errorf("contracts: %s is a golden master no interaction of the index records; delete it (or run with %s=true)", rel, UpdateEnv)
 		}
@@ -123,8 +214,24 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 
 var templateParam = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
 
-func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op goldenOperation) {
-	params := stringParams(opts.Setup(t, state.Name))
+func replay(t *testing.T, opts GoldenOptions, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) {
+	base := opts.BaseURL
+	var params map[string]string
+	var tokens []string
+	if opts.State != nil {
+		s := opts.State(t, state.Name)
+		params, tokens = stringParams(s.Params), s.Tokens
+		if s.BaseURL != "" {
+			base = s.BaseURL
+		}
+	} else {
+		params = stringParams(opts.Setup(t, state.Name))
+	}
+	for _, tok := range tokens {
+		if tok == "" {
+			t.Fatalf("contracts: the state %q hands over an empty unique token, which would match everywhere", state.Name)
+		}
+	}
 	expand := func(s string) string {
 		return templateParam.ReplaceAllStringFunc(s, func(m string) string {
 			v, ok := params[m[1:len(m)-1]]
@@ -135,17 +242,17 @@ func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op 
 		})
 	}
 
-	freeze := newFreezer()
+	freeze := newFreezer(tokens...)
 	freeze.seed(params, state.Params)
 	frozenParams := map[string]string{}
 	for _, k := range sortedKeys(params) {
-		frozenParams[k] = freeze.text(params[k])
+		frozenParams[k] = freeze.param(params[k])
 	}
-	if !equalParams(frozenParams, state.Params) {
+	if !equalParams(withoutKeys(frozenParams, opts.VolatileParams), withoutKeys(state.Params, opts.VolatileParams)) {
 		t.Errorf("contracts: the state %q returns the params %v, frozen %v; the index records %v", state.Name, params, frozenParams, state.Params)
 	}
 
-	target := strings.TrimRight(opts.BaseURL, "/") + expand(op.Path)
+	target := strings.TrimRight(base, "/") + expand(op.Path)
 	if len(op.Query) > 0 {
 		q := url.Values{}
 		for _, name := range sortedKeys(op.Query) {
@@ -183,6 +290,14 @@ func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op 
 	if opts.Prepare != nil {
 		opts.Prepare(req)
 	}
+	// The recorded caller: a recorded Authorization replaces Prepare's.
+	for _, name := range sortedKeys(op.Headers) {
+		req.Header.Set(name, expand(op.Headers[name]))
+	}
+	publishes := opts.Published != nil && index.PublishesRecorded
+	if publishes {
+		opts.Published()
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -192,20 +307,31 @@ func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op 
 	if err != nil {
 		t.Fatal(err)
 	}
+	var published []string
+	if publishes {
+		published = eventNames(opts.Published())
+	}
 	if res.StatusCode != op.Status {
 		t.Fatalf("contracts: %s %s in the state %q answered %d, the golden master records %d: %s", op.Method, op.Path, state.Name, res.StatusCode, op.Status, answer)
+	}
+	if want := eventNames(op.Publishes); publishes && !slices.Equal(published, want) {
+		t.Errorf("contracts: %s in the state %q published %v, the golden master records %v", op.OperationID, state.Name, published, want)
 	}
 
 	var frozen any
 	if op.File != nil {
-		v, err := parseJSON(answer)
-		if err != nil {
-			t.Fatalf("contracts: %s %s answered no JSON: %v: %s", op.Method, op.Path, err, answer)
+		var v any
+		if len(bytes.TrimSpace(answer)) > 0 {
+			if v, err = parseJSON(answer); err != nil {
+				t.Fatalf("contracts: %s %s answered no JSON: %v: %s", op.Method, op.Path, err, answer)
+			}
+			if op.Frozen.ListFilteredTo != nil {
+				filterList(t, v, *op.Frozen.ListFilteredTo, params)
+			}
 		}
-		if op.Frozen.ListFilteredTo != nil {
-			filterList(t, v, *op.Frozen.ListFilteredTo, params)
+		if frozen, err = freeze.value(v); err != nil {
+			t.Fatal(err)
 		}
-		frozen = freeze.value(v)
 	}
 	for _, name := range sortedKeys(op.ResponseHeaders) {
 		got := res.Header.Get(name)
@@ -213,24 +339,67 @@ func replay(t *testing.T, opts GoldenOptions, dir string, state goldenState, op 
 			t.Errorf("contracts: %s carries no %s header", op.OperationID, name)
 			continue
 		}
-		if got = freeze.text(got); got != op.ResponseHeaders[name] {
+		if got = freeze.freezeIDs(got); got != op.ResponseHeaders[name] {
 			t.Errorf("contracts: %s's %s header is %q frozen, the golden master records %q", op.OperationID, name, got, op.ResponseHeaders[name])
 		}
 	}
 	if op.File == nil {
 		return
 	}
-	path := filepath.Join(dir, filepath.FromSlash(*op.File))
-	committed, err := os.ReadFile(path)
+	file := filepath.ToSlash(*op.File)
+	committed, err := src.read(file)
+	if src.fsys != nil {
+		compareReadOnly(t, op, state, file, committed, err, frozen)
+		return
+	}
 	if err == nil && !Updating() {
 		want, err := parseJSON(committed)
 		if err == nil && equalJSON(want, frozen) {
 			return
 		}
 	}
-	if failure := checkFile(path, printJSON(frozen)); failure != "" {
+	if failure := checkFile(filepath.Join(src.dir, filepath.FromSlash(file)), printJSON(frozen)); failure != "" {
 		t.Error(failure)
 	}
+}
+
+// compareReadOnly holds the frozen answer to a golden master of a module,
+// which this provider cannot rewrite: the recorder that owns it does.
+func compareReadOnly(t *testing.T, op goldenOperation, state goldenState, file string, committed []byte, err error, frozen any) {
+	if err != nil {
+		t.Errorf("contracts: %s in the state %q records golden-masters/%s, which the golden masters do not hold: %v", op.OperationID, state.Name, file, err)
+		return
+	}
+	want, err := parseJSON(committed)
+	if err != nil {
+		t.Errorf("contracts: golden-masters/%s is not JSON: %v", file, err)
+		return
+	}
+	if !equalJSON(want, frozen) {
+		t.Errorf("contracts: %s in the state %q answers, frozen, not what golden-masters/%s records (read-only here: the recorder that owns it rewrites it).\n%s",
+			op.OperationID, state.Name, file, diffLines(printJSON(want), printJSON(frozen)))
+	}
+}
+
+// eventNames are names sorted and without repeats, as the index records them.
+func eventNames(names []string) []string {
+	out := slices.Clone(names)
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// withoutKeys is m without the named keys.
+func withoutKeys(m map[string]string, names []string) map[string]string {
+	if len(names) == 0 {
+		return m
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if !slices.Contains(names, k) {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func equalParams(a, b map[string]string) bool {
