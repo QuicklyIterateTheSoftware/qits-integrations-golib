@@ -13,8 +13,10 @@
 //   - The first stream the service opens is the control stream, JSON lines:
 //     the service sends claim and, on shutdown, release; qits-public answers
 //     claimed or refused, and sends goaway when its task stops.
-//   - Every stream qits-public opens is one public request, served by
-//     Options.Handler.
+//   - Every stream qits-public opens is one public request. The client
+//     treats qits-public as hostile: it parses the request, checks it and
+//     hands Options.Handler only a request inside a claimed prefix, with the
+//     headers qits-public could forge replaced, within bounds (guard.go).
 //
 // goaway means: this task is stopping. Serve dials a new session at once,
 // which the routing mesh sends to the task that replaces it, and keeps the
@@ -85,7 +87,10 @@ type Workload interface {
 type Options struct {
 	// Prefixes to claim, as declared in public.yml. Required.
 	Prefixes []string
-	// Handler answers the public requests. Required.
+	// Handler answers the public requests. Required. It receives only
+	// requests whose path lies inside a claimed prefix, after the checks of
+	// guard.go; still give it only the public routes, never the service's
+	// whole mux.
 	Handler http.Handler
 	// Workload gives the workload certificate. Required.
 	Workload Workload
@@ -108,6 +113,19 @@ type Options struct {
 	DrainTimeout time.Duration
 	// Log defaults to slog.Default().
 	Log *slog.Logger
+
+	// PublicHost is the Host and X-Forwarded-Host the Handler sees; default
+	// ServerName.
+	PublicHost string
+	// The bounds on what qits-public sends (guard.go). 0 means the default;
+	// a negative value refuses to start: no value turns a bound off.
+	MaxHeaderBytes   int
+	MaxBodyBytes     int64
+	HeaderTimeout    time.Duration
+	BodyTimeout      time.Duration
+	IdleTimeout      time.Duration
+	MaxStreams       int
+	StreamsPerSecond int
 }
 
 // DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
@@ -144,8 +162,8 @@ func newClaimer(opts Options) (*claimer, error) {
 		return nil, errors.New("publicclaim: no prefixes to claim (Options.Prefixes)")
 	}
 	for _, p := range opts.Prefixes {
-		if !strings.HasPrefix(p, "/") {
-			return nil, fmt.Errorf("publicclaim: the prefix %q does not start with /", p)
+		if !prefixGrammar.MatchString(p) {
+			return nil, fmt.Errorf("publicclaim: the prefix %q is not /segment(/segment)*, each segment [a-z0-9][a-z0-9._-]*", p)
 		}
 	}
 	if opts.Handler == nil || opts.Workload == nil {
@@ -166,6 +184,9 @@ func newClaimer(opts Options) (*claimer, error) {
 	}
 	if opts.Service == "" {
 		opts.Service = os.Getenv("OTEL_SERVICE_NAME")
+	}
+	if err := opts.limits(); err != nil {
+		return nil, err
 	}
 	if opts.ReleaseGrace <= 0 {
 		opts.ReleaseGrace = DefaultReleaseGrace
@@ -337,9 +358,8 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	// The listener serves streams from now on: qits-public may route to
 	// the session as soon as it has granted the claim, before we read it.
-	ln := newListener(ys)
-	srv := &http.Server{Handler: c.opts.Handler, ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug)}
+	ln := newListener(ys, newGate(c.opts.MaxStreams, c.opts.StreamsPerSecond, log), c.opts.IdleTimeout)
+	srv := c.server(log)
 	served := make(chan struct{})
 	go func() {
 		_ = srv.Serve(ln)
@@ -401,6 +421,21 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	}
 }
 
+// server serves one request per stream (no keep-alive, so nothing
+// pipelined after it is read), within the bounds, through the guard.
+func (c *claimer) server(log *slog.Logger) *http.Server {
+	srv := &http.Server{
+		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
+			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, next: c.opts.Handler},
+		ReadHeaderTimeout: c.opts.HeaderTimeout,
+		IdleTimeout:       c.opts.IdleTimeout,
+		MaxHeaderBytes:    c.opts.MaxHeaderBytes,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+	}
+	srv.SetKeepAlivesEnabled(false)
+	return srv
+}
+
 // drain releases, keeps accepting for ReleaseGrace, lets the running
 // requests finish, and only then lets the session close.
 func (c *claimer) drain(ctl *control, ys *yamux.Session, srv *http.Server, served chan struct{}, log *slog.Logger) {
@@ -427,13 +462,15 @@ func (c *claimer) drain(ctl *control, ys *yamux.Session, srv *http.Server, serve
 // requests before the session closes.
 type listener struct {
 	sess    *yamux.Session
+	gate    *gate
+	idle    time.Duration
 	streams chan net.Conn
 	done    chan struct{}
 	once    sync.Once
 }
 
-func newListener(sess *yamux.Session) *listener {
-	l := &listener{sess: sess, streams: make(chan net.Conn), done: make(chan struct{})}
+func newListener(sess *yamux.Session, g *gate, idle time.Duration) *listener {
+	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -441,10 +478,15 @@ func newListener(sess *yamux.Session) *listener {
 				_ = l.Close()
 				return
 			}
-			select {
-			case l.streams <- st:
-			case <-l.done:
+			if !g.admit() {
 				_ = st.Close()
+				continue
+			}
+			conn := newStream(st, g, idle)
+			select {
+			case l.streams <- conn:
+			case <-l.done:
+				_ = conn.Close()
 				return
 			}
 		}

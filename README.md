@@ -367,11 +367,54 @@ the service, and qits-public shares no network with it.
 - On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
   (1 s), lets running requests finish (`DrainTimeout`, 20 s), and only then
   closes; `Serve` returns after that. Give the task a stop grace period longer
-  than both. A hijacked connection (WebSocket) is not waited for: it ends
-  when the session closes.
-- `Handler` sees the original path and the headers of contract C4
-  (`X-Forwarded-Host: public.qits.<domain>`, `X-Qits-Public-Prefix`). Check
-  the caller as on any other route: qits-public authenticates nobody.
+  than both.
+
+### What reaches `Handler`
+
+qits-public sees public traffic in plain text, so the client treats it as
+hostile: it may open any number of streams and send any bytes on them. The
+client parses each request itself and checks it before `Handler` sees it:
+
+- **Only claimed prefixes.** `Handler` receives only requests whose path lies
+  inside one of `Prefixes`, on a segment boundary (`/a/b` covers `/a/b` and
+  `/a/b/...`, not `/a/bc`), as qits-public matches. Everything else answers
+  404 in the client. Still give `Handler` only the public routes, never the
+  service's whole mux.
+- **400 before matching** for: `.` or `..` segments (also `%2e`), empty
+  segments, `;` (also `%3b`), encoded `/` or `\` (`%2f`, `%5c`), a raw `\`,
+  control bytes, a target that is not a path (absolute URL, `*`, authority),
+  `CONNECT`, an `Upgrade` header or `Connection: upgrade` (no WebSocket, no
+  h2c), any protocol but HTTP/1.x. Prefixes in `Options` follow qits-public's
+  grammar `/seg(/seg)*`, each segment `[a-z0-9][a-z0-9._-]*`.
+- **One request per stream.** No keep-alive: the client answers one request
+  with `Connection: close` and reads nothing after it.
+- **Headers.** Dropped: `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
+  `True-Client-IP`, every `X-Qits-*`, the hop-by-hop headers (`Connection`,
+  `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
+  `Upgrade`, `Proxy-Authorization`, `Proxy-Authenticate`) and the headers
+  `Connection` names. Then the client sets `Host` and `X-Forwarded-Host` to
+  `PublicHost` (default `ServerName`, the public name), `X-Forwarded-Proto:
+  https`, and `X-Qits-Public-Prefix` to the claimed prefix the path matched.
+  `X-Qits-Public-Prefix` is on every public request and qits-public cannot
+  forge it: it marks a request from the public internet. Request trailers
+  are dropped.
+- **Bounds.** `0` means the default; a negative value refuses to start, so no
+  bound can be turned off.
+
+  | Option | Default | Over the bound |
+  | --- | --- | --- |
+  | `MaxHeaderBytes` | 16 KiB (net/http adds 4 KiB slack) | 431 |
+  | `MaxBodyBytes` | 10 MiB | 413, or a read error in `Handler` for a chunked body |
+  | `HeaderTimeout` | 10 s for the request line and headers | stream closed |
+  | `BodyTimeout` | 60 s for the body, after the headers | read error |
+  | `IdleTimeout` | 60 s with no byte moving either way | stream closed |
+  | `MaxStreams` | 64 streams at a time per session | stream closed, WARN |
+  | `StreamsPerSecond` | 100 new streams per second per session | stream closed, WARN |
+
+  The WARN (`refused streams from qits-public over the cap`) is logged at
+  most once a second with `cap` (`concurrent` or `rate`), `refused`,
+  `active` and the caps.
+- Check the caller as on any other route: qits-public authenticates nobody.
 
 ## cors
 

@@ -1,0 +1,343 @@
+package publicclaim
+
+import (
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// qits-public sees public traffic in plain text, so the client treats it as
+// hostile (qits-3523, review finding 3): it may open any number of streams
+// and send any method, path, headers and body. These are the bounds.
+const (
+	// DefaultMaxHeaderBytes bounds the request line and headers of one
+	// request. net/http adds 4 KiB of slack to it.
+	DefaultMaxHeaderBytes = 16 << 10
+	// DefaultMaxBodyBytes bounds one request body.
+	DefaultMaxBodyBytes = 10 << 20
+	// DefaultHeaderTimeout bounds the wait for the request line and headers.
+	DefaultHeaderTimeout = 10 * time.Second
+	// DefaultBodyTimeout bounds the wait for the body, after the headers.
+	DefaultBodyTimeout = 60 * time.Second
+	// DefaultIdleTimeout closes a stream on which no byte moved either way
+	// for that long.
+	DefaultIdleTimeout = 60 * time.Second
+	// DefaultMaxStreams caps the streams one session serves at a time.
+	DefaultMaxStreams = 64
+	// DefaultStreamsPerSecond caps the streams one session opens per second
+	// (a bucket of as many, refilled continuously).
+	DefaultStreamsPerSecond = 100
+)
+
+// PrefixHeader names the claimed prefix the request matched (contract C4).
+// The client sets it on every request it hands to Handler and overwrites
+// what qits-public sent, so it marks a request from the public internet.
+const PrefixHeader = "X-Qits-Public-Prefix"
+
+// prefixGrammar is qits-public's prefix grammar (its routing package).
+var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
+
+// hopByHop are the headers of one connection (RFC 9110 7.6.1), plus
+// Proxy-Connection.
+var hopByHop = map[string]bool{
+	"connection": true, "keep-alive": true, "proxy-connection": true, "te": true,
+	"trailer": true, "transfer-encoding": true, "upgrade": true,
+	"proxy-authorization": true, "proxy-authenticate": true,
+}
+
+// spoofable are headers some software reads as the caller's address.
+var spoofable = map[string]bool{"forwarded": true, "x-real-ip": true, "true-client-ip": true}
+
+// guard checks one request from qits-public before Handler sees it: only a
+// canonical path inside a claimed prefix, no CONNECT, no upgrade, no
+// absolute target, a bounded body, and headers qits-public cannot forge.
+type guard struct {
+	prefixes   []string
+	publicHost string
+	maxBody    int64
+	bodyWait   time.Duration
+	next       http.Handler
+}
+
+func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect || r.ProtoMajor != 1 {
+		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	// Origin form only: no absolute URL, no authority, no "*".
+	if !strings.HasPrefix(r.RequestURI, "/") || r.URL.IsAbs() || r.URL.Host != "" {
+		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	if r.Header.Get("Upgrade") != "" || headerHasToken(r.Header, "Connection", "upgrade") {
+		http.Error(w, "400 no upgrade on a public request", http.StatusBadRequest)
+		return
+	}
+	raw, _, _ := strings.Cut(r.RequestURI, "?")
+	clean, ok := canonicalPath(raw)
+	if !ok {
+		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	prefix := g.match(clean)
+	if prefix == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.ContentLength > g.maxBody {
+		http.Error(w, "413 request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// The headers are read; from now on the body has bodyWait.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.bodyWait)); err != nil {
+		http.Error(w, "500 no read deadline", http.StatusInternalServerError)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, g.maxBody)
+	r.Trailer = nil
+
+	scrub(r.Header)
+	r.Host = g.publicHost
+	r.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("X-Forwarded-Host", g.publicHost)
+	r.Header.Set(PrefixHeader, prefix)
+	g.next.ServeHTTP(w, r)
+}
+
+// match is the longest claimed prefix that covers p on a segment boundary,
+// or "".
+func (g *guard) match(p string) string {
+	best := ""
+	for _, c := range g.prefixes {
+		if (p == c || strings.HasPrefix(p, c+"/")) && len(c) > len(best) {
+			best = c
+		}
+	}
+	return best
+}
+
+// canonicalPath decodes the raw request path and refuses what could mean
+// another path to some reader: ';' parameters, encoded '/' or '\', a '\',
+// control bytes, empty segments and dot segments (also encoded ones).
+func canonicalPath(raw string) (string, bool) {
+	if raw == "" || raw[0] != '/' || strings.ContainsAny(raw, ";\\#") {
+		return "", false
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%3b") {
+		return "", false
+	}
+	p, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimSuffix(p, "/")
+	if trimmed != "" && path.Clean(trimmed) != trimmed {
+		return "", false
+	}
+	return p, true
+}
+
+// scrub drops the headers qits-public could use to look internal or
+// authenticated: forwarding headers, every X-Qits-* (the client sets
+// X-Qits-Public-Prefix itself), hop-by-hop headers and the headers the
+// Connection header names.
+func scrub(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				h.Del(tok)
+			}
+		}
+	}
+	for name := range h {
+		lower := strings.ToLower(name)
+		if hopByHop[lower] || spoofable[lower] ||
+			strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") {
+			delete(h, name)
+		}
+	}
+}
+
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gate caps the streams of one session: at most max at a time and a bucket
+// of perSecond opens refilled continuously. A refused stream is closed at
+// once; refusals are logged as WARN at most once a second, with counts.
+type gate struct {
+	max       int
+	perSecond float64
+	log       *slog.Logger
+
+	mu       sync.Mutex
+	active   int
+	tokens   float64
+	last     time.Time
+	refused  int
+	lastWarn time.Time
+}
+
+func newGate(max, perSecond int, log *slog.Logger) *gate {
+	return &gate{max: max, perSecond: float64(perSecond), log: log, tokens: float64(perSecond), last: time.Now()}
+}
+
+// admit takes a slot for a new stream, or refuses it.
+func (g *gate) admit() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	g.tokens = min(g.perSecond, g.tokens+now.Sub(g.last).Seconds()*g.perSecond)
+	g.last = now
+	why := ""
+	switch {
+	case g.active >= g.max:
+		why = "concurrent"
+	case g.tokens < 1:
+		why = "rate"
+	}
+	if why == "" {
+		g.tokens--
+		g.active++
+		return true
+	}
+	g.refused++
+	if now.Sub(g.lastWarn) >= time.Second {
+		g.log.Warn("refused streams from qits-public over the cap", "cap", why,
+			"refused", g.refused, "active", g.active, "maxStreams", g.max,
+			"streamsPerSecond", g.perSecond)
+		g.refused = 0
+		g.lastWarn = now
+	}
+	return false
+}
+
+func (g *gate) done() {
+	g.mu.Lock()
+	g.active--
+	g.mu.Unlock()
+}
+
+// stream is one admitted stream: it frees its slot once when closed, and it
+// closes itself when no byte moved either way for idle.
+type stream struct {
+	net.Conn
+	gate  *gate
+	idle  time.Duration
+	last  atomic.Int64
+	once  sync.Once
+	timer *time.Timer
+}
+
+func newStream(c net.Conn, g *gate, idle time.Duration) *stream {
+	s := &stream{Conn: c, gate: g, idle: idle}
+	s.last.Store(time.Now().UnixNano())
+	s.timer = time.AfterFunc(idle, s.watch)
+	return s
+}
+
+func (s *stream) watch() {
+	since := time.Since(time.Unix(0, s.last.Load()))
+	if since >= s.idle {
+		_ = s.Conn.SetDeadline(time.Now())
+		_ = s.Close()
+		return
+	}
+	s.timer.Reset(s.idle - since)
+}
+
+func (s *stream) Read(p []byte) (int, error) {
+	n, err := s.Conn.Read(p)
+	if n > 0 {
+		s.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (s *stream) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	if n > 0 {
+		s.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (s *stream) Close() error {
+	err := s.Conn.Close()
+	s.once.Do(func() {
+		s.timer.Stop()
+		s.gate.done()
+	})
+	return err
+}
+
+// limits fills the zero limits with the defaults and refuses a negative one:
+// no value turns a bound off.
+func (o *Options) limits() error {
+	if o.PublicHost == "" {
+		o.PublicHost = o.ServerName
+	}
+	ints := []struct {
+		name string
+		v    *int
+		def  int
+	}{
+		{"MaxHeaderBytes", &o.MaxHeaderBytes, DefaultMaxHeaderBytes},
+		{"MaxStreams", &o.MaxStreams, DefaultMaxStreams},
+		{"StreamsPerSecond", &o.StreamsPerSecond, DefaultStreamsPerSecond},
+	}
+	for _, l := range ints {
+		if *l.v < 0 {
+			return fmt.Errorf("publicclaim: %s is negative; leave it 0 for the default", l.name)
+		}
+		if *l.v == 0 {
+			*l.v = l.def
+		}
+	}
+	if o.MaxBodyBytes < 0 {
+		return fmt.Errorf("publicclaim: MaxBodyBytes is negative; leave it 0 for the default")
+	}
+	if o.MaxBodyBytes == 0 {
+		o.MaxBodyBytes = DefaultMaxBodyBytes
+	}
+	durs := []struct {
+		name string
+		v    *time.Duration
+		def  time.Duration
+	}{
+		{"HeaderTimeout", &o.HeaderTimeout, DefaultHeaderTimeout},
+		{"BodyTimeout", &o.BodyTimeout, DefaultBodyTimeout},
+		{"IdleTimeout", &o.IdleTimeout, DefaultIdleTimeout},
+	}
+	for _, d := range durs {
+		if *d.v < 0 {
+			return fmt.Errorf("publicclaim: %s is negative; leave it 0 for the default", d.name)
+		}
+		if *d.v == 0 {
+			*d.v = d.def
+		}
+	}
+	return nil
+}
