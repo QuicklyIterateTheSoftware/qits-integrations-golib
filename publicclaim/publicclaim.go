@@ -382,9 +382,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	// the host closes it too or this timeout ends it; keep that short.
 	cfg.StreamCloseTimeout = streamCloseTimeout
 	cfg.AcceptBacklog = c.opts.MaxStreams
-	// yamux starts a goroutine per ping request; LimitPings ends a session
-	// that floods them.
-	ys, err := yamux.Client(LimitPings(conn, DefaultPingsPerSecond, DefaultPingBurst), cfg)
+	// LimitSession ends a session whose peer floods pings or leaves more
+	// than 8 MiB unread over all streams.
+	ys, err := yamux.Client(LimitSession(conn, Limits{}), cfg)
 	if err != nil {
 		_ = conn.Close()
 		return false, err

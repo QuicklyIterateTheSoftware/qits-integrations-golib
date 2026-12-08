@@ -434,9 +434,11 @@ client parses each request itself and checks it before `Handler` sees it:
 - **The session.** A session that holds more than `2 × MaxStreams + 16`
   streams open (a refused stream lingers until qits-public closes it, at
   most 5 s) is closed with a WARN. At most `MaxStreams` opened streams wait
-  to be accepted. `LimitPings` ends a session whose peer sends more than 5
-  ping requests a second (burst 20): hashicorp/yamux v0.1.2 starts a
-  goroutine per ping. qits-public can wrap its own connections with it. A
+  to be accepted. `LimitSession` ends a session whose peer sends more than
+  5 ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
+  goroutine per ping), or whose data not yet read, over all streams,
+  passes 8 MiB (yamux gives every stream a fixed 256 KiB window).
+  qits-public can wrap its own connections with it. A
   `revoked` line is logged at most once a second, 10 prefixes of 200 bytes
   at most. The
   WARN (`refused streams from qits-public over the cap`) is logged at

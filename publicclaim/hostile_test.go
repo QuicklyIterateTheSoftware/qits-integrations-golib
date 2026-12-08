@@ -631,7 +631,7 @@ func TestGoawayRedialsBackOffAndAtMostTwoSessionsLive(t *testing.T) {
 }
 
 // Second review (qits-3523): a host that floods ping requests while it
-// stops reading. yamux starts a goroutine per ping; LimitPings ends the
+// stops reading. yamux starts a goroutine per ping; LimitSession ends the
 // session first.
 func TestAPingFloodEndsTheSession(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -647,7 +647,7 @@ func TestAPingFloodEndsTheSession(t *testing.T) {
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
-	ys, err := yamux.Client(LimitPings(cc, DefaultPingsPerSecond, DefaultPingBurst), cfg)
+	ys, err := yamux.Client(LimitSession(cc, Limits{}), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,7 +681,7 @@ func TestPingsWithinTheLimitPass(t *testing.T) {
 	defer b.Close()
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
-	client, err := yamux.Client(LimitPings(a, DefaultPingsPerSecond, DefaultPingBurst), cfg)
+	client, err := yamux.Client(LimitSession(a, Limits{}), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -821,5 +821,80 @@ func TestTheControlReaderEndsAndRevokedLogsAreBounded(t *testing.T) {
 	_, _ = c2.session(context.Background(), c2.log, func() {})
 	if n := len(logged.String()); n > 16<<10 {
 		t.Fatalf("500 revoked lines wrote %d bytes of log", n)
+	}
+}
+
+// Third review: data the client has not read is bounded per session. A host
+// that opens streams with full windows and never sees them read ends the
+// session long before 144 windows (36 MiB) add up.
+func TestUnreadDataIsBoundedPerSession(t *testing.T) {
+	release := make(chan struct{})
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }),
+		func(o *Options) { o.MaxStreams = 64 })
+	defer close(release)
+	chunk := make([]byte, 256<<10)
+	sent := 0
+	for i := 0; i < 140 && !h.ys.IsClosed(); i++ {
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			break
+		}
+		_ = st.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		// A request whose body the handler never reads, then a full window.
+		_, _ = io.WriteString(st, "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+		if _, err := st.Write(chunk[:len(chunk)-200]); err != nil {
+			break
+		}
+		sent++
+	}
+	eventually(t, "the session ended", h.ys.IsClosed)
+	// The socket buffers between the two hold some windows as well; 140
+	// would mean no bound at all.
+	if sent >= 100 {
+		t.Fatalf("the host got %d full windows in", sent)
+	}
+}
+
+// Data that is read returns its window and never counts against the bound.
+func TestDataThatIsReadDoesNotCount(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	client, err := yamux.Client(LimitSession(a, Limits{MaxBuffered: 1 << 20}), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := yamux.Server(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	go func() {
+		for {
+			st, err := client.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, st); _ = st.Close() }()
+		}
+	}()
+	chunk := make([]byte, 64<<10)
+	for range 20 {
+		st, err := server.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 8 { // 512 KiB a stream, 10 MiB in all
+			if _, err := st.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = st.Close()
+	}
+	if client.IsClosed() {
+		t.Fatal("data that was read counted against the bound")
 	}
 }
