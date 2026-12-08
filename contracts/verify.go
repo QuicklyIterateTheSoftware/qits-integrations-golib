@@ -114,7 +114,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 			t.Error(err)
 			continue
 		}
-		for _, interaction := range pact.Interactions {
+		for n, interaction := range pact.Interactions {
 			if len(opts.Operations) > 0 && interaction.OperationID != "" && !slices.Contains(opts.Operations, interaction.OperationID) {
 				leftOut++
 				continue
@@ -131,7 +131,15 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 				}
 				request := opts.Request
 				request.Provider = opts.Provider
-				request.PactFiles = []string{file}
+				// The verifier gets a pact holding this interaction alone: it
+				// reads the whole file for every run, and a large pact would
+				// cost its size once per interaction.
+				single, err := singlePact(file, n, t.TempDir())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				request.PactFiles = []string{single}
 				request.PactDirs = nil
 				request.PactURLs = nil
 				request.BrokerURL = ""
@@ -139,7 +147,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 				request.FilterState = ""
 				request.FilterNoState = false
 				request.FilterDescription = DescriptionFilter(interaction.Description)
-				err := verify(t, request)
+				err = verify(t, request)
 				if err == nil && !t.Failed() {
 					result = ResultOK
 					return

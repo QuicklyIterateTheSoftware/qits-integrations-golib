@@ -86,8 +86,9 @@
 // of an interaction. The repository root is the nearest directory above the test
 // that holds .git, else go.mod.
 //
-// Two interactions of one pact file with the same description cannot be told
-// apart by the filter: they run together and share one result.
+// The verifier is handed a copy of the pact that holds that interaction alone,
+// since it reads the whole file for every run. So two interactions of one pact
+// file with the same description are still verified apart.
 //
 // # Building
 //

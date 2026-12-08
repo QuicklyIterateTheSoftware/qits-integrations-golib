@@ -629,7 +629,7 @@ the package from one test package; it keeps no contract logic of its own.
   answers). A service never pins pact copies. Files are named by repository,
   `<consumer>_<provider>.json`, and found anywhere under the fetched directory.
   Each interaction is verified on its own (pact-go tells only whether the whole
-  run passed): its pact file alone, `FilterDescription` set to
+  run passed): a copy of its pact file that holds it alone, `FilterDescription` set to
   `^<quoted description>$`. The report goes to
   `<repository root>/.qits-reports/pact-verification/go-<provider>.json`, in
   Pact-JVM's JsonReporter shape, one execution per interaction with

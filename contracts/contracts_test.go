@@ -224,6 +224,15 @@ func TestVerifyWithVerifiesEachInteractionOnItsOwn(t *testing.T) {
 			t.Errorf("request = %+v", r)
 		}
 		calls = append(calls, call{filepath.Base(r.PactFiles[0]), r.FilterDescription, r.Provider, r.ProviderBaseURL})
+		// The verifier is handed a pact that holds this interaction alone,
+		// with the consumer and the provider of the file it came from.
+		single, err := ReadPact(r.PactFiles[0])
+		if err != nil {
+			return err
+		}
+		if len(single.Interactions) != 1 || DescriptionFilter(single.Interactions[0].Description) != r.FilterDescription {
+			t.Errorf("the pact handed over for %s holds %+v", r.FilterDescription, single.Interactions)
+		}
 		return nil
 	})
 

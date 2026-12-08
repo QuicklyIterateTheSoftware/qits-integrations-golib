@@ -125,3 +125,46 @@ func ReadPact(file string) (Pact, error) {
 	}
 	return pact, nil
 }
+
+// singlePact writes a copy of the pact file that holds only its n-th
+// interaction (in ReadPact's order: interactions, then messages) into dir,
+// under the file's own name, and returns its path. The verifier reads a whole
+// pact file for every run, so verifying a large pact one interaction at a time
+// from the file itself costs the file's size each time.
+func singlePact(file string, n int, dir string) (string, error) {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("contracts: reading the pact %s: %w", file, err)
+	}
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("contracts: the pact %s is not JSON: %w", file, err)
+	}
+	for _, key := range []string{"interactions", "messages"} {
+		list, ok := doc[key]
+		if !ok {
+			continue
+		}
+		var entries []json.RawMessage
+		if err := json.Unmarshal(list, &entries); err != nil {
+			return "", fmt.Errorf("contracts: %s of the pact %s is not a list: %w", key, file, err)
+		}
+		kept := []json.RawMessage{}
+		if n >= 0 && n < len(entries) {
+			kept = append(kept, entries[n])
+		}
+		n -= len(entries)
+		if doc[key], err = json.Marshal(kept); err != nil {
+			return "", err
+		}
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, filepath.Base(file))
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return "", fmt.Errorf("contracts: writing the pact of one interaction: %w", err)
+	}
+	return path, nil
+}
