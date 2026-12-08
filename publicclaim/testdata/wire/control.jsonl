@@ -1,0 +1,7 @@
+{"op":"claim","prefixes":["/onboarding/api/redeem","/onboarding/hooks"],"service":"qits-onboarding-service","version":"2026.1208.120000","instance":"a1b2c3d4e5f6"}
+{"op":"claimed","prefixes":["/onboarding/api/redeem","/onboarding/hooks"],"task":"public-task-1"}
+{"op":"refused","reason":"not-declared","prefix":"/githost/api"}
+{"op":"refused","reason":"draining"}
+{"op":"goaway"}
+{"op":"revoked","prefix":"/onboarding/hooks"}
+{"op":"release"}
