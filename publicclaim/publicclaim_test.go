@@ -88,11 +88,13 @@ type fakePublic struct {
 	grant    string // the one prefix it grants
 	refuse   atomic.Bool
 	draining atomic.Bool
-	mu       sync.Mutex
-	sessions []*fakeSession
-	next     int
-	claims   atomic.Int32
-	releases atomic.Int32
+	// goawayOnClaim answers every granted claim with goaway at once.
+	goawayOnClaim atomic.Bool
+	mu            sync.Mutex
+	sessions      []*fakeSession
+	next          int
+	claims        atomic.Int32
+	releases      atomic.Int32
 }
 
 type fakeSession struct {
@@ -136,6 +138,22 @@ func (f *fakePublic) stop() {
 	for _, s := range f.sessions {
 		_ = s.ys.Close()
 	}
+}
+
+// goawayKeepGranting sends goaway on every session but grants new claims.
+func (f *fakePublic) goawayKeepGranting() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		write(s.control, Message{Op: "goaway"})
+	}
+}
+
+// granted is every session holding a claim now, oldest first.
+func (f *fakePublic) granted() []*fakeSession {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*fakeSession(nil), f.sessions...)
 }
 
 // goaway says to every session that the task stops, and refuses new claims.
@@ -188,6 +206,9 @@ func (f *fakePublic) handle(tc *tls.Conn) {
 			f.sessions = append(f.sessions, s)
 			f.mu.Unlock()
 			write(control, Message{Op: "claimed", Prefixes: m.Prefixes, Task: "task-" + f.addr})
+			if f.goawayOnClaim.Load() {
+				write(control, Message{Op: "goaway"})
+			}
 		case "release":
 			f.releases.Add(1)
 			f.mu.Lock()

@@ -359,9 +359,13 @@ the service, and qits-public shares no network with it.
   accepts only a certificate shaped like a workload certificate (at most
   24 h 10 min, signed by an anchor itself), so use `trust.Workload`.
 - One session at a time. On `goaway` (the qits-public task stops) a new
-  session is dialled at once, and the routing mesh sends it to the task that
-  replaces it; the old session serves until qits-public ends it. A lost
-  session is dialled again with backoff (0.5 s doubling to 30 s).
+  session is dialled after the backoff, and the routing mesh sends it to the
+  task that replaces it; the old session serves until qits-public ends it.
+  At most two sessions live (`MaxSessions`); a third closes the oldest.
+- Every dial waits the backoff: 0.5 s doubling to 30 s, after a lost
+  session, a refused claim and a `goaway` alike. It starts again from 0.5 s
+  only after a session that lasted 30 s, so a host that answers every claim
+  with `goaway` cannot make the client spin.
 - A refused claim closes the session and is tried again with backoff, so a
   prefix the next deploy declares is taken without a restart.
 - On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
@@ -422,7 +426,8 @@ client parses each request itself and checks it before `Handler` sees it:
   | `MaxStreams` | 64 streams at a time per session | stream closed, WARN |
   | `StreamsPerSecond` | 100 new streams per second per session | stream closed, WARN |
 
-  The WARN (`refused streams from qits-public over the cap`) is logged at
+  The stream caps hold for the whole client, across every session. The
+  WARN (`refused streams from qits-public over the cap`) is logged at
   most once a second with `cap` (`concurrent` or `rate`), `refused`,
   `active` and the caps.
 - Check the caller as on any other route: qits-public authenticates nobody.

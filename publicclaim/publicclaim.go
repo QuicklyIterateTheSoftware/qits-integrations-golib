@@ -18,9 +18,10 @@
 //     hands Options.Handler only a request inside a claimed prefix, with the
 //     headers qits-public could forge replaced, within bounds (guard.go).
 //
-// goaway means: this task is stopping. Serve dials a new session at once,
-// which the routing mesh sends to the task that replaces it, and keeps the
-// old session serving until qits-public ends it. A lost session is dialled
+// goaway means: this task is stopping. Serve dials a new session after the
+// backoff, which the routing mesh sends to the task that replaces it, and
+// keeps the old session serving until qits-public ends it. At most
+// MaxSessions live; a newer one closes the oldest. A lost session is dialled
 // again with backoff (0.5 s doubling to 30 s).
 //
 // When ctx ends, every session sends release, keeps accepting streams for
@@ -160,6 +161,43 @@ type claimer struct {
 	log      *slog.Logger
 	extra    map[string]bool
 	wg       sync.WaitGroup
+	// gate caps the streams of every session together: a host that sends
+	// goaway and makes the client dial again gets no fresh cap.
+	gate *gate
+
+	mu   sync.Mutex
+	live []*yamux.Session
+}
+
+// MaxSessions is how many sessions live at once: the current one and one
+// that serves on after its goaway. A newer one closes the oldest.
+const MaxSessions = 2
+
+// track adds a session and closes the oldest beyond MaxSessions; the
+// returned func forgets it.
+func (c *claimer) track(ys *yamux.Session) func() {
+	c.mu.Lock()
+	c.live = append(c.live, ys)
+	var closing []*yamux.Session
+	for len(c.live) > MaxSessions {
+		closing = append(closing, c.live[0])
+		c.live = c.live[1:]
+	}
+	c.mu.Unlock()
+	for _, old := range closing {
+		c.log.Warn("more than two sessions with qits-public; the oldest is closed", "maxSessions", MaxSessions)
+		_ = old.Close()
+	}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for i, x := range c.live {
+			if x == ys {
+				c.live = append(c.live[:i], c.live[i+1:]...)
+				return
+			}
+		}
+	}
 }
 
 func newClaimer(opts Options) (*claimer, error) {
@@ -209,7 +247,8 @@ func newClaimer(opts Options) (*claimer, error) {
 	}
 	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
 	instance, _ := os.Hostname()
-	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra}, nil
+	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra,
+		gate: newGate(opts.MaxStreams, opts.StreamsPerSecond, log)}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -221,15 +260,20 @@ type outcome struct {
 }
 
 // run keeps one session that is not stopping: it dials one, and dials again
-// at once when that session's task says goaway, or with backoff when the
-// session ends. A session that said goaway serves on until qits-public ends
-// it. When ctx ends, run waits for every session's release and drain.
+// with backoff when that session's task says goaway or the session ends. A
+// session that said goaway serves on until qits-public ends it. Every dial
+// waits the backoff, firstBackoff at least, so a host that answers each
+// claim with goaway cannot make the client spin; it doubles to maxBackoff
+// and starts again from firstBackoff only after a session that lasted
+// maxBackoff. When ctx ends, run waits for every session's release and
+// drain.
 func (c *claimer) run(ctx context.Context) {
 	defer c.wg.Wait()
 	backoff := firstBackoff
 	failing := false
 	for {
 		events := make(chan outcome, 2)
+		started := time.Now()
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
@@ -245,13 +289,14 @@ func (c *claimer) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if o.goaway {
-			c.log.Info("the qits-public task is stopping; dialling a new session, the old one serves until it ends")
-			backoff, failing = firstBackoff, false
-			continue
+		if (o.goaway || o.claimed) && time.Since(started) >= maxBackoff {
+			backoff = firstBackoff
 		}
-		if o.claimed {
-			backoff, failing = firstBackoff, false
+		if o.goaway || o.claimed {
+			failing = false
+		}
+		if o.goaway {
+			c.log.Info("the qits-public task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
 		}
 		if o.err != nil && !failing {
 			failing = true
@@ -337,6 +382,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		return false, err
 	}
 	defer ys.Close()
+	defer c.track(ys)()
 	stream, err := ys.OpenStream()
 	if err != nil {
 		return false, fmt.Errorf("publicclaim: the control stream did not open: %w", err)
@@ -367,7 +413,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	// The listener serves streams from now on: qits-public may route to
 	// the session as soon as it has granted the claim, before we read it.
-	ln := newListener(ys, newGate(c.opts.MaxStreams, c.opts.StreamsPerSecond, log), c.opts.IdleTimeout)
+	ln := newListener(ys, c.gate, c.opts.IdleTimeout)
 	srv := c.server(log)
 	served := make(chan struct{})
 	go func() {

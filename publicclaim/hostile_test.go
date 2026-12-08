@@ -519,3 +519,107 @@ func TestATrailerNeverReachesTheHandler(t *testing.T) {
 		t.Fatal("the handler never ran")
 	}
 }
+
+// qits-3523 review: a chunk size that is not plain hex, or one past the
+// bound, never gives the handler more than MaxBodyBytes or a clean body.
+func TestAChunkSizeThatIsNotPlainHexGetsNoBody(t *testing.T) {
+	type read struct {
+		n   int
+		err error
+	}
+	reads := make(chan read, 16)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		reads <- read{len(b), err}
+	}), func(o *Options) { o.MaxBodyBytes = 1024; o.BodyTimeout = 300 * time.Millisecond })
+	// net/http's chunked reader takes hex digits only and refuses more than
+	// 16; a valid huge size waits for bytes that never come, and MaxBytesReader
+	// counts the bytes read, not the size announced.
+	for _, size := range []string{"-1", "+5", "7fffffffffffffff", " 5", "", "10000000000000000", "0x5"} {
+		raw := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+			size + "\r\nabcde\r\n0\r\n\r\n"
+		h.send(t, raw)
+		select {
+		case r := <-reads:
+			if r.err == nil || r.n > 1024 {
+				t.Errorf("size %q: the handler read %d bytes, error %v", size, r.n, r.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("size %q: the handler never ran", size)
+		}
+	}
+}
+
+// startShared runs Serve against f with the given caps; the handler holds
+// every request until the test ends and counts them.
+func startShared(t *testing.T, f *fakePublic, p *pki, maxStreams int, calls *atomic.Int32) {
+	t.Helper()
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = Serve(ctx, Options{Prefixes: []string{"/svc/api/public"},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				<-release
+			}),
+			Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool,
+			Address: f.addr, ServerName: publicName, MaxStreams: maxStreams,
+			ReleaseGrace: 10 * time.Millisecond, DrainTimeout: 10 * time.Millisecond,
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		close(release)
+		cancel()
+		<-done
+	})
+}
+
+// A goaway that makes the client dial again gives the host no second
+// stream cap.
+func TestTheStreamCapIsSharedByEverySession(t *testing.T) {
+	p := newPKI(t)
+	f := newFakePublic(t, p, "127.0.0.1", "0")
+	var calls atomic.Int32
+	startShared(t, f, p, 2, &calls)
+	eventually(t, "the first claim", func() bool { return len(f.granted()) == 1 })
+	f.goawayKeepGranting()
+	eventually(t, "a second session", func() bool { return len(f.granted()) == 2 })
+	s := f.granted()
+	for range 2 {
+		st, err := s[0].ys.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		_, _ = io.WriteString(st, rawGet("/svc/api/public/x"))
+	}
+	eventually(t, "both in the handler", func() bool { return calls.Load() == 2 })
+	st, err := s[1].ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = io.WriteString(st, rawGet("/svc/api/public/x"))
+	time.Sleep(300 * time.Millisecond)
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d requests reached the handler over a shared cap of 2", n)
+	}
+}
+
+// A host that answers every claim with goaway cannot make the client spin
+// or pile up sessions.
+func TestGoawayRedialsBackOffAndAtMostTwoSessionsLive(t *testing.T) {
+	p := newPKI(t)
+	f := newFakePublic(t, p, "127.0.0.1", "0")
+	f.goawayOnClaim.Store(true)
+	var calls atomic.Int32
+	startShared(t, f, p, 0, &calls)
+	time.Sleep(2500 * time.Millisecond)
+	// 0, 0.5, 1.5 s: three dials; without a backoff, hundreds.
+	if n := f.claims.Load(); n < 2 || n > 4 {
+		t.Fatalf("%d claims in 2.5 s", n)
+	}
+	eventually(t, "at most two live sessions", func() bool { return f.live() <= MaxSessions })
+}
