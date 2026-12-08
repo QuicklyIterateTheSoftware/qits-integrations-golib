@@ -247,10 +247,28 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
 
   A service without eventstream relies on the deadline.
 - The swap is an atomic pointer: the next handshake gets the new certificate.
-- **Adopt it** with `tls: wildcard` and `certificate_reload: memory` in
-  `.config/qits/deployments.yml`. Only an explicit `memory` stops the deployer
-  from redeploying the service for each new serial (deployer change of
-  qits-3258, part D).
+- **Adopt it** with these lines. `.config/qits/deployments.yml`:
+
+  ```yaml
+  tls: wildcard              # the deployer hands over the files and the served names
+  certificate_reload: memory # the default; the holder swaps, so no redeploy per certificate
+  ```
+
+  `main.go`, where the service builds its TLS listener (`tokens` is its
+  `auth.ClientCredentials`):
+
+  ```go
+  holder, err := tlscert.New(tlscert.Options{Tokens: tokens})
+  if err != nil {
+  	return err // the declared files do not work: do not start
+  }
+  ```
+
+  plus the readiness check and the listener above, `contracts.CertificatesPact`
+  in `ownPacts` and `qits-certificates-service: { packages: [maven] }` under
+  `contracts.pacts` in `.config/qits/release.yml`. Call `New` only when the
+  deployer named the files (or with `StartWithoutFiles`); with neither it
+  fails. No URL, no file check, and no package variable for tests.
 - Pact: `contracts.CertificatesPact(t, certificatesgm.FS,
   contracts.CertificatesCalls{Fetch: tlscert.PactFetch})`; `Guard` asks for it
   when the code uses `tlscert.New`. It needs qits-certificates' golden masters
