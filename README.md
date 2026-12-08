@@ -638,7 +638,7 @@ the package from one test package; it keeps no contract logic of its own.
    }
    // idpgm "qits.<QITS_DOMAIN>/qits-idp-golden-masters", eventsgm "qits.<QITS_DOMAIN>/qits-events-golden-masters"
    func ownPacts(t *testing.T) []contracts.ConsumerPact {
-   	return []contracts.ConsumerPact{
+   	return contracts.Merge(t, // joins pacts that write one file
    		contracts.IdpPact(t, idpgm.FS, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
    		// with auth.Normalizer, DockerRealm or SessionGate, also Grant: auth.PactGrant,
    		// IntrospectToken: auth.PactIntrospectToken, IntrospectSession: auth.PactIntrospectSession
@@ -646,7 +646,9 @@ the package from one test package; it keeps no contract logic of its own.
    		// with toggles.New: contracts.TogglesPact(t, togglesgm.FS, contracts.TogglesCalls{Bool: toggles.PactBool}, "<slug>")
    		// and, for each client of its own, a pact built from that provider's golden masters:
    		// contracts.MustReadGoldenMasters(t, othergm.FS, "qits-other-service").Pact(t, "<this repository>", nil, rows...)
-   	}
+   		// with tlscert.New: contracts.CertificatesPact(t, certificatesgm.FS, contracts.CertificatesCalls{Fetch: tlscert.PactFetch}),
+   		// beside rows of its own to qits-certificates through the same library (trust.Anchors): Merge joins them
+   	)
    }
    func TestOwnPacts(t *testing.T) { for _, p := range ownPacts(t) { p.Run(t) } }
    func TestEveryCallHasAPact(t *testing.T) { contracts.Guard(t, contracts.GuardOptions{Pacts: ownPacts(t)}) }
@@ -659,6 +661,12 @@ the package from one test package; it keeps no contract logic of its own.
 
 ### What each part does
 
+- **One file per pair (`Merge`).** A pact file is per consumer, provider and
+  library (`ConsumerPact.File()`). When two pacts write one file, for example
+  `CertificatesPact` beside a service's own rows of the anchors read, pass
+  them through `contracts.Merge`: it joins their rows and listeners. `Guard`
+  fails when two pacts write one file unmerged, since each `Run` would
+  overwrite the other.
 - **Provider verification (`Verify`).** With `Options.Provider` empty it reads
   `contracts.provider` and verifies the pacts the consumers PUBLISHED, for
   every deployed and rollback version: `QITS_DEPLOYED_PACTS_DIR` when set, else

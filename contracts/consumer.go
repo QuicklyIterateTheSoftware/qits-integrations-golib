@@ -118,6 +118,61 @@ func (p ConsumerPact) File() string {
 	return p.Consumer + "_" + p.Provider + ".json"
 }
 
+// Merge joins the pacts that write the same file (File(): one consumer,
+// one provider, one library) into one, so two kits, or a kit and rows of the
+// service's own, can share a pact. Rows and listeners keep the order given;
+// the merged pact sits where the first of them was. Pacts of one file must
+// name the same Via; Run still fails on two rows with one description and
+// state.
+//
+//	contracts.Merge(t, anchorsPact(t), contracts.CertificatesPact(t, gm.FS, calls))
+func Merge(t *testing.T, pacts ...ConsumerPact) []ConsumerPact {
+	t.Helper()
+	merged, err := mergePacts(pacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return merged
+}
+
+func mergePacts(pacts []ConsumerPact) ([]ConsumerPact, error) {
+	var out []ConsumerPact
+	at := map[string]int{}
+	for _, p := range pacts {
+		i, ok := at[p.File()]
+		if !ok {
+			at[p.File()] = len(out)
+			p.Rows = append([]Row(nil), p.Rows...)
+			p.Listeners = append([]string(nil), p.Listeners...)
+			out = append(out, p)
+			continue
+		}
+		first := &out[i]
+		if (first.Via == nil) != (p.Via == nil) || (p.Via != nil && *first.Via != *p.Via) {
+			return nil, fmt.Errorf("contracts: two pacts write %s through different libraries or versions (%+v, %+v); they cannot be merged", p.File(), first.Via, p.Via)
+		}
+		first.Rows = append(first.Rows, p.Rows...)
+		first.Listeners = append(first.Listeners, p.Listeners...)
+	}
+	return out, nil
+}
+
+// sharedFiles are the pact files more than one of pacts writes.
+func sharedFiles(pacts []ConsumerPact) []string {
+	n := map[string]int{}
+	for _, p := range pacts {
+		n[p.File()]++
+	}
+	var shared []string
+	for f, c := range n {
+		if c > 1 {
+			shared = append(shared, f)
+		}
+	}
+	sort.Strings(shared)
+	return shared
+}
+
 // Run runs every row against a pact mock server of its own (two rows may send
 // the same request), each through the consumer's real client, then compares
 // the pact the rows make with the committed pacts/<File()>, or writes it when

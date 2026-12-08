@@ -116,6 +116,9 @@ func Guard(t *testing.T, opts GuardOptions) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, f := range sharedFiles(opts.Pacts) {
+		t.Errorf("contracts: two pacts write %s, and each run would overwrite the other; join them with contracts.Merge", f)
+	}
 	bound := map[string]bool{}
 	ops := map[string]map[string]bool{}
 	for _, p := range opts.Pacts {
