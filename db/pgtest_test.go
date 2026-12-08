@@ -134,6 +134,10 @@ func start(logs io.Writer) (*server, error) {
 			DataPath(filepath.Join(dir, "data")).
 			BinariesPath(filepath.Join(dir, "binaries")).
 			BinaryRepositoryURL(noDownload).
+			// The data is thrown away with the tests, so nothing waits for the
+			// disk: a package that makes hundreds of schemas runs in about
+			// half the time.
+			StartParameters(map[string]string{"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}).
 			StartTimeout(60 * time.Second).
 			Logger(logs))
 		if last = pg.Start(); last == nil {
@@ -148,8 +152,17 @@ func start(logs io.Writer) (*server, error) {
 	return nil, last
 }
 
+// stop stops the server at once and removes its directory. The library's own
+// Stop is a fast shutdown, which writes a checkpoint first and gives up after
+// pg_ctl's 60 seconds: after a package that made and dropped hundreds of
+// schemas, on a busy CI slot, that failed packages whose tests had all passed
+// (qits-3424). The data is thrown away, so the checkpoint buys nothing.
 func (s *server) stop() error {
-	err := s.pg.Stop()
+	out, err := exec.Command(filepath.Join(s.dir, "binaries", "bin", "pg_ctl"), "stop", "-w", "-m", "immediate",
+		"-D", filepath.Join(s.dir, "data")).CombinedOutput()
+	if err != nil {
+		err = fmt.Errorf("stopping Postgres: %w: %s", err, bytes.TrimSpace(out))
+	}
 	if rmErr := os.RemoveAll(s.dir); err == nil {
 		err = rmErr
 	}
