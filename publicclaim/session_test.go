@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +70,7 @@ func scriptedTask(t *testing.T, p *pki, alpn bool, script func(ys *yamux.Session
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.leaf(t, []string{"dev-qits-public"}, "application:qits-public")}}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.leaf(t, []string{publicName}, "")}}
 	if alpn {
 		cfg.NextProtos = []string{ALPN}
 	}
@@ -108,13 +108,12 @@ func scriptedTask(t *testing.T, p *pki, alpn bool, script func(ys *yamux.Session
 
 func scriptedClaimer(t *testing.T, p *pki, port string, handler http.Handler, logged io.Writer) *claimer {
 	t.Helper()
-	t.Setenv("QITS_ENVIRONMENT", "")
 	if handler == nil {
 		handler = answer("svc", 0)
 	}
 	c, err := newClaimer(Options{Prefixes: []string{"/svc/api/public"}, Handler: handler,
-		Workload: workload{p.leaf(t, nil, "application:svc")}, Anchors: anchors{p.pool},
-		Address: "127.0.0.1:" + port, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
+		Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool,
+		Address: "127.0.0.1:" + port, ServerName: publicName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
 		Log: slog.New(slog.NewTextHandler(logged, nil))})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +125,7 @@ func TestATaskWithoutTheProtocolGetsNoClaim(t *testing.T) {
 	p := newPKI(t)
 	port := scriptedTask(t, p, false, nil)
 	c := scriptedClaimer(t, p, port, nil, io.Discard)
-	claimed, err := c.session(context.Background(), "127.0.0.1", c.log)
+	claimed, err := c.session(context.Background(), c.log, noGoaway(t))
 	if claimed || err == nil || !strings.Contains(err.Error(), "does not speak") {
 		t.Fatalf("claimed %v err %v", claimed, err)
 	}
@@ -143,7 +142,7 @@ func TestASessionThatEndsBeforeTheAnswerIsAnError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newPKI(t)
 			c := scriptedClaimer(t, p, scriptedTask(t, p, true, script), nil, io.Discard)
-			claimed, err := c.session(context.Background(), "127.0.0.1", c.log)
+			claimed, err := c.session(context.Background(), c.log, noGoaway(t))
 			if claimed || err == nil || !strings.Contains(err.Error(), "before an answer") {
 				t.Fatalf("claimed %v err %v", claimed, err)
 			}
@@ -164,7 +163,7 @@ func TestAnEndBeforeTheAnswerStillReleases(t *testing.T) {
 	c := scriptedClaimer(t, p, port, nil, io.Discard)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { <-gotClaim; cancel() }()
-	claimed, err := c.session(ctx, "127.0.0.1", c.log)
+	claimed, err := c.session(ctx, c.log, noGoaway(t))
 	if claimed || err != nil {
 		t.Fatalf("claimed %v err %v", claimed, err)
 	}
@@ -183,7 +182,7 @@ func TestARevocationIsLoggedAndALostSessionEndsTheClaim(t *testing.T) {
 	})
 	logged := &lockedBuffer{}
 	c := scriptedClaimer(t, p, port, nil, logged)
-	claimed, err := c.session(context.Background(), "127.0.0.1", c.log)
+	claimed, err := c.session(context.Background(), c.log, noGoaway(t))
 	if !claimed || err == nil || !strings.Contains(err.Error(), "the session ended") {
 		t.Fatalf("claimed %v err %v", claimed, err)
 	}
@@ -218,75 +217,13 @@ func TestARequestPastTheDrainIsCutAndSaid(t *testing.T) {
 	c := scriptedClaimer(t, p, port, handler, logged)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { <-entered; <-granted; cancel() }()
-	claimed, err := c.session(ctx, "127.0.0.1", c.log)
+	claimed, err := c.session(ctx, c.log, noGoaway(t))
 	close(release)
 	if !claimed || err != nil {
 		t.Fatalf("claimed %v err %v", claimed, err)
 	}
 	if !strings.Contains(logged.String(), "were cut") {
 		t.Fatalf("log %q", logged.String())
-	}
-}
-
-func TestAFailedLookupIsSaidOnceAndTheRecoveryToo(t *testing.T) {
-	p := newPKI(t)
-	logged := &lockedBuffer{}
-	c := scriptedClaimer(t, p, "1", nil, logged)
-	var fail bool
-	c.opts.Resolve = func(context.Context, string) ([]string, error) {
-		if fail {
-			return nil, errors.New("no such host")
-		}
-		return nil, nil
-	}
-	c.listed = map[string]bool{"10.0.0.1": true}
-	fail = true
-	c.resolve(context.Background())
-	c.resolve(context.Background())
-	if n := strings.Count(logged.String(), "could not be resolved"); n != 1 || !c.listed["10.0.0.1"] {
-		t.Fatalf("warned %d times, listed %v", n, c.listed)
-	}
-	fail = false
-	c.resolve(context.Background())
-	if !strings.Contains(logged.String(), "resolve again") || len(c.listed) != 0 {
-		t.Fatalf("log %q listed %v", logged.String(), c.listed)
-	}
-	// A lookup that ends with the context changes nothing.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	c.listed = map[string]bool{"10.0.0.2": true}
-	c.resolve(ctx)
-	if !c.listed["10.0.0.2"] {
-		t.Fatal("a cancelled lookup changed the list")
-	}
-}
-
-func TestTheDefaultLookupResolvesNamesAndKeepsAddresses(t *testing.T) {
-	c, err := newClaimer(Options{Prefixes: []string{"/a"}, Handler: answer("x", 0), Workload: workload{}, Anchors: anchors{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := c.opts.Resolve(context.Background(), "10.1.2.3"); err != nil || len(got) != 1 || got[0] != "10.1.2.3" {
-		t.Fatalf("an address: %v %v", got, err)
-	}
-	got, err := c.opts.Resolve(context.Background(), "localhost")
-	if err != nil || len(got) == 0 {
-		t.Fatalf("localhost: %v %v", got, err)
-	}
-}
-
-func TestAKeeperStopsWhenItsTaskIsNoLongerListed(t *testing.T) {
-	p := newPKI(t)
-	closed, _ := net.Listen("tcp", "127.0.0.1:0")
-	_, port, _ := net.SplitHostPort(closed.Addr().String())
-	closed.Close()
-	logged := &lockedBuffer{}
-	c := scriptedClaimer(t, p, port, nil, logged)
-	c.running["127.0.0.1"] = true // listed nowhere
-	c.wg.Add(1)
-	c.keep(context.Background(), "127.0.0.1")
-	if c.running["127.0.0.1"] || !strings.Contains(logged.String(), "no longer listed") {
-		t.Fatalf("running %v log %q", c.running, logged.String())
 	}
 }
 
@@ -305,5 +242,48 @@ func TestTheListenerAddressIsTheSessions(t *testing.T) {
 	defer l.Close()
 	if l.Addr() != ys.Addr() {
 		t.Fatalf("%v != %v", l.Addr(), ys.Addr())
+	}
+}
+
+func noGoaway(t *testing.T) func() {
+	return func() { t.Error("goaway reported, but the task sent none") }
+}
+
+// goaway is reported once, and the session keeps serving: a request the
+// task sends after its goaway is still answered, until the task ends the
+// session.
+func TestAGoawayIsReportedOnceAndTheSessionServesOn(t *testing.T) {
+	p := newPKI(t)
+	answered := make(chan string, 1)
+	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
+		_, _ = io.WriteString(ctl, `{"op":"claimed","prefixes":["/svc/api/public"],"task":"t1"}`+"\n")
+		_, _ = io.WriteString(ctl, `{"op":"goaway"}`+"\n")
+		_, _ = io.WriteString(ctl, `{"op":"goaway"}`+"\n")
+		st, err := ys.OpenStream()
+		if err != nil {
+			answered <- err.Error()
+			return
+		}
+		_, _ = io.WriteString(st, "GET /svc/api/public/after HTTP/1.1\r\nHost: svc\r\n\r\n")
+		res, err := http.ReadResponse(bufio.NewReader(st), nil)
+		if err != nil {
+			answered <- err.Error()
+			return
+		}
+		body, _ := io.ReadAll(res.Body)
+		answered <- string(body)
+		_ = ys.Close()
+	})
+	c := scriptedClaimer(t, p, port, nil, io.Discard)
+	var goaways atomic.Int32
+	claimed, err := c.session(context.Background(), c.log, func() { goaways.Add(1) })
+	if !claimed || err == nil || !strings.Contains(err.Error(), "the session ended") {
+		t.Fatalf("claimed %v err %v", claimed, err)
+	}
+	if got := <-answered; got != "svc /svc/api/public/after" {
+		t.Fatalf("after the goaway: %q", got)
+	}
+	if goaways.Load() != 1 {
+		t.Fatalf("goaway reported %d times", goaways.Load())
 	}
 }

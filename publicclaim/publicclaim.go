@@ -1,20 +1,25 @@
 // Package publicclaim lets a service answer paths of the public origin
-// https://public.qits.<domain>/ without the edge (qits-3262, contracts C3
-// and C5). The service dials qits-public; nothing dials the service.
+// https://public.qits.<domain>/ (qits-3262, qits-3523; contracts C3 and C5).
+// The service dials qits-public at its public name, through the internet,
+// like any outside client; nothing dials the service, and qits-public shares
+// no network with it.
 //
-// Serve keeps one session to every qits-public task. It resolves
-// tasks.<env>-qits-public every 2 s and dials each task it does not hold,
-// redialling with backoff (0.5 s doubling to 30 s) while the task is still
-// listed. A session is TLS 1.3 with the workload certificate as the client
-// certificate, the server checked against the platform anchors only, ALPN
-// qits-public/1, then yamux with the service as the yamux client:
+// Serve holds one session to qits-public at public.qits.<QITS_DOMAIN>:443.
+// A session is TLS 1.3 with ALPN qits-public/1 on the public port, the server
+// checked as any public site is (the system roots, or Options.Roots), the
+// workload certificate as the client certificate, then yamux with the service
+// as the yamux client:
 //
 //   - The first stream the service opens is the control stream, JSON lines:
 //     the service sends claim and, on shutdown, release; qits-public answers
-//     claimed or refused, and sends revoked when a claim table change takes a
-//     prefix away.
+//     claimed or refused, and sends goaway when its task stops.
 //   - Every stream qits-public opens is one public request, served by
 //     Options.Handler.
+//
+// goaway means: this task is stopping. Serve dials a new session at once,
+// which the routing mesh sends to the task that replaces it, and keeps the
+// old session serving until qits-public ends it. A lost session is dialled
+// again with backoff (0.5 s doubling to 30 s).
 //
 // When ctx ends, every session sends release, keeps accepting streams for
 // ReleaseGrace (requests qits-public sent before it saw the release), lets
@@ -22,9 +27,9 @@
 // closing a yamux session resets every stream on it. Serve returns after that.
 //
 // A refused claim (not declared in public.yml, held by another application,
-// a reserved prefix, or a certificate that names no application) closes the
-// session; it is dialled again with backoff, so a claim the next deploy
-// declares is taken without a restart.
+// a reserved prefix, a certificate that names no application, or a task that
+// is stopping) closes the session; it is dialled again with backoff, so a
+// claim the next deploy declares is taken without a restart.
 package publicclaim
 
 import (
@@ -40,7 +45,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,13 +52,13 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// ALPN is the registration protocol (C3).
+// ALPN is the registration protocol (C3). qits-public serves it on its public
+// port beside h2 and http/1.1.
 const ALPN = "qits-public/1"
 
 // Defaults.
 const (
-	DefaultPort         = "9443"
-	DefaultResolveEvery = 2 * time.Second
+	DefaultPort         = "443"
 	DefaultReleaseGrace = time.Second
 	DefaultDrainTimeout = 20 * time.Second
 	firstBackoff        = 500 * time.Millisecond
@@ -68,17 +72,13 @@ const (
 	HeldByOther = "held-by-other"
 	BadIdentity = "bad-identity"
 	Reserved    = "reserved"
+	// Draining: the task is stopping; another task takes the claim.
+	Draining = "draining"
 )
 
 // Workload gives the client certificate. *trust.Workload is one.
 type Workload interface {
 	GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error)
-}
-
-// AnchorPool gives the pool qits-public's server certificate is checked
-// against. *trust.Anchors is one.
-type AnchorPool interface {
-	Pool() *x509.CertPool
 }
 
 // Options configure Serve.
@@ -89,45 +89,39 @@ type Options struct {
 	Handler http.Handler
 	// Workload gives the workload certificate. Required.
 	Workload Workload
-	// Anchors checks qits-public's certificate, and only it. Required.
-	Anchors AnchorPool
-	// Address is host:port of qits-public's tasks; default
-	// tasks.<QITS_ENVIRONMENT, else dev>-qits-public:9443. Every address the
-	// host resolves to is one task.
+	// Address is host:port of qits-public's public name; default
+	// public.qits.<QITS_DOMAIN>:443. Serve refuses to start without one.
 	Address string
 	// ServerName is the name qits-public's certificate must carry; default
-	// <QITS_ENVIRONMENT, else dev>-qits-public.
+	// the host of Address.
 	ServerName string
+	// Roots check qits-public's certificate; nil means the system roots, as
+	// for any public site.
+	Roots *x509.CertPool
 	// Service and Version are sent in the claim, for qits-public's log.
 	// Service defaults to OTEL_SERVICE_NAME.
 	Service, Version string
-	// ResolveEvery is how often the task list is resolved; default 2 s.
-	ResolveEvery time.Duration
 	// ReleaseGrace is how long a session keeps accepting streams after it
 	// sent release; default 1 s.
 	ReleaseGrace time.Duration
 	// DrainTimeout bounds the wait for running requests; default 20 s.
 	DrainTimeout time.Duration
-	// Resolve replaces the DNS lookup of Address's host (tests).
-	Resolve func(ctx context.Context, host string) ([]string, error)
 	// Log defaults to slog.Default().
 	Log *slog.Logger
 }
 
-func environment() string {
-	env := strings.TrimSpace(os.Getenv("QITS_ENVIRONMENT"))
-	if env == "" || env == "platform" {
-		env = "dev"
+// DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
+func DefaultAddress() string {
+	d := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
+	if d == "" {
+		return ""
 	}
-	return env
+	return "public.qits." + d + ":" + DefaultPort
 }
 
-// DefaultAddress is tasks.<env>-qits-public:9443.
-func DefaultAddress() string { return "tasks." + environment() + "-qits-public:" + DefaultPort }
-
-// Serve claims the prefixes on every qits-public task and serves the
-// requests until ctx ends; then it releases, drains and returns nil. It
-// returns an error at once only when the options are not usable.
+// Serve claims the prefixes on qits-public and serves the requests until ctx
+// ends; then it releases, drains and returns nil. It returns an error at once
+// only when the options are not usable.
 func Serve(ctx context.Context, opts Options) error {
 	c, err := newClaimer(opts)
 	if err != nil {
@@ -138,15 +132,10 @@ func Serve(ctx context.Context, opts Options) error {
 }
 
 type claimer struct {
-	opts      Options
-	host      string
-	port      string
-	log       *slog.Logger
-	mu        sync.Mutex
-	listed    map[string]bool // the task addresses resolved last
-	running   map[string]bool // the addresses with a running keeper
-	wg        sync.WaitGroup
-	resolveOK bool
+	opts Options
+	addr string
+	log  *slog.Logger
+	wg   sync.WaitGroup
 }
 
 func newClaimer(opts Options) (*claimer, error) {
@@ -158,24 +147,24 @@ func newClaimer(opts Options) (*claimer, error) {
 			return nil, fmt.Errorf("publicclaim: the prefix %q does not start with /", p)
 		}
 	}
-	if opts.Handler == nil || opts.Workload == nil || opts.Anchors == nil {
-		return nil, errors.New("publicclaim: Handler, Workload and Anchors are required")
+	if opts.Handler == nil || opts.Workload == nil {
+		return nil, errors.New("publicclaim: Handler and Workload are required")
 	}
 	if opts.Address == "" {
 		opts.Address = DefaultAddress()
 	}
+	if opts.Address == "" {
+		return nil, errors.New("publicclaim: no address: set Options.Address or QITS_DOMAIN")
+	}
 	host, port, err := net.SplitHostPort(opts.Address)
-	if err != nil || host == "" {
+	if err != nil || host == "" || port == "" {
 		return nil, fmt.Errorf("publicclaim: the address %q is not host:port", opts.Address)
 	}
 	if opts.ServerName == "" {
-		opts.ServerName = environment() + "-qits-public"
+		opts.ServerName = host
 	}
 	if opts.Service == "" {
 		opts.Service = os.Getenv("OTEL_SERVICE_NAME")
-	}
-	if opts.ResolveEvery <= 0 {
-		opts.ResolveEvery = DefaultResolveEvery
 	}
 	if opts.ReleaseGrace <= 0 {
 		opts.ReleaseGrace = DefaultReleaseGrace
@@ -183,104 +172,58 @@ func newClaimer(opts Options) (*claimer, error) {
 	if opts.DrainTimeout <= 0 {
 		opts.DrainTimeout = DefaultDrainTimeout
 	}
-	if opts.Resolve == nil {
-		opts.Resolve = func(ctx context.Context, host string) ([]string, error) {
-			if net.ParseIP(host) != nil {
-				return []string{host}, nil
-			}
-			return net.DefaultResolver.LookupHost(ctx, host)
-		}
-	}
 	log := opts.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	log = log.With("prefixes", strings.Join(opts.Prefixes, ","))
-	return &claimer{opts: opts, host: host, port: port, log: log,
-		listed: map[string]bool{}, running: map[string]bool{}, resolveOK: true}, nil
+	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
+	return &claimer{opts: opts, addr: opts.Address, log: log}, nil
 }
 
+// outcome is what a session reports to run: a goaway while it still serves,
+// or its end.
+type outcome struct {
+	goaway  bool
+	claimed bool
+	err     error
+}
+
+// run keeps one session that is not stopping: it dials one, and dials again
+// at once when that session's task says goaway, or with backoff when the
+// session ends. A session that said goaway serves on until qits-public ends
+// it. When ctx ends, run waits for every session's release and drain.
 func (c *claimer) run(ctx context.Context) {
-	tick := time.NewTicker(c.opts.ResolveEvery)
-	defer tick.Stop()
-	for {
-		c.resolve(ctx)
-		select {
-		case <-ctx.Done():
-			c.wg.Wait()
-			return
-		case <-tick.C:
-		}
-	}
-}
-
-// resolve lists the tasks and starts a keeper for each new one. A failed
-// lookup keeps the last list: the tasks held are still there.
-func (c *claimer) resolve(ctx context.Context) {
-	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	addrs, err := c.opts.Resolve(lookup, c.host)
-	cancel()
-	if ctx.Err() != nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err != nil {
-		if c.resolveOK {
-			c.log.Warn("the qits-public tasks could not be resolved; keeping the sessions held. Said once until it resolves.",
-				"host", c.host, "error", err)
-		}
-		c.resolveOK = false
-		return
-	}
-	if !c.resolveOK {
-		c.log.Info("the qits-public tasks resolve again", "host", c.host)
-	}
-	c.resolveOK = true
-	sort.Strings(addrs)
-	c.listed = map[string]bool{}
-	for _, a := range addrs {
-		c.listed[a] = true
-		if !c.running[a] {
-			c.running[a] = true
-			c.wg.Add(1)
-			go c.keep(ctx, a)
-		}
-	}
-}
-
-func (c *claimer) stillListed(addr string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.listed[addr] {
-		return true
-	}
-	delete(c.running, addr)
-	return false
-}
-
-// keep holds a session to one task, dialling again with backoff while the
-// task is listed.
-func (c *claimer) keep(ctx context.Context, addr string) {
-	defer c.wg.Done()
-	log := c.log.With("task", addr)
+	defer c.wg.Wait()
 	backoff := firstBackoff
 	failing := false
 	for {
-		claimed, err := c.session(ctx, addr, log)
+		events := make(chan outcome, 2)
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			claimed, err := c.session(ctx, c.log, func() { events <- outcome{goaway: true} })
+			events <- outcome{claimed: claimed, err: err}
+		}()
+		var o outcome
+		select {
+		case <-ctx.Done():
+			return
+		case o = <-events:
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		if claimed {
+		if o.goaway {
+			c.log.Info("the qits-public task is stopping; dialling a new session, the old one serves until it ends")
+			backoff, failing = firstBackoff, false
+			continue
+		}
+		if o.claimed {
 			backoff, failing = firstBackoff, false
 		}
-		if !c.stillListed(addr) {
-			log.Info("the qits-public task is no longer listed; not dialling it again")
-			return
-		}
-		if err != nil && !failing {
+		if o.err != nil && !failing {
 			failing = true
-			log.Warn("no claim on a qits-public task; dialling again with backoff. Said once until a claim succeeds.", "error", err)
+			c.log.Warn("no claim on qits-public; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
 		}
 		select {
 		case <-ctx.Done():
@@ -326,21 +269,22 @@ func (c *control) send(m Message) error {
 	return err
 }
 
-// session runs one session to addr until it ends or ctx ends (then it
-// releases and drains). claimed reports whether the claim was granted.
-func (c *claimer) session(ctx context.Context, addr string, log *slog.Logger) (claimed bool, err error) {
+// session runs one session until it ends or ctx ends (then it releases and
+// drains). claimed reports whether the claim was granted. goaway is called
+// once when the task says it is stopping; the session serves on.
+func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) (claimed bool, err error) {
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
 			MinVersion:           tls.VersionTLS13,
 			ServerName:           c.opts.ServerName,
-			RootCAs:              c.opts.Anchors.Pool(),
+			RootCAs:              c.opts.Roots,
 			GetClientCertificate: c.opts.Workload.GetClientCertificate,
 			NextProtos:           []string{ALPN},
 		},
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	raw, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(addr, c.port))
+	raw, err := dialer.DialContext(dialCtx, "tcp", c.addr)
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("publicclaim: dial: %w", err)
@@ -348,7 +292,7 @@ func (c *claimer) session(ctx context.Context, addr string, log *slog.Logger) (c
 	conn := raw.(*tls.Conn)
 	if p := conn.ConnectionState().NegotiatedProtocol; p != ALPN {
 		_ = conn.Close()
-		return false, fmt.Errorf("publicclaim: the task does not speak %s", ALPN)
+		return false, fmt.Errorf("publicclaim: qits-public does not speak %s", ALPN)
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
@@ -428,6 +372,7 @@ func (c *claimer) session(ctx context.Context, addr string, log *slog.Logger) (c
 		}
 	}
 
+	movedOn := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -438,8 +383,14 @@ func (c *claimer) session(ctx context.Context, addr string, log *slog.Logger) (c
 				stop()
 				return true, errors.New("publicclaim: the session ended")
 			}
-			if m.Op == "revoked" {
-				log.Warn("qits-public revoked public prefixes after a claim table change", "revoked", strings.Join(m.Prefixes, ","))
+			switch m.Op {
+			case "goaway":
+				if !movedOn {
+					movedOn = true
+					goaway()
+				}
+			case "revoked":
+				log.Warn("qits-public revoked public prefixes", "revoked", strings.Join(m.Prefixes, ","))
 			}
 		}
 	}

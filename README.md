@@ -8,7 +8,7 @@ std-lib-first packages.
 | --- | --- | --- |
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
-| `publicclaim` | Claims paths of `https://public.qits.<domain>/` on every qits-public task and serves them, with release and drain on shutdown. | none (yamux over mTLS) |
+| `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. | none (yamux over mTLS on the public port) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
@@ -278,9 +278,10 @@ on := flags.BoolOr(ctx, "workspaces-go", false)          // the fallback, with a
 
 ## publicclaim
 
-Serves paths of the public origin `https://public.qits.<domain>/` without
-the edge (qits-3262, contracts C3 and C5). The service dials qits-public;
-nothing dials the service, so it needs no published port.
+Serves paths of the public origin `https://public.qits.<domain>/`
+(qits-3262, qits-3523; contracts C3 and C5). The service dials qits-public at
+its public name, through the internet, like any outside client. Nothing dials
+the service, and qits-public shares no network with it.
 
 1. Declare the prefixes in the repository's `public.yml` (contract C1); a
    claim of a prefix not declared there is refused.
@@ -292,20 +293,27 @@ nothing dials the service, so it needs no published port.
    go func() {
    	err := publicclaim.Serve(ctx, publicclaim.Options{
    		Prefixes: []string{"/myapp/public"}, Handler: publicHandler,
-   		Workload: workload, Anchors: anchors, Version: version,
+   		Workload: workload, Version: version,
    	})
    	...
    }()
    ```
 
-- One session per qits-public task: `tasks.<env>-qits-public:9443` is
-  resolved every 2 s, and each address gets its own session, dialled again
-  with backoff (0.5 s doubling to 30 s) while it is listed.
-- A session is TLS 1.3, client certificate from `Workload`, server checked
-  against `Anchors` only (name `<env>-qits-public`), ALPN `qits-public/1`, then
-  yamux with the service as the client. The first stream is the JSON-lines
-  control stream (`claim`, `release`; `claimed`, `refused`, `revoked`); every
-  stream qits-public opens is one request for `Handler`.
+- The address is `public.qits.<QITS_DOMAIN>:443` (`Options.Address`); without
+  one `Serve` refuses to start. The connection leaves the service's network
+  directly, as any outbound call does; not through qits-egress, which would
+  end the TLS that carries the client certificate.
+- A session is TLS 1.3 on the public port with ALPN `qits-public/1`. The
+  server is checked as any public site (the system roots, or `Roots`; name
+  the host of the address). The client certificate is the workload
+  certificate: it proves the application without handing qits-public a
+  bearer. Then yamux with the service as the client. The first stream is the
+  JSON-lines control stream (`claim`, `release`; `claimed`, `refused`,
+  `goaway`); every stream qits-public opens is one request for `Handler`.
+- One session at a time. On `goaway` (the qits-public task stops) a new
+  session is dialled at once, and the routing mesh sends it to the task that
+  replaces it; the old session serves until qits-public ends it. A lost
+  session is dialled again with backoff (0.5 s doubling to 30 s).
 - A refused claim closes the session and is tried again with backoff, so a
   prefix the next deploy declares is taken without a restart.
 - On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
