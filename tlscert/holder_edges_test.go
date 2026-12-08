@@ -27,7 +27,7 @@ func answerWith(t *testing.T, fn http.HandlerFunc) (*httptest.Server, string) {
 // clientHolder is a Holder that calls srv through the test's own client.
 func clientHolder(t *testing.T, srv *httptest.Server, u string, tokens TokenSource) *Holder {
 	t.Helper()
-	h, err := New(Options{URL: u, Tokens: tokens, Client: srv.Client(), ServedHosts: []string{}})
+	h, err := New(Options{StartWithoutFiles: true, URL: u, Tokens: tokens, Client: srv.Client(), ServedHosts: []string{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestNewDefaultsAndRefusals(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("QITS_ENVIRONMENT", "prod")
 	t.Setenv(EnvServedHosts, " CI.qits.example.test. ,, git.qits.example.test")
-	h, err := New(Options{Tokens: token{}})
+	h, err := New(Options{StartWithoutFiles: true, Tokens: token{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,14 +58,14 @@ func TestNewDefaultsAndRefusals(t *testing.T) {
 	if strings.Join(c.Leaf.DNSNames, ",") != "ci.qits.example.test,git.qits.example.test" {
 		t.Fatalf("placeholder names %v", c.Leaf.DNSNames)
 	}
-	if _, err := New(Options{URL: "https://x.qits.example.test/c"}); err == nil || !strings.Contains(err.Error(), "Options.Tokens") {
+	if _, err := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c"}); err == nil || !strings.Contains(err.Error(), "Options.Tokens") {
 		t.Fatalf("no tokens: %v", err)
 	}
 }
 
 func TestThePlaceholderWithoutServedNamesNamesNothingReal(t *testing.T) {
 	clearEnv(t)
-	h, err := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}})
+	h, err := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestTheClockAndTheLogAreTheOptions(t *testing.T) {
 	handOver(t, c.chainPEM, c.keyPE, "")
 	var logged bytes.Buffer
 	now := time.Now()
-	h, err := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{},
+	h, err := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{},
 		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(&logged, nil))})
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestTheClockAndTheLogAreTheOptions(t *testing.T) {
 func TestUntilDeadline(t *testing.T) {
 	clearEnv(t)
 	now := time.Now()
-	h, _ := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{},
+	h, _ := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{},
 		Now: func() time.Time { return now }})
 	if got := h.untilDeadline(); got != afterDeadline {
 		t.Fatalf("placeholder: %v", got)
@@ -278,7 +278,7 @@ func TestWithoutAnchorsTheTrustAnchorsVariableIsUsed(t *testing.T) {
 	f := newFake(t)
 	f.set(issue(t, 0x81, time.Now().Add(60*24*time.Hour), "*.qits.example.test"))
 	u := f.srv.URL + "/certificates/api/public-certificate"
-	opts := Options{URL: u, Tokens: token{}, AllowedHosts: []string{f.srv.URL}, ServedHosts: []string{}}
+	opts := Options{StartWithoutFiles: true, URL: u, Tokens: token{}, AllowedHosts: []string{f.srv.URL}, ServedHosts: []string{}}
 
 	t.Setenv("QITS_TRUST_ANCHORS", "")
 	h, _ := New(opts)
@@ -297,7 +297,7 @@ func TestRunStopsWhileBackingOff(t *testing.T) {
 	clearEnv(t)
 	srv, u := answerWith(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
 	logged := &lockedBuffer{}
-	h, _ := New(Options{URL: u, Tokens: token{}, Client: srv.Client(), ServedHosts: []string{},
+	h, _ := New(Options{StartWithoutFiles: true, URL: u, Tokens: token{}, Client: srv.Client(), ServedHosts: []string{},
 		Log: slog.New(slog.NewTextHandler(logged, nil))})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -397,7 +397,7 @@ func TestPactFetchRefusals(t *testing.T) {
 func TestAServedNameNoCertificateCanCarryFailsNew(t *testing.T) {
 	clearEnv(t)
 	// A DNS name must be IA5 (ASCII); the placeholder can not be made.
-	_, err := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{"bücher.qits.example.test"}})
+	_, err := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{"bücher.qits.example.test"}})
 	if err == nil {
 		t.Fatal("a placeholder was made for a name no certificate can carry")
 	}

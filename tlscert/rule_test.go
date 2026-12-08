@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -173,14 +174,14 @@ func TestTheFilesAreReadFromTheOptions(t *testing.T) {
 	handOver(t, c.chainPEM, c.keyPE, "")
 	cert, key := filepath.Clean(getenv(t, EnvCertFile)), filepath.Clean(getenv(t, EnvKeyFile))
 	clearEnv(t)
-	h, err := New(Options{URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}, CertFile: cert, KeyFile: key})
+	h, err := New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}, CertFile: cert, KeyFile: key})
 	if err != nil || h.Serial() != "f1" {
 		t.Fatalf("err %v serial %q", err, h.Serial())
 	}
-	// A missing file leaves the placeholder.
-	h, _ = New(Options{URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}, CertFile: cert + ".gone", KeyFile: key})
-	if h.Ready() {
-		t.Fatal("ready without a readable file")
+	// A missing file refuses the start, even with StartWithoutFiles.
+	_, err = New(Options{StartWithoutFiles: true, URL: "https://x.qits.example.test/c", Tokens: token{}, ServedHosts: []string{}, CertFile: cert + ".gone", KeyFile: key})
+	if err == nil || !strings.Contains(err.Error(), EnvCertFile+" names "+cert+".gone") {
+		t.Fatalf("a missing file: %v", err)
 	}
 }
 

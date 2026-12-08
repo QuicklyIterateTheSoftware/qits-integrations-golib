@@ -200,9 +200,16 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
 ```
 
 - **Boot:** the files the deployer hands over (`QITS_TLS_CERT_FILE`,
-  `QITS_TLS_KEY_FILE`: `/run/secrets/qits-tls.crt|key`), else a fetch with
-  backoff (1 s doubling to 30 s), else an in-memory self-signed placeholder with
-  `Ready()` false, so the listener binds at once.
+  `QITS_TLS_KEY_FILE`: `/run/secrets/qits-tls.crt|key`), then a fetch with
+  backoff (1 s doubling to 30 s).
+- **Refusal:** when either variable is set, `New` fails unless both files
+  read and form a valid, unexpired pair. The error names the variable and the
+  path. There is no fallback, so the service needs no file check of its own:
+  return the error from `main`.
+- **Placeholder:** only with no file named and `Options.StartWithoutFiles`
+  set (a service the deployer hands no files). It is self-signed, `Ready()` is
+  false, and the first fetch replaces it. With no file named and without the
+  option, `New` fails.
 - **Fetch:** API A1, `GET https://<env>-qits-certificates:8443/certificates/api/public-certificate`
   with the service's bearer (a `qits:system` token of its application
   principal) and `If-None-Match: "<serial>"`, over TLS checked against the

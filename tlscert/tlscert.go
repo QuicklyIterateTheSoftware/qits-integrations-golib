@@ -9,8 +9,13 @@
 //     (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE: /run/secrets/qits-tls.crt|key);
 //  2. a fetch from qits-certificates (API A1, port 8443), with backoff from
 //     1 s doubling to 30 s;
-//  3. until one of them holds a certificate: a self-signed placeholder, and
-//     Ready() false.
+//  3. only when no file is named and the service asked for it
+//     (Options.StartWithoutFiles): a self-signed placeholder until the
+//     first fetch, and Ready() false.
+//
+// When either file variable is set, both files must be readable and a usable
+// pair, or New returns an error that names the variable and the path: the
+// service must not start. There is no fallback.
 //
 // A new certificate is fetched at notAfter − 7 days (hourly after that while
 // qits-certificates still has no newer one), and when HandleEvent hears that
@@ -138,8 +143,13 @@ type Options struct {
 	// ServedHosts are the names the service serves; QITS_SERVED_HOSTS when nil.
 	ServedHosts []string
 	// CertFile and KeyFile are the deployer's PEM files, read once at New;
-	// QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE when empty.
+	// QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE when empty. When either is
+	// named, both must load, or New fails.
 	CertFile, KeyFile string
+	// StartWithoutFiles lets New start with a placeholder (Ready false) when
+	// no file is named, for a service the deployer hands no files that
+	// fetches its certificate. Without it, New fails when no file is named.
+	StartWithoutFiles bool
 	// AllowedHosts are further origins that may get the bearer. The default
 	// URL's origin and https under qits.$QITS_DOMAIN always may.
 	AllowedHosts []string
@@ -171,8 +181,10 @@ type held struct {
 	temporary bool
 }
 
-// New returns a Holder that holds the deployer's certificate, or a
-// placeholder. It fetches nothing yet: Run does.
+// New returns a Holder that holds the deployer's certificate, or the
+// placeholder when no file is named and Options.StartWithoutFiles is set. It
+// fails when the files are named and do not load: the service must not
+// start. It fetches nothing yet: Run does.
 func New(opts Options) (*Holder, error) {
 	u := opts.URL
 	if u == "" {
@@ -202,21 +214,28 @@ func New(opts Options) (*Holder, error) {
 	if keyFile == "" {
 		keyFile = strings.TrimSpace(os.Getenv(EnvKeyFile))
 	}
-	if certFile != "" && keyFile != "" {
-		got, err := fromFiles(certFile, keyFile, strings.TrimSpace(os.Getenv(EnvSerial)))
-		if err != nil {
-			h.log().Warn("the deployer's certificate files do not load; starting with a placeholder", "error", err)
-		} else {
-			h.held.Store(got)
-			h.log().Info("public certificate taken from the deployment", "serial", got.serial, "notAfter", got.notAfter)
+	switch {
+	case certFile == "" && keyFile == "":
+		if !opts.StartWithoutFiles {
+			return nil, fmt.Errorf("tlscert: neither %s nor %s is set, and Options.StartWithoutFiles is not: there is no certificate to serve", EnvCertFile, EnvKeyFile)
 		}
-	}
-	if h.held.Load() == nil {
 		p, err := placeholder(h.served, h.now())
 		if err != nil {
 			return nil, err
 		}
 		h.held.Store(p)
+		h.log().Info("no certificate files are named; serving a placeholder until the first fetch")
+	case certFile == "":
+		return nil, fmt.Errorf("tlscert: %s is set (%s), but %s is not; refusing to start with half a certificate pair", EnvKeyFile, keyFile, EnvCertFile)
+	case keyFile == "":
+		return nil, fmt.Errorf("tlscert: %s is set (%s), but %s is not; refusing to start with half a certificate pair", EnvCertFile, certFile, EnvKeyFile)
+	default:
+		got, err := fromFiles(certFile, keyFile, strings.TrimSpace(os.Getenv(EnvSerial)), h.now())
+		if err != nil {
+			return nil, err
+		}
+		h.held.Store(got)
+		h.log().Info("public certificate taken from the deployment", "serial", got.serial, "notAfter", got.notAfter)
 	}
 	return h, nil
 }
@@ -529,33 +548,44 @@ func build(chain, key []byte, serial string) (*held, error) {
 	return &held{cert: &pair, serial: own, names: names, notAfter: leaf.NotAfter, real: true, temporary: temporary}, nil
 }
 
-// fromFiles builds a held certificate from the deployer's PEM files.
-func fromFiles(certFile, keyFile, serial string) (*held, error) {
+// fromFiles builds a held certificate from the deployer's PEM files. Its
+// errors name the variables and the paths, never the content.
+func fromFiles(certFile, keyFile, serial string, now time.Time) (*held, error) {
 	chain, err := readCapped(certFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tlscert: %s names %s, which %s; refusing to start", EnvCertFile, certFile, err)
 	}
 	key, err := readCapped(keyFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tlscert: %s names %s, which %s; refusing to start", EnvKeyFile, keyFile, err)
 	}
-	return build(chain, key, serial)
+	got, err := build(chain, key, serial)
+	if err == nil {
+		if leaf := got.cert.Leaf; now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+			err = fmt.Errorf("it is not valid now (%s to %s)", leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tlscert: %s (%s) and %s (%s) are not a usable certificate pair: %w; refusing to start",
+			EnvCertFile, certFile, EnvKeyFile, keyFile, err)
+	}
+	return got, nil
 }
 
-// readCapped reads a file of at most maxFile bytes. Its error names the
-// path only, never the content.
+// readCapped reads a file of at most maxFile bytes. Its error says what is
+// wrong, without the path or the content.
 func readCapped(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("tlscert: %s cannot be read", path)
+		return nil, errors.New("cannot be read")
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
 	if err != nil {
-		return nil, fmt.Errorf("tlscert: %s cannot be read", path)
+		return nil, errors.New("cannot be read")
 	}
 	if len(b) > maxFile {
-		return nil, fmt.Errorf("tlscert: %s is longer than %d bytes", path, maxFile)
+		return nil, fmt.Errorf("is longer than %d bytes", maxFile)
 	}
 	return b, nil
 }

@@ -112,7 +112,7 @@ func (f *fakeCertificates) holder(t *testing.T, served ...string) *Holder {
 	if served == nil {
 		served = []string{}
 	}
-	h, err := New(Options{
+	h, err := New(Options{StartWithoutFiles: true,
 		URL: f.srv.URL + "/certificates/api/public-certificate", Tokens: token{}, Anchors: pool{p},
 		ServedHosts: served, AllowedHosts: []string{f.srv.URL},
 	})
@@ -212,15 +212,6 @@ func TestTheDeployersCertificateIsServedFirst(t *testing.T) {
 	}
 }
 
-func TestABrokenInjectedCertificateFallsBackToThePlaceholder(t *testing.T) {
-	c := issue(t, 1, time.Now().Add(time.Hour), "x.qits.example.test")
-	handOver(t, c.chainPEM, "garbage", "")
-	h := newFake(t).holder(t)
-	if h.Ready() {
-		t.Fatal("ready with a broken pair")
-	}
-}
-
 func TestAReloadNeedsNoRestart(t *testing.T) {
 	clearEnv(t)
 	f := newFake(t)
@@ -289,6 +280,8 @@ func TestAnExpiringEventForTheHeldSerialReloads(t *testing.T) {
 	h := f.holder(t, "ci.qits.example.test")
 	run(t, h)
 	eventually(t, "first", func() bool { return h.Serial() == "1" })
+	// Run acknowledges the swap with one more fetch; let it land first.
+	eventually(t, "acknowledged", func() bool { return f.calls.Load() >= 2 })
 	f.set(issue(t, 2, time.Now().Add(90*24*time.Hour), "*.qits.example.test"))
 	before := f.calls.Load()
 	// Another holder's serial, or no newer serial: nothing to do.
@@ -331,7 +324,7 @@ func TestAServerOutsideTheAnchorsIsRefused(t *testing.T) {
 	clearEnv(t)
 	f := newFake(t)
 	f.set(issue(t, 1, time.Now().Add(60*24*time.Hour), "*.qits.example.test"))
-	h, _ := New(Options{URL: f.srv.URL + "/certificates/api/public-certificate", Tokens: token{},
+	h, _ := New(Options{StartWithoutFiles: true, URL: f.srv.URL + "/certificates/api/public-certificate", Tokens: token{},
 		Anchors: pool{x509.NewCertPool()}, AllowedHosts: []string{f.srv.URL}, ServedHosts: []string{}})
 	if err := h.Fetch(context.Background()); err == nil {
 		t.Fatal("fetched from a server the anchors do not vouch for")
@@ -341,14 +334,14 @@ func TestAServerOutsideTheAnchorsIsRefused(t *testing.T) {
 func TestTheBearerGoesOnlyToThePlatform(t *testing.T) {
 	clearEnv(t)
 	f := newFake(t)
-	h, _ := New(Options{URL: f.srv.URL + "/certificates/api/public-certificate", Tokens: token{}, ServedHosts: []string{}})
+	h, _ := New(Options{StartWithoutFiles: true, URL: f.srv.URL + "/certificates/api/public-certificate", Tokens: token{}, ServedHosts: []string{}})
 	if err := h.Fetch(context.Background()); err == nil || !strings.Contains(err.Error(), "not a platform host") {
 		t.Fatalf("err = %v", err)
 	}
 	if f.calls.Load() != 0 {
 		t.Fatal("the bearer was sent")
 	}
-	if _, err := New(Options{URL: "http://dev-qits-certificates:8080/x", Tokens: token{}}); err == nil {
+	if _, err := New(Options{StartWithoutFiles: true, URL: "http://dev-qits-certificates:8080/x", Tokens: token{}}); err == nil {
 		t.Fatal("plain http accepted")
 	}
 }
