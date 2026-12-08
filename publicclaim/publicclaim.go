@@ -132,10 +132,11 @@ func Serve(ctx context.Context, opts Options) error {
 }
 
 type claimer struct {
-	opts Options
-	addr string
-	log  *slog.Logger
-	wg   sync.WaitGroup
+	opts     Options
+	instance string
+	addr     string
+	log      *slog.Logger
+	wg       sync.WaitGroup
 }
 
 func newClaimer(opts Options) (*claimer, error) {
@@ -177,7 +178,8 @@ func newClaimer(opts Options) (*claimer, error) {
 		log = slog.Default()
 	}
 	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
-	return &claimer{opts: opts, addr: opts.Address, log: log}, nil
+	instance, _ := os.Hostname()
+	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -241,8 +243,11 @@ type Message struct {
 	Service  string   `json:"service,omitempty"`
 	Version  string   `json:"version,omitempty"`
 	Task     string   `json:"task,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
-	Prefix   string   `json:"prefix,omitempty"`
+	// Instance names this task (its host name), so qits-public tells a
+	// hand-over between tasks from a second session of one task.
+	Instance string `json:"instance,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Prefix   string `json:"prefix,omitempty"`
 }
 
 // RefusedError is a refused claim.
@@ -320,7 +325,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			replies <- m
 		}
 	}()
-	if err := ctl.send(Message{Op: "claim", Prefixes: c.opts.Prefixes, Service: c.opts.Service, Version: c.opts.Version}); err != nil {
+	if err := ctl.send(Message{Op: "claim", Prefixes: c.opts.Prefixes, Service: c.opts.Service, Version: c.opts.Version, Instance: c.instance}); err != nil {
 		// yamux reports a session that shuts down while the write waits for
 		// its confirmation as ErrSessionShutdown even when the claim was
 		// written; either way the session ended before an answer (qits-3444).

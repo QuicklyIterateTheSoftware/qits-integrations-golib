@@ -173,6 +173,9 @@ func (f *fakePublic) handle(tc *tls.Conn) {
 		switch m.Op {
 		case "claim":
 			f.claims.Add(1)
+			if host, _ := os.Hostname(); m.Instance != host {
+				f.t.Errorf("the claim names instance %q, not the host name %q", m.Instance, host)
+			}
 			if f.draining.Load() {
 				write(control, Message{Op: "refused", Reason: Draining})
 				continue

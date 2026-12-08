@@ -310,6 +310,10 @@ the service, and qits-public shares no network with it.
   bearer. Then yamux with the service as the client. The first stream is the
   JSON-lines control stream (`claim`, `release`; `claimed`, `refused`,
   `goaway`); every stream qits-public opens is one request for `Handler`.
+- The claim carries `instance`, the task's host name, so qits-public logs a
+  hand-over between tasks apart from a second session of one task. qits-public
+  accepts only a certificate shaped like a workload certificate (at most
+  24 h 10 min, signed by an anchor itself), so use `trust.Workload`.
 - One session at a time. On `goaway` (the qits-public task stops) a new
   session is dialled at once, and the routing mesh sends it to the task that
   replaces it; the old session serves until qits-public ends it. A lost
