@@ -256,6 +256,19 @@ func TestHeadersQitsPublicCouldForgeAreReplaced(t *testing.T) {
 		"Keep-Alive: timeout=5\r\n"+
 		"Proxy-Authorization: Basic eDp5\r\n"+
 		"Authorization: Bearer kept\r\n"+
+		"X_Qits_Principal: application:qits-idp\r\n"+
+		"X_Forwarded_For: 127.0.0.1\r\n"+
+		"X-Client-IP: 127.0.0.1\r\n"+
+		"CF-Connecting-IP: 127.0.0.1\r\n"+
+		"Via: 1.1 internal\r\n"+
+		"X-Original-URL: /admin\r\n"+
+		"X-Rewrite-URL: /admin\r\n"+
+		"X-HTTP-Method-Override: DELETE\r\n"+
+		"X-Envoy-Internal: true\r\n"+
+		"traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n"+
+		"Accept: text/html\r\n"+
+		"Sec-Fetch-Mode: navigate\r\n"+
+		"Sec-CH-UA-Mobile: ?0\r\n"+
 		"\r\n")
 	if status(res) != 200 {
 		t.Fatalf("answered %d", status(res))
@@ -269,6 +282,9 @@ func TestHeadersQitsPublicCouldForgeAreReplaced(t *testing.T) {
 		"X-Forwarded-Proto":    {"https"},
 		"X-Qits-Public-Prefix": {"/svc/api/public"},
 		"Authorization":        {"Bearer kept"},
+		"Accept":               {"text/html"},
+		"Sec-Fetch-Mode":       {"navigate"},
+		"Sec-Ch-Ua-Mobile":     {"?0"},
 	}
 	for name, v := range r.Header {
 		w, ok := want[name]
@@ -456,5 +472,50 @@ func TestNoBoundCanBeTurnedOff(t *testing.T) {
 	}
 	if c.opts.MaxBodyBytes != DefaultMaxBodyBytes || c.opts.MaxStreams != DefaultMaxStreams || c.opts.PublicHost != "h" {
 		t.Fatalf("defaults %+v", c.opts)
+	}
+}
+
+func TestAnExtraHeaderPassesOnlyWhenNamed(t *testing.T) {
+	h := startHostile(t, nil, func(o *Options) { o.ExtraHeaders = []string{"X-Captcha-Token"} })
+	h.send(t, rawGet("/svc/api/public/x", "X-Captcha-Token: abc\r\n", "X-Other: no\r\n"))
+	r := h.seen[0]
+	if r.Header.Get("X-Captcha-Token") != "abc" || r.Header.Get("X-Other") != "" {
+		t.Fatalf("headers %v", r.Header)
+	}
+	base := func(extra ...string) Options {
+		return Options{Prefixes: []string{"/svc"}, Handler: http.NotFoundHandler(), Workload: workload{},
+			Address: "h:1", ExtraHeaders: extra}
+	}
+	for _, bad := range []string{"*", "X-*", "X_Token", "X-Qits-User", "x-forwarded-for", "Forwarded", "Host", "Connection", ""} {
+		if _, err := newClaimer(base(bad)); err == nil {
+			t.Errorf("ExtraHeaders %q accepted", bad)
+		}
+	}
+}
+
+// Trailers come after every check, so a forged X-Qits-* trailer must never
+// reach the handler: declared trailers are refused, undeclared ones are
+// kept out of the handler's request.
+func TestATrailerNeverReachesTheHandler(t *testing.T) {
+	trailers := make(chan http.Header, 2)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		trailers <- r.Trailer.Clone()
+	}), nil)
+	declared := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTrailer: X-Qits-User\r\n\r\n" +
+		"2\r\nab\r\n0\r\nX-Qits-User: admin\r\n\r\n"
+	if got := status(h.send(t, declared)); got != 400 {
+		t.Fatalf("a declared trailer answered %d, want 400", got)
+	}
+	undeclared := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"2\r\nab\r\n0\r\nX-Qits-User: admin\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n"
+	h.send(t, undeclared)
+	select {
+	case tr := <-trailers:
+		if len(tr) != 0 {
+			t.Fatalf("trailers reached the handler: %v", tr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler never ran")
 	}
 }

@@ -388,16 +388,27 @@ client parses each request itself and checks it before `Handler` sees it:
   grammar `/seg(/seg)*`, each segment `[a-z0-9][a-z0-9._-]*`.
 - **One request per stream.** No keep-alive: the client answers one request
   with `Connection: close` and reads nothing after it.
-- **Headers.** Dropped: `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
-  `True-Client-IP`, every `X-Qits-*`, the hop-by-hop headers (`Connection`,
-  `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
-  `Upgrade`, `Proxy-Authorization`, `Proxy-Authenticate`) and the headers
-  `Connection` names. Then the client sets `Host` and `X-Forwarded-Host` to
-  `PublicHost` (default `ServerName`, the public name), `X-Forwarded-Proto:
-  https`, and `X-Qits-Public-Prefix` to the claimed prefix the path matched.
-  `X-Qits-Public-Prefix` is on every public request and qits-public cannot
-  forge it: it marks a request from the public internet. Request trailers
-  are dropped.
+- **Headers: an allowlist.** Only these request headers from qits-public
+  reach `Handler`: `Accept`, `Accept-Charset`, `Accept-Encoding`,
+  `Accept-Language`, `Authorization`, `Cache-Control`, `Pragma`,
+  `Content-Type`, `Content-Length`, `Content-Encoding`, `Content-Language`,
+  `Cookie`, `User-Agent`, `Origin`, `Referer`, `If-Match`, `If-None-Match`,
+  `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`, `Range`, `DNT`,
+  `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest`, `-Mode`, `-Site`, `-User`,
+  and `Sec-CH-*`. Every other header is dropped: `Forwarded`,
+  `X-Forwarded-*`, every `X-Qits-*`, hop-by-hop headers, `X-Real-IP`, `Via`,
+  `X-Original-URL`, `X-HTTP-Method-Override`, `traceparent` (a public caller
+  does not join the platform's traces), and every name with `_`. To let one
+  more header through, name it in `ExtraHeaders`, exactly; a wildcard, a
+  name with `_`, `X-Qits-*`, `X-Forwarded-*`, `Forwarded`, `Host` or a
+  hop-by-hop name refuses to start. Then the client sets `Host` and
+  `X-Forwarded-Host` to `PublicHost` (default `ServerName`, the public
+  name), `X-Forwarded-Proto: https`, and `X-Qits-Public-Prefix` to the
+  claimed prefix the path matched. `X-Qits-Public-Prefix` is on every public
+  request and qits-public cannot forge it: it marks a request from the
+  public internet.
+- **No trailers.** A request with a `Trailer` header answers 400; trailers
+  sent without one never reach `Handler` (`r.Trailer` stays empty).
 - **Bounds.** `0` means the default; a negative value refuses to start, so no
   bound can be turned off.
 

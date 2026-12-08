@@ -45,16 +45,58 @@ const PrefixHeader = "X-Qits-Public-Prefix"
 // prefixGrammar is qits-public's prefix grammar (its routing package).
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 
-// hopByHop are the headers of one connection (RFC 9110 7.6.1), plus
-// Proxy-Connection.
+// allowed are the end-to-end request headers that reach Handler, by lower
+// case name; every other header qits-public sends is dropped (an
+// allowlist: X-Real-IP, Via, X-Original-URL, X-HTTP-Method-Override and
+// names nobody thought of yet never pass). traceparent and tracestate are
+// dropped too: a public caller does not join the platform's traces.
+var allowed = map[string]bool{
+	"accept": true, "accept-charset": true, "accept-encoding": true, "accept-language": true,
+	"authorization": true, "cache-control": true, "pragma": true,
+	"content-type": true, "content-length": true, "content-encoding": true, "content-language": true,
+	"cookie": true, "user-agent": true, "origin": true, "referer": true,
+	"if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
+	"if-range": true, "range": true, "dnt": true, "upgrade-insecure-requests": true,
+	"sec-fetch-dest": true, "sec-fetch-mode": true, "sec-fetch-site": true, "sec-fetch-user": true,
+}
+
+// allowedPrefix covers the client hints (Sec-CH-UA, Sec-CH-UA-Mobile, ...).
+const allowedPrefix = "sec-ch-"
+
+// headerAllowed tells whether a header name from qits-public reaches
+// Handler. A name with '_' never does: some frameworks read '_' as '-'.
+func headerAllowed(name string, extra map[string]bool) bool {
+	lower := strings.ToLower(name)
+	if strings.ContainsRune(lower, '_') {
+		return false
+	}
+	return allowed[lower] || extra[lower] || strings.HasPrefix(lower, allowedPrefix)
+}
+
+// checkExtraHeaders validates Options.ExtraHeaders: exact names, never a
+// wildcard, '_', X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop
+// header.
+func checkExtraHeaders(names []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, n := range names {
+		lower := strings.ToLower(strings.TrimSpace(n))
+		bad := lower == "" || strings.ContainsAny(lower, "*_ :") ||
+			strings.HasPrefix(lower, "x-qits-") || strings.HasPrefix(lower, "x-forwarded-") ||
+			lower == "forwarded" || lower == "host" || hopByHop[lower]
+		if bad {
+			return nil, fmt.Errorf("publicclaim: ExtraHeaders may not name %q", n)
+		}
+		out[lower] = true
+	}
+	return out, nil
+}
+
+// hopByHop are the headers of one connection (RFC 9110 7.6.1).
 var hopByHop = map[string]bool{
 	"connection": true, "keep-alive": true, "proxy-connection": true, "te": true,
 	"trailer": true, "transfer-encoding": true, "upgrade": true,
 	"proxy-authorization": true, "proxy-authenticate": true,
 }
-
-// spoofable are headers some software reads as the caller's address.
-var spoofable = map[string]bool{"forwarded": true, "x-real-ip": true, "true-client-ip": true}
 
 // guard checks one request from qits-public before Handler sees it: only a
 // canonical path inside a claimed prefix, no CONNECT, no upgrade, no
@@ -64,6 +106,7 @@ type guard struct {
 	publicHost string
 	maxBody    int64
 	bodyWait   time.Duration
+	extra      map[string]bool
 	next       http.Handler
 }
 
@@ -79,6 +122,12 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Upgrade") != "" || headerHasToken(r.Header, "Connection", "upgrade") {
 		http.Error(w, "400 no upgrade on a public request", http.StatusBadRequest)
+		return
+	}
+	// Trailers arrive after the checks, so a request that declares them is
+	// refused.
+	if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 {
+		http.Error(w, "400 no trailers on a public request", http.StatusBadRequest)
 		return
 	}
 	raw, _, _ := strings.Cut(r.RequestURI, "?")
@@ -101,16 +150,25 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "500 no read deadline", http.StatusInternalServerError)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, g.maxBody)
+	// Handler gets a copy with its own header and no trailer map. net/http
+	// writes chunked trailers it still finds at EOF into the original
+	// request only, so they never reach Handler.
+	out := r.WithContext(r.Context())
 	r.Trailer = nil
-
-	scrub(r.Header)
-	r.Host = g.publicHost
-	r.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
-	r.Header.Set("X-Forwarded-Proto", "https")
-	r.Header.Set("X-Forwarded-Host", g.publicHost)
-	r.Header.Set(PrefixHeader, prefix)
-	g.next.ServeHTTP(w, r)
+	out.Trailer = nil
+	out.Body = http.MaxBytesReader(w, r.Body, g.maxBody)
+	out.Header = http.Header{}
+	for name, v := range r.Header {
+		if headerAllowed(name, g.extra) {
+			out.Header[name] = v
+		}
+	}
+	out.Host = g.publicHost
+	out.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
+	out.Header.Set("X-Forwarded-Proto", "https")
+	out.Header.Set("X-Forwarded-Host", g.publicHost)
+	out.Header.Set(PrefixHeader, prefix)
+	g.next.ServeHTTP(w, out)
 }
 
 // match is the longest claimed prefix that covers p on a segment boundary,
@@ -150,27 +208,6 @@ func canonicalPath(raw string) (string, bool) {
 		return "", false
 	}
 	return p, true
-}
-
-// scrub drops the headers qits-public could use to look internal or
-// authenticated: forwarding headers, every X-Qits-* (the client sets
-// X-Qits-Public-Prefix itself), hop-by-hop headers and the headers the
-// Connection header names.
-func scrub(h http.Header) {
-	for _, v := range h.Values("Connection") {
-		for _, tok := range strings.Split(v, ",") {
-			if tok = strings.TrimSpace(tok); tok != "" {
-				h.Del(tok)
-			}
-		}
-	}
-	for name := range h {
-		lower := strings.ToLower(name)
-		if hopByHop[lower] || spoofable[lower] ||
-			strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") {
-			delete(h, name)
-		}
-	}
 }
 
 func headerHasToken(h http.Header, name, token string) bool {

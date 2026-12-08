@@ -126,6 +126,10 @@ type Options struct {
 	IdleTimeout      time.Duration
 	MaxStreams       int
 	StreamsPerSecond int
+	// ExtraHeaders names request headers, exactly, that reach Handler on
+	// top of the allowlist (guard.go). Never a wildcard, a name with '_',
+	// X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop header.
+	ExtraHeaders []string
 }
 
 // DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
@@ -154,6 +158,7 @@ type claimer struct {
 	instance string
 	addr     string
 	log      *slog.Logger
+	extra    map[string]bool
 	wg       sync.WaitGroup
 }
 
@@ -188,6 +193,10 @@ func newClaimer(opts Options) (*claimer, error) {
 	if err := opts.limits(); err != nil {
 		return nil, err
 	}
+	extra, err := checkExtraHeaders(opts.ExtraHeaders)
+	if err != nil {
+		return nil, err
+	}
 	if opts.ReleaseGrace <= 0 {
 		opts.ReleaseGrace = DefaultReleaseGrace
 	}
@@ -200,7 +209,7 @@ func newClaimer(opts Options) (*claimer, error) {
 	}
 	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
 	instance, _ := os.Hostname()
-	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log}, nil
+	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -426,7 +435,8 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 func (c *claimer) server(log *slog.Logger) *http.Server {
 	srv := &http.Server{
 		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
-			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, next: c.opts.Handler},
+			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, extra: c.extra,
+			next: c.opts.Handler},
 		ReadHeaderTimeout: c.opts.HeaderTimeout,
 		IdleTimeout:       c.opts.IdleTimeout,
 		MaxHeaderBytes:    c.opts.MaxHeaderBytes,
