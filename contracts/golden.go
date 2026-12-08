@@ -414,7 +414,9 @@ func equalParams(a, b map[string]string) bool {
 	return true
 }
 
-// expandJSON replaces every string that is exactly "{param}" with the param.
+// expandJSON replaces every string that is exactly "{param}" with the param:
+// a value, and a member name too, as the Java recorders write a body keyed by
+// a param (a map keyed by qualified id).
 func expandJSON(v any, params map[string]string) any {
 	switch t := v.(type) {
 	case string:
@@ -433,7 +435,8 @@ func expandJSON(v any, params map[string]string) any {
 	case *object:
 		out := newObject()
 		for _, k := range t.keys {
-			out.set(k, expandJSON(t.vals[k], params))
+			name, _ := expandJSON(k, params).(string)
+			out.set(name, expandJSON(t.vals[k], params))
 		}
 		return out
 	}

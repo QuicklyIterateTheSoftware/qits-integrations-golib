@@ -330,3 +330,17 @@ func TestAnInteractionNamingNoOperationFailsWhenOperationsAreSet(t *testing.T) {
 		t.Fatalf("report = %+v", r)
 	}
 }
+
+// A request body keyed by a param ({"{qualifiedId}": {...}}) has the member
+// name expanded, as its values are.
+func TestExpandJSONExpandsMemberNames(t *testing.T) {
+	v, err := parseJSON([]byte(`{"{qualifiedId}":{"below":"{anchor}","plain":"{unknown}"},"{unknown}":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := printJSON(expandJSON(v, map[string]string{"qualifiedId": "contract-ab12-1", "anchor": "contract-ab12-2"}))
+	want, _ := parseJSON([]byte(`{"contract-ab12-1":{"below":"contract-ab12-2","plain":"{unknown}"},"{unknown}":1}`))
+	if got != printJSON(want) {
+		t.Fatalf("expanded:\n%s\nwant:\n%s", got, printJSON(want))
+	}
+}
