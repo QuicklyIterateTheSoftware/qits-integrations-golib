@@ -69,3 +69,45 @@ func TestTheGateTreatsTwoSessionCookiesAsNone(t *testing.T) {
 		t.Errorf("one clean value: %d, want 200", rec.Code)
 	}
 }
+
+// Eleventh review: a request that came through qits-public (its Host, or
+// the X-Forwarded-Host publicclaim sets, is the public host) has no
+// session, whatever cookie it carries and whatever the gate's CookieName.
+// The service need not repeat the name in publicclaim's PlatformCookies.
+func TestAPublicHostRequestHasNoSession(t *testing.T) {
+	idp := newMockIdp(t)
+	for _, name := range []string{"", "sid"} {
+		g := idp.gate()
+		g.CookieName = name
+		cookie := name
+		if cookie == "" {
+			cookie = DefaultSessionCookie
+		}
+		reached := false
+		h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached = true }))
+		for _, public := range []struct{ host, forwarded string }{
+			{"public.qits.example.test", ""},
+			{"PUBLIC.qits.example.test:443", ""},
+			{"svc.internal:8080", "public.qits.example.test"},
+		} {
+			reached = false
+			r := httptest.NewRequest("GET", "https://"+public.host+"/docs/guide", nil)
+			r.Host = public.host
+			if public.forwarded != "" {
+				r.Header.Set("X-Forwarded-Host", public.forwarded)
+			}
+			r.Header.Set("Accept", "text/html")
+			r.Header.Set("Cookie", cookie+"=live-session")
+			rec := do(h, r)
+			if reached || rec.Code == 200 {
+				t.Errorf("CookieName %q, Host %q: the handler was reached (%d)", name, public.host, rec.Code)
+			}
+		}
+		// The same cookie on a platform host is the session.
+		r := httptest.NewRequest("GET", "https://docs.qits.example.test/docs/guide", nil)
+		r.Header.Set("Cookie", cookie+"=live-session")
+		if rec := do(h, r); rec.Code != 200 {
+			t.Errorf("CookieName %q on a platform host: %d, want 200", name, rec.Code)
+		}
+	}
+}
