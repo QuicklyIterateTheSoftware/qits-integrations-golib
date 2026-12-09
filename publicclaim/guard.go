@@ -275,15 +275,16 @@ func (g *gate) done() {
 // closes itself when no byte moved either way for idle.
 type stream struct {
 	net.Conn
-	gate  *gate
+	done  func()
 	idle  time.Duration
 	last  atomic.Int64
 	once  sync.Once
 	timer *time.Timer
 }
 
-func newStream(c net.Conn, g *gate, idle time.Duration) *stream {
-	s := &stream{Conn: c, gate: g, idle: idle}
+// newStream watches c for idleness; done runs once when it closes.
+func newStream(c net.Conn, done func(), idle time.Duration) *stream {
+	s := &stream{Conn: c, done: done, idle: idle}
 	s.last.Store(time.Now().UnixNano())
 	s.timer = time.AfterFunc(idle, s.watch)
 	return s
@@ -319,7 +320,7 @@ func (s *stream) Close() error {
 	err := s.Conn.Close()
 	s.once.Do(func() {
 		s.timer.Stop()
-		s.gate.done()
+		s.done()
 	})
 	return err
 }

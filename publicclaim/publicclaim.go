@@ -575,7 +575,8 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, adm admitter)
 				_ = st.Close()
 				continue
 			}
-			conn := newStream(st, g, idle)
+			id := st.StreamID()
+			conn := newStream(st, func() { adm.Done(id) }, idle)
 			select {
 			case l.streams <- conn:
 			case <-l.done:
@@ -632,15 +633,17 @@ func (r *revokedLog) log(log *slog.Logger, prefixes []string) {
 	r.suppressed = 0
 }
 
-// admitter hands on the gate slot a stream was admitted with (LimitSession).
+// admitter owns the gate slot a stream was admitted with (LimitSession).
 type admitter interface {
 	Handed(id uint32) bool
+	Done(id uint32)
 }
 
 // gateAdmitter takes the slot at accept, for a session without a limiter.
 type gateAdmitter struct{ g *gate }
 
 func (a gateAdmitter) Handed(uint32) bool { return a.g.admit() }
+func (a gateAdmitter) Done(uint32)        { a.g.done() }
 
 // cut shortens text qits-public wrote to 200 bytes for the log.
 func cut(s string) string {
@@ -650,7 +653,7 @@ func cut(s string) string {
 	return s
 }
 
-// maxOpenStreams bounds the streams a session holds open (served, closing,
-// the control stream); past it the session ends. qits-public opens at most
-// 32 per session, so only a hostile one gets there.
-func maxOpenStreams(maxStreams int) int { return 2*maxStreams + 16 }
+// maxOpenStreams bounds the streams a session holds open; a stream past it
+// is reset. It is above what a correct qits-public holds (32 per session,
+// half-closed ones included) for any MaxStreams.
+func maxOpenStreams(maxStreams int) int { return 32 + maxStreams + 16 }

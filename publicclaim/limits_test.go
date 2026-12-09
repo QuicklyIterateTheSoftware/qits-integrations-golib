@@ -170,26 +170,60 @@ func TestAStreamNotAdmittedIsResetAndHoldsNothing(t *testing.T) {
 	}
 }
 
-// Bound 4: a stream past MaxOpen ends the session at once.
-func TestAStreamPastMaxOpenEndsTheSession(t *testing.T) {
+// Bound 5: a stream past MaxOpen is reset like one the gate refuses; the
+// session goes on, and a stream fits again once one ends.
+func TestAStreamPastMaxOpenIsReset(t *testing.T) {
 	lp := newLimiterPipe(t, Limits{MaxOpen: 3})
-	for id := uint32(2); id <= 6; id += 2 {
+	for id := uint32(2); id <= 8; id += 2 {
 		_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id, 0, nil))
 	}
-	if lp.lc.Err() != nil {
-		t.Fatalf("3 streams: %v", lp.lc.Err())
-	}
-	// One ends (RST), so a new one fits.
+	eventually(t, "stream 8 reset", func() bool { return resetsIn([]byte(lp.fromHere.String())) == 1 })
 	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagRST, 2, 0, nil))
-	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, 8, 0, nil))
-	if lp.lc.Err() != nil {
-		t.Fatalf("after one ended: %v", lp.lc.Err())
-	}
 	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, 10, 0, nil))
-	eventually(t, "the session ended", func() bool { return errors.Is(lp.lc.Err(), ErrTooManyStreams) })
+	time.Sleep(50 * time.Millisecond)
+	if lp.lc.Err() != nil || lp.lc.Refused() != 1 {
+		t.Fatalf("err %v, refused %d", lp.lc.Err(), lp.lc.Refused())
+	}
 }
 
-// Bound 4: a frame for a stream not tracked (never opened, or ended) is
+// Bound 5, review note: a correct qits-public at its own maximum (16
+// requests running, 32 streams per session with the rest half-closed)
+// never ends the session, whatever MaxStreams is; streams over the slots
+// are reset.
+func TestACorrectHostAtItsMaximumNeverEndsTheSession(t *testing.T) {
+	for _, maxStreams := range []int{1, 4, 64} {
+		g := newGate(maxStreams, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		lp := newLimiterPipe(t, Limits{MaxOpen: maxOpenStreams(maxStreams), Admit: g.admit, Release: g.done})
+		id := uint32(2)
+		for round := 0; round < 5; round++ {
+			var open []uint32
+			for range 32 {
+				_, _ = lp.host.Write(r5frame(yamuxTypeData, yamuxFlagSYN, id, 3, []byte("GET")))
+				open = append(open, id)
+				id += 2
+			}
+			for _, sid := range open[16:] { // half-closed by the host
+				_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, sid, 0, nil))
+			}
+			for _, sid := range open { // served and closed, both ways
+				if lp.lc.Handed(sid) {
+					_, _ = lp.lc.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, sid, 0, nil))
+					lp.lc.Done(sid)
+				}
+				_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagRST, sid, 0, nil))
+			}
+		}
+		_ = lp.passed()
+		if lp.lc.Err() != nil {
+			t.Fatalf("maxStreams %d: the session ended: %v", maxStreams, lp.lc.Err())
+		}
+		if n := len(g.slots); n != 0 {
+			t.Fatalf("maxStreams %d: %d slots still held", maxStreams, n)
+		}
+	}
+}
+
+// Bound 5: a frame for a stream not tracked (never opened, or ended) is
 // dropped.
 func TestAFrameForAnUntrackedStreamIsDropped(t *testing.T) {
 	lp := newLimiterPipe(t, Limits{})
@@ -202,25 +236,58 @@ func TestAFrameForAnUntrackedStreamIsDropped(t *testing.T) {
 	}
 }
 
-// Bound 2: the slot of a stream admitted but never handed on comes back
-// when the connection closes.
-func TestSlotsOfStreamsNeverHandedOnAreReleased(t *testing.T) {
-	var admitted, released atomic.Int64
-	lp := newLimiterPipe(t, Limits{Admit: func() bool { admitted.Add(1); return true },
-		Release: func() { released.Add(1) }})
-	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, 2, 0, nil))
-	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, 4, 0, nil))
-	_ = lp.passed()
-	if !lp.lc.Handed(2) {
-		t.Fatal("stream 2 was not held")
+// Bound 3, review note: a slot comes back exactly once, whatever happens
+// to its stream: reset before hand-off, served and done, or still held
+// when the connection closes. Repeated far past the cap, every stream is
+// admitted, so no slot leaked.
+func TestEverySlotComesBackExactlyOnce(t *testing.T) {
+	// net.Pipe hands bytes over before the limiter has handled them: wait
+	// until a stream has an entry, or has none.
+	has := func(lc *limited, id uint32) bool {
+		lc.mu.Lock()
+		defer lc.mu.Unlock()
+		return lc.slots[id] != nil
+	}
+	g := newGate(2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var released atomic.Int64
+	lp := newLimiterPipe(t, Limits{Admit: g.admit, Release: func() { released.Add(1); g.done() }})
+	id := uint32(2)
+	for range 20 { // reset before hand-off
+		_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id, 0, nil))
+		_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagRST, id, 0, nil))
+		eventually(t, "the reset handled", func() bool { return !has(lp.lc, id) })
+		if lp.lc.Handed(id) {
+			t.Fatalf("stream %d was handed on after its reset", id)
+		}
+		id += 2
+	}
+	for range 20 { // handed, served, ended both ways
+		_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN|yamuxFlagFIN, id, 0, nil))
+		eventually(t, "the stream admitted", func() bool { return has(lp.lc, id) || lp.lc.Refused() > 0 })
+		if !lp.lc.Handed(id) {
+			t.Fatalf("stream %d was not admitted: a slot leaked", id)
+		}
+		lp.lc.Done(id)
+		lp.lc.Done(id)
+		_, _ = lp.lc.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, id, 0, nil))
+		id += 2
+	}
+	// Two held at the end: one handed, one not.
+	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id, 0, nil))
+	_, _ = lp.host.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id+2, 0, nil))
+	eventually(t, "both admitted", func() bool { return has(lp.lc, id) && has(lp.lc, id+2) })
+	lp.lc.Handed(id)
+	if lp.lc.Refused() != 0 {
+		t.Fatalf("%d streams refused: a slot leaked", lp.lc.Refused())
 	}
 	_ = lp.lc.Close()
-	if admitted.Load() != 2 || released.Load() != 1 || lp.lc.Handed(4) {
-		t.Fatalf("admitted %d released %d", admitted.Load(), released.Load())
+	lp.lc.Done(id)
+	if released.Load() != 42 || len(g.slots) != 0 {
+		t.Fatalf("released %d of 42, %d slots held", released.Load(), len(g.slots))
 	}
 }
 
-// Bound 4, review note: a burst of anonymous requests far over the cap,
+// Bound 5, review note: a burst of anonymous requests far over the cap,
 // through a correct qits-public that reads each answer and closes each
 // stream, never ends the session: only the surplus is refused (reset).
 func TestABurstThroughACorrectHostNeverEndsTheSession(t *testing.T) {
@@ -268,7 +335,7 @@ func TestABurstThroughACorrectHostNeverEndsTheSession(t *testing.T) {
 	}
 }
 
-// Bounds 5 and 6: a host that stops reading and floods SYN frames on fresh
+// Bounds 6 and 7: a host that stops reading and floods SYN frames on fresh
 // ids. Each is reset; at most 256 resets wait for the one flusher, no
 // goroutine starts per frame, and the session ends only on the write
 // deadline.
@@ -321,7 +388,7 @@ func TestAResetFloodFromAHostThatDoesNotReadIsBounded(t *testing.T) {
 	}
 }
 
-// Bound 5, review note: many refused streams at once while the host only
+// Bound 6, review note: many refused streams at once while the host only
 // pauses (less than the write timeout) must not end the session: past the
 // queue, resets are dropped.
 func TestManyResetsAtOnceForAPausedHostKeepTheSession(t *testing.T) {

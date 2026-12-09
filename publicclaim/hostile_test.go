@@ -516,7 +516,14 @@ func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("10 refusals took %v", d)
 	}
+	// The held request ends; qits-public reads its answer and closes the
+	// stream, as it does for every request.
 	close(release)
+	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+	if res, err := http.ReadResponse(bufio.NewReader(st), nil); err != nil || res.StatusCode != 200 {
+		t.Fatalf("the held request: %v %v", res, err)
+	}
+	_ = st.Close()
 	time.Sleep(50 * time.Millisecond)
 	begin := time.Now()
 	if s := status(h.send(t, rawGet("/svc/api/public/x"))); s != 200 {
@@ -882,8 +889,10 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 	}
 }
 
-// A body nobody reads after a 404 still has the body deadline: it frees the
-// stream slot.
+// A body nobody reads after a 404 still has the body deadline: the handler
+// ends, and the slot comes back when the stream ends. A host that keeps
+// writing to the closed stream holds it only until yamux's close timeout
+// resets it.
 func TestABodyAfterA404HasTheBodyDeadline(t *testing.T) {
 	h := startHostile(t, nil, func(o *Options) {
 		o.MaxStreams = 1
@@ -905,9 +914,13 @@ func TestABodyAfterA404HasTheBodyDeadline(t *testing.T) {
 			}
 		}
 	}()
-	eventually(t, "a fresh request served", func() bool {
-		return status(h.send(t, rawGet("/svc/api/public/x"))) == 200
-	})
+	deadline := time.Now().Add(streamCloseTimeout + 3*time.Second)
+	for status(h.send(t, rawGet("/svc/api/public/x"))) != 200 {
+		if time.Now().After(deadline) {
+			t.Fatal("never: a fresh request served")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // A host that reads the answer one byte at a time holds no handler past the

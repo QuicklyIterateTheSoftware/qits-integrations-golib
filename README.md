@@ -438,8 +438,11 @@ client parses each request itself and checks it before `Handler` sees it:
   session: an anonymous client can make qits-public send any request, and
   must not cut the other users of the service.
   - *Admission:* a stream qits-public opens is admitted only with a free
-    slot of `MaxStreams`. Otherwise it is reset at once: its frames never
-    reach yamux, so it holds no bytes and starts no goroutine.
+    slot of `MaxStreams`, and while fewer than `MaxStreams + 48` streams
+    are open. Otherwise it is reset at once: its frames never reach yamux,
+    so it holds no bytes and starts no goroutine. The slot comes back
+    exactly once, when the stream has ended both ways and the handler is
+    done, or when the session closes.
   - *Own allowance:* each admitted stream and the control stream hold at
     most their window of 256 KiB (yamux's fixed window).
   - *Resets:* at most 256 wait to be written, one per stream; past that a
@@ -447,8 +450,7 @@ client parses each request itself and checks it before `Handler` sees it:
     through a correct qits-public never ends the session.
   - *Per session, only qits-public itself can cause these:* more than 5
     ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
-    goroutine per ping); more than `2 × MaxStreams + 16` streams open at
-    once (qits-public opens at most 32 per session); a write to qits-public
+    goroutine per ping); a write to qits-public
     that makes no progress for `WriteTimeout` (the proof that qits-public
     does not read).
   qits-public can wrap its own connections with `LimitSession`. When a

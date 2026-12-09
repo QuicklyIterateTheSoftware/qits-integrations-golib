@@ -6,20 +6,26 @@ package publicclaim
 //  1. Ping requests: PingBurst at once, PingsPerSecond after. Past it the
 //     session ends. Only qits-public itself sends pings.
 //  2. A stream qits-public opens is admitted only when Admit says so (a
-//     free slot under MaxStreams of the client). Otherwise it is reset at
-//     once: its frames never reach yamux, so it holds no bytes and starts
-//     no goroutine, and qits-public gets one RST. Anonymous clients reach
-//     this; qits-public answers that one request with 502.
-//  3. An admitted stream, and a stream this side opens (the control
+//     free slot under MaxStreams of the client) and fewer than MaxOpen
+//     streams are open. Otherwise it is reset at once: its frames never
+//     reach yamux, so it holds no bytes and starts no goroutine, and
+//     qits-public gets one RST. Anonymous clients reach this; qits-public
+//     answers that one request with 502.
+//  3. The slot belongs to the stream's entry: it is given back exactly
+//     once, when the entry ends (RST either way, or FIN both ways) and the
+//     server is done with the stream (Done), or when the connection closes.
+//  4. An admitted stream, and a stream this side opens (the control
 //     stream), hold at most yamux's window, 256 KiB. yamux ends the session
 //     if qits-public sends past it; only qits-public can.
-//  4. Open streams: at most MaxOpen tracked at once (admitted, closing, the
-//     control stream). A stream past it ends the session at once.
-//     qits-public opens at most 32 per session, so only a hostile one gets
-//     there. A frame for a stream not tracked is dropped.
-//  5. Resets waiting to be written: one per stream, at most 256; past
+//  5. Open streams: an entry exists only for a stream with a slot (or one
+//     this side opened), so at most MaxStreams + 1 per session; MaxOpen
+//     caps it as well where Admit admits all. qits-public itself runs at
+//     most 16 requests and holds at most 32 streams per session, half-closed
+//     ones included; no count of streams ends the session. A frame for a
+//     stream with no entry is dropped.
+//  6. Resets waiting to be written: one per stream, at most 256; past
 //     that a reset is dropped (the stream ends on its own timeout).
-//  6. Writes: one with no progress for WriteTimeout ends the session, the
+//  7. Writes: one with no progress for WriteTimeout ends the session, the
 //     proof that qits-public does not read. Nothing else ends it for a slow
 //     reader.
 
@@ -47,9 +53,6 @@ const (
 var (
 	// ErrPingFlood ends a connection whose peer sent pings faster than allowed.
 	ErrPingFlood = errors.New("publicclaim: the peer sent pings faster than allowed")
-	// ErrTooManyStreams ends a connection whose peer holds more streams
-	// open than MaxOpen.
-	ErrTooManyStreams = errors.New("publicclaim: the peer holds more streams open than allowed")
 	// ErrPeerNotReading ends a connection on which a write made no progress
 	// for the write timeout: the proof that the peer does not read.
 	ErrPeerNotReading = errors.New("publicclaim: a write to the peer made no progress for the write timeout")
@@ -63,7 +66,7 @@ const maxWaitingResets = 256
 const (
 	DefaultPingsPerSecond = 5
 	DefaultPingBurst      = 20
-	DefaultMaxOpen        = 2*DefaultMaxStreams + 16
+	DefaultMaxOpen        = 32 + DefaultMaxStreams + 16
 )
 
 // Limits bound what the peer of a yamux session can make this side hold.
@@ -71,15 +74,14 @@ const (
 type Limits struct {
 	// PingsPerSecond and PingBurst bound ping requests.
 	PingsPerSecond, PingBurst int
-	// MaxOpen bounds the streams open at once; past it the session ends.
+	// MaxOpen bounds the streams open at once; a stream past it is reset.
 	MaxOpen int
 	// WriteTimeout bounds each write to the peer; a write with no progress
 	// for this long ends the session. Default: DefaultWriteTimeout.
 	WriteTimeout time.Duration
 	// Admit is asked once for each stream the peer opens; false resets the
-	// stream at once. Release gives back the slot of a stream admitted but
-	// never handed on (see Handed) when the connection closes. Nil admits
-	// every stream.
+	// stream at once. Release gives a slot back, exactly once per admitted
+	// stream (see bound 3). Nil admits every stream.
 	Admit   func() bool
 	Release func()
 }
@@ -111,16 +113,18 @@ func newLimited(c net.Conn, l Limits) *limited {
 		l.Release = func() {}
 	}
 	p := &limited{Conn: c, l: l, tokens: float64(l.PingBurst), last: time.Now(),
-		streams: map[uint32]*tracked{}, held: map[uint32]bool{}, raw: make([]byte, 32<<10),
+		streams: map[uint32]*tracked{}, slots: map[uint32]*tracked{}, raw: make([]byte, 32<<10),
 		waiting: map[uint32]bool{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go p.flusher()
 	return p
 }
 
 // tracked is one open stream: it ends on a reset either way, or FIN both
-// ways.
+// ways. slot: it holds a slot of Admit; handed: the server took it; done:
+// the server is done with it.
 type tracked struct {
-	finIn, finOut bool
+	finIn, finOut, ended bool
+	slot, handed, done   bool
 }
 
 // frames follows frame boundaries over one direction of the byte stream.
@@ -145,7 +149,7 @@ type limited struct {
 	tokens  float64
 	last    time.Time
 	streams map[uint32]*tracked
-	held    map[uint32]bool // admitted, not yet handed on: their slots
+	slots   map[uint32]*tracked // entries holding a slot, ended or not
 	err     error
 	resets  []uint32        // resets for the peer, written at the next frame boundary
 	waiting map[uint32]bool // the ids in resets: one reset per stream
@@ -247,17 +251,14 @@ func (p *limited) received(typ byte, flags uint16, id uint32) (bool, error) {
 		if flags&yamuxFlagSYN == 0 || flags&yamuxFlagRST != 0 {
 			return false, nil // refused, ended or never opened
 		}
-		if len(p.streams) >= p.l.MaxOpen {
-			return false, ErrTooManyStreams
-		}
-		if !p.l.Admit() {
+		if p.slots[id] != nil || len(p.streams) >= p.l.MaxOpen || !p.l.Admit() {
 			p.refused++
 			p.queueReset(id)
 			return false, nil
 		}
-		t = &tracked{}
+		t = &tracked{slot: true}
 		p.streams[id] = t
-		p.held[id] = true
+		p.slots[id] = t
 	}
 	p.flags(id, t, flags, true)
 	return true, nil
@@ -274,19 +275,43 @@ func (p *limited) flags(id uint32, t *tracked, flags uint16, in bool) {
 	}
 	if flags&yamuxFlagRST != 0 || (t.finIn && t.finOut) {
 		delete(p.streams, id)
+		t.ended = true
+		p.release(id, t)
 	}
 }
 
-// Handed reports that the stream was handed on: its slot now belongs to
-// whoever took it. False: the connection closed and released the slot.
+// release gives the slot back once the entry ended and the server, if it
+// took the stream, is done with it; mu is held.
+func (p *limited) release(id uint32, t *tracked) {
+	if t.slot && t.ended && (!t.handed || t.done) {
+		t.slot = false
+		delete(p.slots, id)
+		p.l.Release()
+	}
+}
+
+// Handed reports that the server takes the stream; false: its slot is
+// gone already (the stream ended before, or the connection closed), so
+// the stream is not served.
 func (p *limited) Handed(id uint32) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.held[id] {
+	t := p.slots[id]
+	if t == nil || t.handed {
 		return false
 	}
-	delete(p.held, id)
+	t.handed = true
 	return true
+}
+
+// Done reports that the server is done with a stream it took.
+func (p *limited) Done(id uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t := p.slots[id]; t != nil && t.handed && !t.done {
+		t.done = true
+		p.release(id, t)
+	}
 }
 
 func (p *limited) Write(b []byte) (int, error) {
@@ -355,14 +380,17 @@ func (p *limited) flusher() {
 	}
 }
 
-// Close closes the connection, ends the flusher and releases the slots of
-// streams admitted but never handed on.
+// Close closes the connection, ends the flusher and gives back every slot
+// still held.
 func (p *limited) Close() error {
 	p.closing.Do(func() {
 		close(p.done)
 		p.mu.Lock()
-		n := len(p.held)
-		clear(p.held)
+		n := len(p.slots)
+		for _, t := range p.slots {
+			t.slot = false
+		}
+		clear(p.slots)
 		p.mu.Unlock()
 		for range n {
 			p.l.Release()
