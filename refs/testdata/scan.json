@@ -1,0 +1,61 @@
+[
+  {"text": "", "refs": []},
+  {"text": "no references here", "refs": []},
+  {"text": "see qits-3639 for details", "refs": [{"kind": "work-item", "text": "qits-3639", "value": "qits-3639"}]},
+  {"text": "QITS-12 and Qits-7", "refs": [
+    {"kind": "work-item", "text": "QITS-12", "value": "QITS-12"},
+    {"kind": "work-item", "text": "Qits-7", "value": "Qits-7"}]},
+  {"text": "qits-ci-service-rr-12", "refs": [{"kind": "release-request", "text": "qits-ci-service-rr-12", "value": "qits-ci-service-rr-12"}]},
+  {"text": "qrels-rr-1 landed", "refs": [{"kind": "release-request", "text": "qrels-rr-1", "value": "qrels-rr-1"}]},
+  {"text": "fixes qits-1, qits-2; (qits-3).", "refs": [
+    {"kind": "work-item", "text": "qits-1", "value": "qits-1"},
+    {"kind": "work-item", "text": "qits-2", "value": "qits-2"},
+    {"kind": "work-item", "text": "qits-3", "value": "qits-3"}]},
+  {"text": "\"qits-9\" and [qits-10] and qits-11!", "refs": [
+    {"kind": "work-item", "text": "qits-9", "value": "qits-9"},
+    {"kind": "work-item", "text": "qits-10", "value": "qits-10"},
+    {"kind": "work-item", "text": "qits-11", "value": "qits-11"}]},
+  {"text": "qits-ci-service-rr-12 blocks qits-3639", "refs": [
+    {"kind": "release-request", "text": "qits-ci-service-rr-12", "value": "qits-ci-service-rr-12"},
+    {"kind": "work-item", "text": "qits-3639", "value": "qits-3639"}]},
+  {"text": "foo-rr-bar-5", "refs": [{"kind": "work-item", "text": "foo-rr-bar-5", "value": "foo-rr-bar-5"}]},
+  {"text": "qits-12x qits-12_ x_qits-12 -qits-12 qits-12-", "refs": []},
+  {"text": "qits-1234567890123456789", "refs": []},
+  {"text": "qits-123456789012345678", "refs": [{"kind": "work-item", "text": "qits-123456789012345678", "value": "qits-123456789012345678"}]},
+  {"text": "idea:0192F3A4-1B2C-7D3E-8F40-5A6B7C8D9E0F", "refs": [{"kind": "idea", "text": "idea:0192F3A4-1B2C-7D3E-8F40-5A6B7C8D9E0F", "value": "0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f"}]},
+  {"text": "spawned from (idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f).", "refs": [{"kind": "idea", "text": "idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f", "value": "0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f"}]},
+  {"text": "idea:not-a-uuid idea:0192f3a4-1b2c-7d3e-8f40", "refs": []},
+  {"text": "ping @desk please", "refs": [{"kind": "mention", "text": "@desk", "value": "desk"}]},
+  {"text": "@Desk, @DESK.", "refs": [
+    {"kind": "mention", "text": "@Desk", "value": "desk"},
+    {"kind": "mention", "text": "@DESK", "value": "desk"}]},
+  {"text": "@tok-workspace-agent-01a25c7f-e403-7e48-abcd looks at it", "refs": [{"kind": "mention", "text": "@tok-workspace-agent-01a25c7f-e403-7e48-abcd", "value": "tok-workspace-agent-01a25c7f-e403-7e48-abcd"}]},
+  {"text": "@agent-12 is not a work item", "refs": [{"kind": "mention", "text": "@agent-12", "value": "agent-12"}]},
+  {"text": "@first.last and @snake_case", "refs": [
+    {"kind": "mention", "text": "@first.last", "value": "first.last"},
+    {"kind": "mention", "text": "@snake_case", "value": "snake_case"}]},
+  {"text": "mail a@b.c or mail@example.com", "refs": []},
+  {"text": "@@desk and x@desk and .@desk", "refs": []},
+  {"text": "(@desk) \"@ops\"\n@lead", "refs": [
+    {"kind": "mention", "text": "@desk", "value": "desk"},
+    {"kind": "mention", "text": "@ops", "value": "ops"},
+    {"kind": "mention", "text": "@lead", "value": "lead"}]},
+  {"text": "use `@desk qits-1` inline, then @ops", "refs": [{"kind": "mention", "text": "@ops", "value": "ops"}]},
+  {"text": "``a ` @desk`` @ops", "refs": [{"kind": "mention", "text": "@ops", "value": "ops"}]},
+  {"text": "an unclosed ` tick @desk qits-5", "refs": [
+    {"kind": "mention", "text": "@desk", "value": "desk"},
+    {"kind": "work-item", "text": "qits-5", "value": "qits-5"}]},
+  {"text": "before qits-1\n```go\n@desk qits-2\n```\nafter qits-3", "refs": [
+    {"kind": "work-item", "text": "qits-1", "value": "qits-1"},
+    {"kind": "work-item", "text": "qits-3", "value": "qits-3"}]},
+  {"text": "~~~\n@desk\n~~~\n@ops", "refs": [{"kind": "mention", "text": "@ops", "value": "ops"}]},
+  {"text": "start qits-1\n```\n@desk never closed qits-2", "refs": [{"kind": "work-item", "text": "qits-1", "value": "qits-1"}]},
+  {"text": "````\n```\n@desk\n```\n````\n@ops", "refs": [{"kind": "mention", "text": "@ops", "value": "ops"}]},
+  {"text": "héllo qits-8 é@ops", "refs": [
+    {"kind": "work-item", "text": "qits-8", "value": "qits-8"}]},
+  {"text": "@desk idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f qits-ci-service-rr-3 qits-3639", "refs": [
+    {"kind": "mention", "text": "@desk", "value": "desk"},
+    {"kind": "idea", "text": "idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f", "value": "0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f"},
+    {"kind": "release-request", "text": "qits-ci-service-rr-3", "value": "qits-ci-service-rr-3"},
+    {"kind": "work-item", "text": "qits-3639", "value": "qits-3639"}]}
+]

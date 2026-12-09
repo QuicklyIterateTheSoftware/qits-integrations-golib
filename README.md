@@ -18,6 +18,7 @@ std-lib-first packages.
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
+| `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
 | `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
@@ -737,6 +738,18 @@ traffic, not a reason to restart.
 12-bit counter within the millisecond, 62 random bits. Ids from one process
 sort in the order they were made, as UUIDs and as strings. `ids.Parse` reads
 any version.
+
+## refs
+
+`refs.Scan(text)` returns the references a text makes: non-overlapping, in text
+order, never inside an inline code span or a fenced block. Built-in kinds are
+`release-request` (`<prefix>-rr-<n>`), `idea` (`idea:<uuid>`, value lower-cased),
+`work-item` (`<slug>-<n>`) and `mention` (`@name`, value lower-cased, never
+inside an email address). Where kinds overlap the higher `Priority` wins, so a
+release request is never also a work item. `refs.Mentions(text)` gives the
+deduplicated mention values in first-seen order. `refs.Register(Kind{...})` adds
+a kind to the default registry; tests use `refs.NewRegistry()` to stay clear of
+it. Golden cases: `refs/testdata/scan.json`.
 
 ## contracts
 
