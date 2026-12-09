@@ -31,8 +31,13 @@ const (
 	// DefaultIdleTimeout closes a stream on which no byte moved either way
 	// for that long.
 	DefaultIdleTimeout = 60 * time.Second
-	// DefaultWriteTimeout bounds writing one answer to qits-public.
+	// DefaultWriteTimeout bounds one write to qits-public that makes no
+	// progress; each write that moves bytes starts it again.
 	DefaultWriteTimeout = 60 * time.Second
+	// DefaultMaxRequestDuration ends every request this long after its
+	// stream opened, answer included: qits-public's own
+	// QITS_PUBLIC_MAX_REQUEST_DURATION default.
+	DefaultMaxRequestDuration = 5 * time.Minute
 	// DefaultMaxStreams caps the streams served at a time, over every
 	// session.
 	DefaultMaxStreams = 64
@@ -107,17 +112,16 @@ type guard struct {
 	publicHost string
 	maxBody    int64
 	bodyWait   time.Duration
-	writeWait  time.Duration
 	extra      map[string]bool
 	next       http.Handler
 }
 
 func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The headers are read; from now on the body has bodyWait, also the
-	// body net/http discards after a 400 or 404, and the answer has
-	// writeWait, so a host reading one byte at a time holds no handler.
+	// body net/http discards after a 400 or 404. The answer's deadlines are
+	// the stream's (see stream).
 	rc := http.NewResponseController(w)
-	if rc.SetReadDeadline(time.Now().Add(g.bodyWait)) != nil || rc.SetWriteDeadline(time.Now().Add(g.writeWait)) != nil {
+	if rc.SetReadDeadline(time.Now().Add(g.bodyWait)) != nil {
 		http.Error(w, "500 no deadline", http.StatusInternalServerError)
 		return
 	}
@@ -271,33 +275,40 @@ func (g *gate) done() {
 	<-g.slots
 }
 
-// stream is one admitted stream: it frees its slot once when closed, and it
-// closes itself when no byte moved either way for idle.
+// stream is one admitted stream. It closes itself when no byte moved
+// either way for idle, or maxDur after it opened. Each write may wait at
+// most writeIdle without progress, and never past maxDur. Its slot comes
+// back (finished) when the server is done with it, after the handler
+// returned, not when it is closed: a closed stream's handler may still run.
 type stream struct {
 	net.Conn
-	done  func()
-	idle  time.Duration
-	last  atomic.Int64
-	once  sync.Once
-	timer *time.Timer
+	done      func()
+	idle      time.Duration
+	writeIdle time.Duration
+	end       time.Time
+	last      atomic.Int64
+	closing   sync.Once
+	finishing sync.Once
+	timer     *time.Timer
 }
 
-// newStream watches c for idleness; done runs once when it closes.
-func newStream(c net.Conn, done func(), idle time.Duration) *stream {
-	s := &stream{Conn: c, done: done, idle: idle}
+// newStream watches c; done runs once, from finished.
+func newStream(c net.Conn, done func(), idle, writeIdle, maxDur time.Duration) *stream {
+	s := &stream{Conn: c, done: done, idle: idle, writeIdle: writeIdle, end: time.Now().Add(maxDur)}
 	s.last.Store(time.Now().UnixNano())
-	s.timer = time.AfterFunc(idle, s.watch)
+	s.timer = time.AfterFunc(min(idle, maxDur), s.watch)
 	return s
 }
 
 func (s *stream) watch() {
 	since := time.Since(time.Unix(0, s.last.Load()))
-	if since >= s.idle {
+	left := time.Until(s.end)
+	if since >= s.idle || left <= 0 {
 		_ = s.Conn.SetDeadline(time.Now())
 		_ = s.Close()
 		return
 	}
-	s.timer.Reset(s.idle - since)
+	s.timer.Reset(min(s.idle-since, left))
 }
 
 func (s *stream) Read(p []byte) (int, error) {
@@ -309,6 +320,11 @@ func (s *stream) Read(p []byte) (int, error) {
 }
 
 func (s *stream) Write(p []byte) (int, error) {
+	deadline := time.Now().Add(s.writeIdle)
+	if deadline.After(s.end) {
+		deadline = s.end
+	}
+	_ = s.Conn.SetWriteDeadline(deadline)
 	n, err := s.Conn.Write(p)
 	if n > 0 {
 		s.last.Store(time.Now().UnixNano())
@@ -318,11 +334,13 @@ func (s *stream) Write(p []byte) (int, error) {
 
 func (s *stream) Close() error {
 	err := s.Conn.Close()
-	s.once.Do(func() {
-		s.timer.Stop()
-		s.done()
-	})
+	s.closing.Do(func() { s.timer.Stop() })
 	return err
+}
+
+// finished gives the slot back, once.
+func (s *stream) finished() {
+	s.finishing.Do(s.done)
 }
 
 // limits fills the zero limits with the defaults and refuses a negative one:
@@ -362,6 +380,7 @@ func (o *Options) limits() error {
 		{"BodyTimeout", &o.BodyTimeout, DefaultBodyTimeout},
 		{"IdleTimeout", &o.IdleTimeout, DefaultIdleTimeout},
 		{"WriteTimeout", &o.WriteTimeout, DefaultWriteTimeout},
+		{"MaxRequestDuration", &o.MaxRequestDuration, DefaultMaxRequestDuration},
 	}
 	for _, d := range durs {
 		if *d.v < 0 {

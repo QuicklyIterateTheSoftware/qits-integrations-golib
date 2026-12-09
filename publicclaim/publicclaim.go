@@ -127,7 +127,11 @@ type Options struct {
 	BodyTimeout    time.Duration
 	IdleTimeout    time.Duration
 	WriteTimeout   time.Duration
-	MaxStreams     int
+	// MaxRequestDuration ends every request this long after it came, the
+	// answer included (event streams too); default 5 minutes, as
+	// qits-public's QITS_PUBLIC_MAX_REQUEST_DURATION.
+	MaxRequestDuration time.Duration
+	MaxStreams         int
 	// ExtraHeaders names request headers, exactly, that reach Handler on
 	// top of the allowlist (guard.go). Never a wildcard, a name with '_',
 	// X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop header.
@@ -438,7 +442,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	// The listener serves streams from now on: qits-public may route to
 	// the session as soon as it has granted the claim, before we read it.
-	ln := newListener(ys, c.gate, c.opts.IdleTimeout, lc)
+	ln := newListener(ys, c.gate, c.opts, lc)
 	srv := c.server(log)
 	served := make(chan struct{})
 	go func() {
@@ -512,12 +516,19 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 func (c *claimer) server(log *slog.Logger) *http.Server {
 	srv := &http.Server{
 		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
-			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, writeWait: c.opts.WriteTimeout, extra: c.extra,
+			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, extra: c.extra,
 			next: c.opts.Handler},
 		ReadHeaderTimeout: c.opts.HeaderTimeout,
 		IdleTimeout:       c.opts.IdleTimeout,
 		MaxHeaderBytes:    c.opts.MaxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		// A stream's slot comes back once its handler returned: the server
+		// reports a connection closed only after that.
+		ConnState: func(conn net.Conn, st http.ConnState) {
+			if s, ok := conn.(*stream); ok && (st == http.StateClosed || st == http.StateHijacked) {
+				s.finished()
+			}
+		},
+		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}
 	srv.SetKeepAlivesEnabled(false)
 	return srv
@@ -550,7 +561,6 @@ func (c *claimer) drain(ctl *control, ys *yamux.Session, srv *http.Server, serve
 type listener struct {
 	sess    *yamux.Session
 	gate    *gate
-	idle    time.Duration
 	streams chan net.Conn
 	done    chan struct{}
 	once    sync.Once
@@ -559,11 +569,11 @@ type listener struct {
 // newListener serves the session's streams. Each arrives with its gate
 // slot (the limiter admitted it); the stream gives the slot back when it
 // closes. Nothing here waits for a slot.
-func newListener(sess *yamux.Session, g *gate, idle time.Duration, adm admitter) *listener {
+func newListener(sess *yamux.Session, g *gate, o Options, adm admitter) *listener {
 	if adm == nil {
 		adm = gateAdmitter{g}
 	}
-	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
+	l := &listener{sess: sess, gate: g, streams: make(chan net.Conn), done: make(chan struct{})}
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -576,11 +586,12 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, adm admitter)
 				continue
 			}
 			id := st.StreamID()
-			conn := newStream(st, func() { adm.Done(id) }, idle)
+			conn := newStream(st, func() { adm.Done(id) }, o.IdleTimeout, o.WriteTimeout, o.MaxRequestDuration)
 			select {
 			case l.streams <- conn:
 			case <-l.done:
 				_ = conn.Close()
+				conn.finished()
 				return
 			}
 		}

@@ -924,7 +924,7 @@ func TestABodyAfterA404HasTheBodyDeadline(t *testing.T) {
 }
 
 // A host that reads the answer one byte at a time holds no handler past the
-// write deadline.
+// write deadline: no progress for WriteTimeout ends the write.
 func TestASlowReaderIsCut(t *testing.T) {
 	done := make(chan error, 1)
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

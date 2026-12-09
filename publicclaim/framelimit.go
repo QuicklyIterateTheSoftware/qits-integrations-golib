@@ -13,7 +13,8 @@ package publicclaim
 //     answers that one request with 502.
 //  3. The slot belongs to the stream's entry: it is given back exactly
 //     once, when the entry ends (RST either way, or FIN both ways) and the
-//     server is done with the stream (Done), or when the connection closes.
+//     server is done with the stream (Done, after its handler returned),
+//     or when the connection closes for a stream the server never took.
 //  4. An admitted stream, and a stream this side opens (the control
 //     stream), hold at most yamux's window, 256 KiB. yamux ends the session
 //     if qits-public sends past it; only qits-public can.
@@ -380,17 +381,23 @@ func (p *limited) flusher() {
 	}
 }
 
-// Close closes the connection, ends the flusher and gives back every slot
-// still held.
+// Close closes the connection, ends the flusher and gives back the slots
+// of streams the server never took; the others come back in Done.
 func (p *limited) Close() error {
 	p.closing.Do(func() {
 		close(p.done)
 		p.mu.Lock()
-		n := len(p.slots)
-		for _, t := range p.slots {
-			t.slot = false
+		// A stream the server took keeps its slot until its handler is
+		// done (Done): a closed session does not stop a running handler.
+		n := 0
+		for id, t := range p.slots {
+			t.ended = true
+			if !t.handed || t.done {
+				t.slot = false
+				delete(p.slots, id)
+				n++
+			}
 		}
-		clear(p.slots)
 		p.mu.Unlock()
 		for range n {
 			p.l.Release()

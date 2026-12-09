@@ -69,7 +69,7 @@ func newR5Rig(t *testing.T, writeTimeout time.Duration) *r5rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := newListener(ys, c.gate, c.opts.IdleTimeout, lc)
+	l := newListener(ys, c.gate, c.opts, lc)
 	srv := c.server(quiet)
 	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() { _ = srv.Close(); _ = ys.Close(); _ = hc.Close() })

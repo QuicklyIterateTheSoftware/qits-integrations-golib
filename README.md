@@ -424,11 +424,15 @@ client parses each request itself and checks it before `Handler` sees it:
   | `HeaderTimeout` | 10 s for the request line and headers | stream closed |
   | `BodyTimeout` | 60 s for the body, after the headers | read error |
   | `IdleTimeout` | 60 s with no byte moving either way | stream closed |
-  | `WriteTimeout` | 60 s to write one answer; also each write to qits-public on the session | stream closed; on the session: session ended |
+  | `WriteTimeout` | 60 s for one write that makes no progress (each write that moves bytes starts it again); also each write to qits-public on the session | stream closed; on the session: session ended |
+  | `MaxRequestDuration` | 5 min from the stream's start, the answer included (qits-public's `QITS_PUBLIC_MAX_REQUEST_DURATION` default) | stream closed |
   | `MaxStreams` | 64 streams at a time, over every session | stream reset at once (qits-public answers 502), WARN |
 
   The body deadline starts when the headers are read, so it also bounds a
-  body nobody reads after a 400 or 404. The stream cap holds for the whole
+  body nobody reads after a 400 or 404. So the longest answer is 5 minutes,
+  and it must move a byte at least every 60 s: an event stream sends a
+  comment line (`:\n\n`) more often than that. Upgrades are refused
+  (400), so a WebSocket cannot pass the client. The stream cap holds for the whole
   client, across every session. Nothing waits for a slot: a burst over the
   cap delays no other stream. There is no rate cap in the client: one
   shared by all users would let one anonymous client get everyone's
@@ -441,8 +445,10 @@ client parses each request itself and checks it before `Handler` sees it:
     slot of `MaxStreams`, and while fewer than `MaxStreams + 48` streams
     are open. Otherwise it is reset at once: its frames never reach yamux,
     so it holds no bytes and starts no goroutine. The slot comes back
-    exactly once, when the stream has ended both ways and the handler is
-    done, or when the session closes.
+    exactly once: when the stream has ended both ways and its handler has
+    returned. A closed session gives back only the slots of streams no
+    handler took; a handler still running keeps its slot, so ending
+    sessions cannot let more than `MaxStreams` handlers run at once.
   - *Own allowance:* each admitted stream and the control stream hold at
     most their window of 256 KiB (yamux's fixed window).
   - *Resets:* at most 256 wait to be written, one per stream; past that a
