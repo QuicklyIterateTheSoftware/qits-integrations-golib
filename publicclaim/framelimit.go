@@ -105,8 +105,19 @@ type tracked struct {
 	unread        int64
 	finIn, finOut bool
 	// admitted: outside the shared bound (served, or opened by this side);
-	// refused: reset at its first data.
-	admitted, refused bool
+	// refused: its data is dropped; old: refused longer than refuseGrace
+	// ago and still open.
+	admitted, refused, old bool
+}
+
+// refuseGrace is how long a correct peer may take to close a refused
+// stream. One still open after it counts as lingering.
+const refuseGrace = 2 * time.Second
+
+type refusal struct {
+	id uint32
+	t  *tracked
+	at time.Time
 }
 
 // frames follows frame boundaries over one direction of the byte stream.
@@ -137,6 +148,8 @@ type limited struct {
 	waiting       map[uint32]bool // the ids in resets: one reset per stream
 	resetN        int             // streams reset over the bound, for the log
 	resetsDropped int             // resets not sent: the queue was full
+	young         []refusal       // refused streams within refuseGrace, oldest first
+	lingering     int             // refused streams open past refuseGrace
 	wake          chan struct{}   // wakes the one flusher; buffer 1
 	done          chan struct{}   // closed with the connection
 	closing       sync.Once
@@ -261,22 +274,24 @@ func (p *limited) received(typ byte, flags uint16, id, length uint32) (int, erro
 	if t == nil {
 		return framePass, nil
 	}
+	act := framePass
 	if typ == yamuxTypeData && length > 0 {
 		if t.refused {
-			// A refused stream never needs data: it is dropped, not kept.
-			return frameStrip, nil
-		}
-		if !t.admitted && p.buffered+int64(length) > p.l.MaxBuffered {
+			// A refused stream never needs data: it is dropped, not kept;
+			// its flags are still handled below.
+			act = frameStrip
+		} else if !t.admitted && p.buffered+int64(length) > p.l.MaxBuffered {
 			p.end(id, t)
 			p.resetN++
 			if err := p.queueReset(id); err != nil {
 				return frameReset, err
 			}
 			return frameReset, nil
-		}
-		t.unread += int64(length)
-		if !t.admitted {
-			p.buffered += int64(length)
+		} else {
+			t.unread += int64(length)
+			if !t.admitted {
+				p.buffered += int64(length)
+			}
 		}
 	}
 	if flags&yamuxFlagFIN != 0 {
@@ -285,7 +300,7 @@ func (p *limited) received(typ byte, flags uint16, id, length uint32) (int, erro
 	if flags&yamuxFlagRST != 0 || (t.finIn && t.finOut) {
 		p.end(id, t)
 	}
-	return framePass, nil
+	return act, nil
 }
 
 // stream returns the tracked stream, opening it on SYN; unknown ids are
@@ -303,6 +318,10 @@ func (p *limited) end(id uint32, t *tracked) {
 	if !t.admitted {
 		p.buffered -= t.unread
 	}
+	if t.old {
+		p.lingering--
+		t.old = false
+	}
 	delete(p.streams, id)
 }
 
@@ -319,15 +338,44 @@ func (p *limited) Admit(id uint32) {
 
 // Refuse marks a stream this side will not serve: its later data is
 // dropped before yamux sees it (its flags still pass), so it holds nothing
-// more, and its 503 still reaches the peer. What it already holds (its
-// request head, usually) counts in the shared bound until yamux lets the
-// stream go.
+// more, and its 503 still reaches the peer. What it already holds leaves
+// the shared bound at once.
 func (p *limited) Refuse(id uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if t := p.streams[id]; t != nil {
-		t.refused = true
+	t := p.streams[id]
+	if t == nil || t.refused {
+		return
 	}
+	t.refused = true
+	// What it holds leaves the shared bound now; nothing more is counted.
+	if !t.admitted {
+		p.buffered -= t.unread
+		t.admitted = true
+	}
+	t.unread = 0
+	p.young = append(p.young, refusal{id: id, t: t, at: time.Now()})
+}
+
+// Lingering counts refused streams the peer kept open past refuseGrace.
+// A correct peer closes a refused stream at once, so only a hostile one
+// makes this grow, whatever its clients do.
+func (p *limited) Lingering() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cutoff := time.Now().Add(-refuseGrace)
+	i := 0
+	for ; i < len(p.young) && p.young[i].at.Before(cutoff); i++ {
+		r := p.young[i]
+		if p.streams[r.id] == r.t {
+			r.t.old = true
+			p.lingering++
+		}
+	}
+	if i > 0 {
+		p.young = append(p.young[:0], p.young[i:]...)
+	}
+	return p.lingering
 }
 
 func (p *limited) Write(b []byte) (int, error) {

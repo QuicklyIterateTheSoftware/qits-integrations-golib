@@ -389,9 +389,8 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	// the host closes it too or this timeout ends it; keep that short.
 	cfg.StreamCloseTimeout = streamCloseTimeout
 	// The accept loop never waits, so the backlog only holds a burst for a
-	// moment; it is as large as the hard stream cap, so a stream is
-	// answered (served or 503) rather than reset by yamux.
-	cfg.AcceptBacklog = 16 * maxOpenStreams(c.opts.MaxStreams)
+	// moment. Past it yamux resets each surplus stream alone.
+	cfg.AcceptBacklog = maxOpenStreams(c.opts.MaxStreams)
 	// The limiter ends a session whose peer floods pings. Each served
 	// stream and the control stream keep their own window; the streams not
 	// admitted yet share one bound, past which a stream is reset.
@@ -559,23 +558,26 @@ type listener struct {
 	once    sync.Once
 }
 
-// newListener serves the session's streams. A new stream while the session
-// holds more than maxOpen streams (served, refused but not yet closed by the
-// host, or waiting) is refused, like one over the gate's caps. Only past
-// maxOpenHard is the session closed: a correct qits-public closes refused
-// streams at once, so only a hostile one gets there, whatever its clients do.
+// newListener serves the session's streams. maxOpen is also the session's
+// accept backlog. A new stream while the session holds more than 2 ×
+// maxOpen streams (the backlog, plus served ones, refused ones not yet
+// closed by the host) is refused, like one over the gate's caps. The session
+// is closed only when more than maxLingering refused streams stay open past
+// refuseGrace: a correct qits-public closes refused streams at once, so
+// only a hostile one gets there, whatever its clients do.
 func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int, adm admitter) *listener {
 	if adm == nil {
 		adm = noAdmitter{}
 	}
 	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
-	maxOpenHard := 16 * maxOpen
+	maxLingering := 16 * maxOpen
+	limitOpen := 2 * maxOpen
 	// A refused stream gets a 503 and is closed on a goroutine of its own,
 	// so the accept loop never waits on a write. Each such goroutine ends
-	// within a second (the write deadline); at most maxOpenHard run, as
-	// the session holds no more streams than that. Past it the stream is
-	// left open and counts against the open-stream caps.
-	refusers := make(chan struct{}, maxOpenHard)
+	// within a second (the write deadline); at most 16 × maxOpen run.
+	// Past it the stream is left open: if the host keeps it open too, it
+	// lingers and counts against maxLingering.
+	refusers := make(chan struct{}, 16*maxOpen)
 	refuse := func(st *yamux.Stream) {
 		adm.Refuse(st.StreamID())
 		select {
@@ -585,6 +587,10 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int, 
 				_ = st.SetWriteDeadline(time.Now().Add(time.Second))
 				_, _ = io.WriteString(st, busyAnswer)
 				_ = st.Close()
+				// Read what yamux took in before the refusal, so it holds
+				// nothing; later data is dropped before yamux sees it.
+				_ = st.SetReadDeadline(time.Now().Add(time.Second))
+				_, _ = io.Copy(io.Discard, st)
 			}()
 		default:
 		}
@@ -598,19 +604,19 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int, 
 				_ = l.Close()
 				return
 			}
-			if n := sess.NumStreams(); n > maxOpen {
+			if n := adm.Lingering(); n > maxLingering {
+				g.log.Warn("qits-public keeps far too many refused streams open; the session is closed",
+					"lingering", n, "maxLingering", maxLingering)
+				_ = sess.Close()
+				_ = l.Close()
+				return
+			}
+			if n := sess.NumStreams(); n > limitOpen {
 				refuse(st)
-				if n > maxOpenHard {
-					g.log.Warn("qits-public holds far too many streams open; the session is closed",
-						"streams", n, "maxOpenHard", maxOpenHard)
-					_ = sess.Close()
-					_ = l.Close()
-					return
-				}
 				refused++
 				if time.Since(lastWarn) >= time.Second {
 					g.log.Warn("qits-public holds too many streams open; new streams are refused",
-						"streams", n, "maxOpen", maxOpen, "refused", refused)
+						"streams", n, "maxOpen", limitOpen, "refused", refused)
 					lastWarn = time.Now()
 					refused = 0
 				}
@@ -682,12 +688,14 @@ func (r *revokedLog) log(log *slog.Logger, prefixes []string) {
 type admitter interface {
 	Admit(id uint32)
 	Refuse(id uint32)
+	Lingering() int
 }
 
 type noAdmitter struct{}
 
-func (noAdmitter) Admit(uint32)  {}
-func (noAdmitter) Refuse(uint32) {}
+func (noAdmitter) Admit(uint32)   {}
+func (noAdmitter) Refuse(uint32)  {}
+func (noAdmitter) Lingering() int { return 0 }
 
 // cut shortens text qits-public wrote to 200 bytes for the log.
 func cut(s string) string {

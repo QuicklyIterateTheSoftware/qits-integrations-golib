@@ -58,13 +58,13 @@ func newR5Rig(t *testing.T, smallBuffers bool, writeTimeout time.Duration) *r5ri
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.StreamCloseTimeout = streamCloseTimeout
-	cfg.AcceptBacklog = c.opts.MaxStreams
+	cfg.AcceptBacklog = maxOpenStreams(c.opts.MaxStreams)
 	lc := newLimited(cc, Limits{WriteTimeout: writeTimeout})
 	ys, err := yamux.Client(lc, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := newListener(ys, c.gate, c.opts.IdleTimeout, 2*c.opts.MaxStreams+16, lc)
+	l := newListener(ys, c.gate, c.opts.IdleTimeout, maxOpenStreams(c.opts.MaxStreams), lc)
 	srv := c.server(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	go func() { _ = srv.Serve(l) }()
 	r := &r5rig{lc: lc, ys: ys, host: hc, srv: srv}

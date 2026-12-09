@@ -442,16 +442,20 @@ client parses each request itself and checks it before `Handler` sees it:
     use.
   - *Per stream:* `LimitSession` resets (both ways) a stream not admitted
     yet whose data would pass 4 MiB not yet read, over all such streams of
-    the session. A refused stream gets its 503; data qits-public sends on
-    it later is dropped. A new stream while the session holds more than
-    `2 × MaxStreams + 16` streams open (a refused stream lingers until
-    qits-public closes it, at most 5 s) is refused with a WARN. At most
-    256 resets wait to be written, one per stream; past that a reset is
-    dropped (its stream stays until its own timeout), never the session.
+    the session. A refused stream gets its 503 and leaves that bound;
+    data qits-public sends on it later is dropped (its FIN or RST still
+    counts). At most `2 × MaxStreams + 16` streams wait to be accepted;
+    yamux resets each one past that. A new stream while the session holds
+    more than twice that open (a refused stream lingers until qits-public
+    closes it, at most 5 s) is refused with a WARN. At most 256 resets
+    wait to be written, one per stream; past that a reset is dropped (its
+    stream stays until its own timeout), never the session. A burst of
+    anonymous requests through a correct qits-public never ends the
+    session.
   - *Per session, only qits-public itself can cause these:* more than 5
     ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
-    goroutine per ping), or more than `16 × (2 × MaxStreams + 16)` streams
-    open; a write to qits-public that makes no progress for `WriteTimeout`
+    goroutine per ping); more than `16 × (2 × MaxStreams + 16)` refused
+    streams that qits-public keeps open longer than 2 s; a write to qits-public that makes no progress for `WriteTimeout`
     (the proof that qits-public does not read).
   qits-public can wrap its own connections with `LimitSession`. When a
   claimed session ends, a WARN says why, at most once a second. A

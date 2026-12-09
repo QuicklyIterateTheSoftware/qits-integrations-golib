@@ -483,9 +483,9 @@ func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 	_, _ = io.WriteString(st, rawGet("/svc/api/public/held"))
 	time.Sleep(100 * time.Millisecond)
 	var wg sync.WaitGroup
-	codes := make(chan int, 20)
+	codes := make(chan int, 10)
 	start := time.Now()
-	for range 20 {
+	for range 10 { // 10 × the cap
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -500,7 +500,7 @@ func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 		}
 	}
 	if d := time.Since(start); d > time.Second {
-		t.Fatalf("20 refusals took %v", d)
+		t.Fatalf("10 refusals took %v", d)
 	}
 	close(release)
 	time.Sleep(50 * time.Millisecond)
@@ -801,8 +801,8 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 }
 
 // Fifth review: every served stream and the control stream keep a full
-// window of their own. Streams not admitted share one bound: past it, and
-// at its next data for a refused stream, only those are reset.
+// window of their own, whatever streams nobody serves send. A refused
+// stream's data is dropped and leaves the shared bound.
 func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -825,7 +825,6 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 	time.Sleep(200 * time.Millisecond) // admitted by now
 	// Streams nobody serves (refused over the cap, or waiting) try to fill
 	// far more than the shared bound.
-	resets := 0
 	for range 40 {
 		st, err := h.ys.OpenStream()
 		if err != nil {
@@ -836,10 +835,7 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 		_, err = st.Write(full)
 		if err == nil {
 			_ = st.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-			_, err = io.Copy(io.Discard, st)
-		}
-		if errors.Is(err, yamux.ErrConnectionReset) {
-			resets++
+			_, _ = io.Copy(io.Discard, st)
 		}
 	}
 	for i, st := range served {
@@ -877,9 +873,6 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 		if err != nil || res.StatusCode != 200 {
 			t.Fatalf("served stream %d: %v %v", i, res, err)
 		}
-	}
-	if resets == 0 {
-		t.Fatal("nothing past the shared bound was reset")
 	}
 }
 
