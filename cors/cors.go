@@ -1,8 +1,8 @@
 // Package cors gives a service the CORS rules the platform edge applied, so a
 // service that terminates its own TLS (qits-3260) answers browsers the same.
 //
-//   - An Origin that is a private platform page (the apex domain, qits.domain
-//     or <app>.qits.domain, see admitsOrigin), https and no port, is echoed
+//   - An Origin that is a private platform page (qits.domain or
+//     <app>.qits.domain, see admitsOrigin), https and no port, is echoed
 //     with Access-Control-Allow-Credentials. qits-public's host and "null"
 //     never are (qits-3523).
 //   - A loopback page (http://localhost[:port], http://127.0.0.1[:port]) is

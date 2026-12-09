@@ -388,14 +388,14 @@ func TestTheWebSocketBearerSubprotocol(t *testing.T) {
 	n := idp.normalizer()
 	good := idp.mint(t, []string{RoleAdmin}, time.Hour)
 
-	for _, origin := range []string{"http://localhost:4200", "https://projects.qits.example.test", "https://example.test"} {
+	for _, origin := range []string{"http://localhost:4200", "https://projects.qits.example.test", "https://qits.example.test"} {
 		var s seen
 		rec := do(n.Middleware(s.handler()), upgrade(origin, "chat, "+WebSocketBearerMarker, good))
 		if rec.Code != 200 || s.auth != "Bearer "+good || s.subprotcol != "chat, "+WebSocketBearerMarker {
 			t.Errorf("%s: %d auth=%q offer=%q", origin, rec.Code, s.auth, s.subprotcol)
 		}
 	}
-	for _, origin := range []string{"https://evil.test", "https://example.test.evil.test", "", "null", "https://public.qits.example.test"} {
+	for _, origin := range []string{"https://evil.test", "https://example.test.evil.test", "", "null", "https://public.qits.example.test", "https://example.test", "https://node.example.test"} {
 		if rec := do(n.Middleware(http.NotFoundHandler()), upgrade(origin, WebSocketBearerMarker+", "+good)); rec.Code != 403 {
 			t.Errorf("%q: %d", origin, rec.Code)
 		}
@@ -661,7 +661,8 @@ func TestACookieAloneMustComeFromAPlatformPageToWrite(t *testing.T) {
 	}{
 		"GET, no origin":               {"GET", "", "", false, 200},
 		"POST from the platform":       {"POST", "https://docs.qits.example.test", "", false, 200},
-		"POST from the apex":           {"POST", "https://example.test", "", false, 200},
+		"POST from the door":           {"POST", "https://qits.example.test", "", false, 200},
+		"POST from the apex":           {"POST", "https://example.test", "", false, 403},
 		"POST from another site":       {"POST", "https://evil.test", "", false, 403},
 		"POST from qits-public":        {"POST", "https://public.qits.example.test", "", false, 403},
 		"POST from a null origin":      {"POST", "null", "", false, 403},

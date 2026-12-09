@@ -7,7 +7,10 @@ import "testing"
 
 func TestOriginRuleEdges(t *testing.T) {
 	for origin, want := range map[string]bool{
-		"https://example.org":               true,
+		"https://example.org":               false, // the apex: public address (ninth review)
+		"https://node.example.org":          false,
+		"https://x.node.example.org":        false,
+		"https://qits.example.org.evil.tld": false,
 		"https://qits.example.org":          true,
 		"https://ci.qits.example.org":       true,
 		"https://CI.Qits.Example.Org":       true,

@@ -23,7 +23,7 @@ func upstream(w http.ResponseWriter, _ *http.Request) {
 }
 
 func TestAnOriginUnderTheDomainIsEchoedWithCredentials(t *testing.T) {
-	for _, origin := range []string{"https://ci.qits.example.test", "https://qits.example.test", "https://example.test", "https://CI.qits.Example.Test"} {
+	for _, origin := range []string{"https://ci.qits.example.test", "https://qits.example.test", "https://CI.qits.Example.Test"} {
 		r := httptest.NewRequest("GET", "/x", nil)
 		r.Header.Set("Origin", origin)
 		rec := serve(t, r, upstream)
@@ -108,9 +108,9 @@ func TestAForeignPreflightReachesTheHandler(t *testing.T) {
 
 func TestAHandlerThatWritesNothingStillGetsTheRule(t *testing.T) {
 	r := httptest.NewRequest("GET", "/x", nil)
-	r.Header.Set("Origin", "https://example.test")
+	r.Header.Set("Origin", "https://qits.example.test")
 	h := serve(t, r, func(http.ResponseWriter, *http.Request) {}).Header()
-	if h.Get(AllowOrigin) != "https://example.test" {
+	if h.Get(AllowOrigin) != "https://qits.example.test" {
 		t.Fatalf("headers = %v", h)
 	}
 }

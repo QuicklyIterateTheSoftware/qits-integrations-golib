@@ -19,10 +19,10 @@ const publicHostLabel = "public"
 
 // admitsOrigin reports whether origin is a private page of the platform, one
 // that may call with the session cookie: https, no port, and a host that is
-// the apex (domain), the platform's door (qits.domain) or one application
-// of it (<app>.qits.domain, one label). qits-public's host is never admitted,
-// nor a deeper name, another project's host or "null". domain is
-// QITS_DOMAIN when empty.
+// the platform's door (qits.domain) or one application of it
+// (<app>.qits.domain, one label). qits-public's host is never admitted, nor
+// the apex or node.domain (both resolve to the public address), a deeper
+// name, another project's host or "null". domain is QITS_DOMAIN when empty.
 func admitsOrigin(origin, domain string) bool {
 	if domain == "" {
 		domain = os.Getenv("QITS_DOMAIN")
@@ -39,11 +39,11 @@ func admitsOrigin(origin, domain string) bool {
 	return privateHost(strings.ToLower(u.Hostname()), domain)
 }
 
-// privateHost reports whether host is domain, qits.domain or
-// <app>.qits.domain with one label that is not qits-public's.
+// privateHost reports whether host is qits.domain or <app>.qits.domain with
+// one label that is not qits-public's: a private application host.
 func privateHost(host, domain string) bool {
 	door := "qits." + domain
-	if host == domain || host == door {
+	if host == door {
 		return true
 	}
 	app, ok := strings.CutSuffix(host, "."+door)

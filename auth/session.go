@@ -55,8 +55,8 @@ func SessionFrom(ctx context.Context) *Session {
 // on a navigation, its Referer) is a private platform page (admitsOrigin); a loopback page
 // never counts for the cookie.
 //
-// The return host is the request's host when it is the domain or at most
-// three labels under it, else qits.<domain>. The return path is a same-origin
+// The return host is the request's host when it is a private application
+// host (qits.<domain> or <app>.qits.<domain>, no port), else qits.<domain>. The return path is a same-origin
 // path only. Put it in front of the Normalizer.
 type SessionGate struct {
 	// Client is this service's own idp client. Required.
@@ -309,17 +309,12 @@ func (g *SessionGate) loginLocation(r *http.Request) string {
 		"?return_host=" + url.QueryEscape(host) + "&return_path=" + url.QueryEscape(redirectTarget(r.URL.RequestURI()))
 }
 
-// browserHost: the domain itself, or at most three labels under it, no port;
-// never qits-public's host or a name under it.
+// browserHost: a private application host, qits.domain or <app>.qits.domain
+// (one label, not qits-public's), with no port. Never the apex or
+// node.domain: both resolve to the public address, where qits-public answers
+// (ninth review).
 func browserHost(host, domain string) bool {
-	if host == domain {
-		return true
-	}
-	if isPublicHost(host, domain) {
-		return false
-	}
-	lead, ok := strings.CutSuffix(host, "."+domain)
-	return ok && lead != "" && strings.Count(lead, ".") < 3
+	return !strings.Contains(host, ":") && privateHost(host, domain)
 }
 
 // authorityOf is a Host header as a lower-case host[:port], or "" when it is

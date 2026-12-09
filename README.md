@@ -434,12 +434,15 @@ client parses each request itself and checks it before `Handler` sees it:
 `cors.Middleware(domain)` (domain `QITS_DOMAIN` when empty) gives browsers the
 edge's rules (`EdgeCors`), narrowed (qits-3523): an `Origin` that is a
 private platform page, https and no port, is echoed with
-`Access-Control-Allow-Credentials`. A private page is the apex `<domain>`, the
-door `qits.<domain>`, or one application `<app>.qits.<domain>` (one label).
-Never admitted: qits-public's `public.qits.<domain>` (it serves the public
-internet and may be hostile) and any name under it, `Origin: null`, deeper
-names, and other projects' hosts. The same rule decides the `SessionGate`
-origin check and the WebSocket bearer; a loopback page (`http://localhost[:port]`,
+`Access-Control-Allow-Credentials`. A private page is the door
+`qits.<domain>`, or one application `<app>.qits.<domain>` (one label).
+Never admitted: the apex `<domain>` and `node.<domain>` (both resolve to the
+public address, where qits-public answers), qits-public's
+`public.qits.<domain>` (it serves the public internet and may be hostile) and
+any name under it, `Origin: null`, deeper names, and other projects' hosts.
+The same rule decides the `SessionGate` origin check, the WebSocket bearer
+and the `SessionGate` login return host (any other host returns to
+`qits.<domain>`); a loopback page (`http://localhost[:port]`,
 `http://127.0.0.1[:port]`) is echoed without credentials; other origins get no
 `Access-Control-Allow-Origin`. An admitted preflight is answered 204 before any
 auth (max-age 600). The middleware owns every `Access-Control-*` header, sets
