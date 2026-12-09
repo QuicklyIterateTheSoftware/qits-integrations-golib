@@ -431,14 +431,23 @@ client parses each request itself and checks it before `Handler` sees it:
   The body deadline starts when the headers are read, so it also bounds a
   body nobody reads after a 400 or 404. The stream caps hold for the whole
   client, across every session.
-- **The session.** A session that holds more than `2 × MaxStreams + 16`
-  streams open (a refused stream lingers until qits-public closes it, at
-  most 5 s) is closed with a WARN. At most `MaxStreams` opened streams wait
-  to be accepted. `LimitSession` ends a session whose peer sends more than
-  5 ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
-  goroutine per ping), or whose data not yet read, over all streams,
-  passes 8 MiB (yamux gives every stream a fixed 256 KiB window).
-  qits-public can wrap its own connections with it. A
+- **The session.** A limit that one stream can reach acts on that stream,
+  never on the session: an anonymous client can make qits-public send any
+  request, and must not cut the other users of the service.
+  - *Per stream:* `LimitSession` resets (both ways) a stream whose data
+    would pass `(MaxStreams + 1) × 256 KiB` not yet read over the whole
+    session: one full window for each stream served and one for the
+    control stream, so those always fit (yamux gives every stream a fixed
+    256 KiB window). A new stream while the session holds more than
+    `2 × MaxStreams + 16` streams open (a refused stream lingers until
+    qits-public closes it, at most 5 s) is refused with a WARN. At most
+    `MaxStreams` opened streams wait to be accepted.
+  - *Per session, only qits-public itself can cause these:* more than 5
+    ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
+    goroutine per ping), or more than `16 × (2 × MaxStreams + 16)` streams
+    open.
+  qits-public can wrap its own connections with `LimitSession`. When a
+  claimed session ends, a WARN says why, at most once a second. A
   `revoked` line is logged at most once a second, 10 prefixes of 200 bytes
   at most. The
   WARN (`refused streams from qits-public over the cap`) is logged at

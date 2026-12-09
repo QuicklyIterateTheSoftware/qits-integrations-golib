@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -69,7 +70,10 @@ func startHostile(t *testing.T, handler http.Handler, tune func(*Options)) *host
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		_, _ = c.session(ctx, c.log, func() {})
+		_, err := c.session(ctx, c.log, func() {})
+		if err != nil {
+			h.logged.Write([]byte("session error: " + err.Error() + "\n"))
+		}
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -701,31 +705,100 @@ func TestPingsWithinTheLimitPass(t *testing.T) {
 	}
 }
 
-// Refused streams the host keeps writing to must not pile up: a session
-// holding far more streams than the cap allows is closed.
+// Refused streams the host keeps writing to must not pile up, and must not
+// end the session either (fourth review): the data over the bound resets
+// those streams, the served request answers.
 func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	release := make(chan struct{})
-	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }),
-		func(o *Options) { o.MaxStreams = 1 })
-	defer close(release)
-	warned := h.logged.signalOn("too many streams")
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		_, _ = io.WriteString(w, "ok")
+	}), func(o *Options) { o.MaxStreams = 1 })
 	st0, _ := h.ys.OpenStream()
+	defer st0.Close()
 	_, _ = io.WriteString(st0, rawGet("/svc/api/public/x"))
 	chunk := make([]byte, 64<<10)
+	resets := 0
 	for i := 0; i < 200 && !h.ys.IsClosed(); i++ {
 		st, err := h.ys.OpenStream()
 		if err != nil {
 			break
 		}
 		_ = st.SetWriteDeadline(time.Now().Add(time.Second))
-		_, _ = st.Write(chunk)
+		for range 8 {
+			if _, err := st.Write(chunk); err != nil {
+				if errors.Is(err, yamux.ErrConnectionReset) {
+					resets++
+				}
+				break
+			}
+		}
 	}
-	select {
-	case <-warned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the session held the refused streams")
+	if h.ys.IsClosed() {
+		t.Fatal("the session ended")
 	}
-	eventually(t, "the host's session ended", h.ys.IsClosed)
+	if resets == 0 {
+		t.Fatal("no refused stream was reset over the bound")
+	}
+	close(release)
+	res, err := http.ReadResponse(bufio.NewReader(st0), nil)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("the served request: %v %v", res, err)
+	}
+}
+
+// Fourth review: data over the bound resets the stream that brought it, and
+// only that one. The bound is MaxStreams full windows, so the streams served
+// always fit.
+func TestUnreadDataOverTheBoundResetsOnlyThatStream(t *testing.T) {
+	release := make(chan struct{})
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // never reads the body: a slow upload
+		_, _ = io.WriteString(w, "ok")
+	}), func(o *Options) { o.MaxStreams = 4 })
+	head := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n"
+	full := make([]byte, 256<<10-len(head))
+	var served []*yamux.Stream
+	for range 4 {
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		_ = st.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		_, _ = io.WriteString(st, head)
+		if _, err := st.Write(full); err != nil {
+			t.Fatalf("a served stream's window: %v", err)
+		}
+		served = append(served, st)
+	}
+	time.Sleep(200 * time.Millisecond)
+	extra, err := h.ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	_ = extra.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(extra, head)
+	// The window lets the write through; the reset follows it.
+	_, err = extra.Write(full)
+	if err == nil {
+		_ = extra.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, err = io.Copy(io.Discard, extra)
+	}
+	if !errors.Is(err, yamux.ErrConnectionReset) {
+		t.Fatalf("the stream over the bound: %v, want a reset", err)
+	}
+	if h.ys.IsClosed() {
+		t.Fatal("the session ended")
+	}
+	close(release)
+	for i, st := range served {
+		res, err := http.ReadResponse(bufio.NewReader(st), nil)
+		if err != nil || res.StatusCode != 200 {
+			t.Fatalf("served stream %d: %v %v", i, res, err)
+		}
+	}
 }
 
 // A body nobody reads after a 404 still has the body deadline: it frees the
@@ -824,37 +897,6 @@ func TestTheControlReaderEndsAndRevokedLogsAreBounded(t *testing.T) {
 	}
 }
 
-// Third review: data the client has not read is bounded per session. A host
-// that opens streams with full windows and never sees them read ends the
-// session long before 144 windows (36 MiB) add up.
-func TestUnreadDataIsBoundedPerSession(t *testing.T) {
-	release := make(chan struct{})
-	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }),
-		func(o *Options) { o.MaxStreams = 64 })
-	defer close(release)
-	chunk := make([]byte, 256<<10)
-	sent := 0
-	for i := 0; i < 140 && !h.ys.IsClosed(); i++ {
-		st, err := h.ys.OpenStream()
-		if err != nil {
-			break
-		}
-		_ = st.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		// A request whose body the handler never reads, then a full window.
-		_, _ = io.WriteString(st, "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
-		if _, err := st.Write(chunk[:len(chunk)-200]); err != nil {
-			break
-		}
-		sent++
-	}
-	eventually(t, "the session ended", h.ys.IsClosed)
-	// The socket buffers between the two hold some windows as well; 140
-	// would mean no bound at all.
-	if sent >= 100 {
-		t.Fatalf("the host got %d full windows in", sent)
-	}
-}
-
 // Data that is read returns its window and never counts against the bound.
 func TestDataThatIsReadDoesNotCount(t *testing.T) {
 	a, b := net.Pipe()
@@ -896,5 +938,19 @@ func TestDataThatIsReadDoesNotCount(t *testing.T) {
 	}
 	if client.IsClosed() {
 		t.Fatal("data that was read counted against the bound")
+	}
+}
+
+// Fourth review: a session that drops says why.
+func TestADroppedSessionSaysWhy(t *testing.T) {
+	h := startHostile(t, nil, nil)
+	said := h.logged.signalOn("faster than allowed")
+	for range 60 {
+		go func() { _, _ = h.ys.Ping() }()
+	}
+	select {
+	case <-said:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no reason logged:\n%s", h.logged.String())
 	}
 }

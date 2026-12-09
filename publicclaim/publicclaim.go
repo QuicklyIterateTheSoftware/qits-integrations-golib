@@ -273,6 +273,7 @@ func (c *claimer) run(ctx context.Context) {
 	defer c.wg.Wait()
 	backoff := firstBackoff
 	failing := false
+	var lastDrop time.Time
 	for {
 		events := make(chan outcome, 2)
 		started := time.Now()
@@ -300,7 +301,14 @@ func (c *claimer) run(ctx context.Context) {
 		if o.goaway {
 			c.log.Info("the qits-public task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
 		}
-		if o.err != nil && !failing {
+		switch {
+		case o.claimed && o.err != nil:
+			// A claimed session that dropped: say why, at most once a second.
+			if time.Since(lastDrop) >= time.Second {
+				lastDrop = time.Now()
+				c.log.Warn("the session with qits-public ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
+			}
+		case o.err != nil && !failing:
 			failing = true
 			c.log.Warn("no claim on qits-public; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
 		}
@@ -382,9 +390,11 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	// the host closes it too or this timeout ends it; keep that short.
 	cfg.StreamCloseTimeout = streamCloseTimeout
 	cfg.AcceptBacklog = c.opts.MaxStreams
-	// LimitSession ends a session whose peer floods pings or leaves more
-	// than 8 MiB unread over all streams.
-	ys, err := yamux.Client(LimitSession(conn, Limits{}), cfg)
+	// The limiter ends a session whose peer floods pings, and resets a
+	// stream whose data would pass one full window for every stream served
+	// and one for the control stream: those always fit.
+	lc := newLimited(conn, Limits{MaxBuffered: int64(c.opts.MaxStreams+1) * yamuxWindow})
+	ys, err := yamux.Client(lc, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return false, err
@@ -478,7 +488,12 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		case m, ok := <-replies:
 			if !ok {
 				stop()
-				return true, errors.New("publicclaim: the session ended")
+				why := lc.Err()
+				if why == nil {
+					why = errors.New("the connection to qits-public closed")
+				}
+				return true, fmt.Errorf("publicclaim: the session ended: %w (streams reset over the unread bound: %d)",
+					why, lc.ResetsOverBound())
 			}
 			switch m.Op {
 			case "goaway":
@@ -542,11 +557,16 @@ type listener struct {
 	once    sync.Once
 }
 
-// newListener serves the session's streams. A session holding more than
-// maxOpen streams (served, refused but not yet closed by the host, or
-// waiting) is closed: each may buffer a 256 KiB window.
+// newListener serves the session's streams. A new stream while the session
+// holds more than maxOpen streams (served, refused but not yet closed by the
+// host, or waiting) is refused, like one over the gate's caps. Only past
+// maxOpenHard is the session closed: a correct qits-public closes refused
+// streams at once, so only a hostile one gets there, whatever its clients do.
 func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) *listener {
 	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
+	maxOpenHard := 16 * maxOpen
+	var lastWarn time.Time
+	refused := 0
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -555,12 +575,22 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) 
 				return
 			}
 			if n := sess.NumStreams(); n > maxOpen {
-				g.log.Warn("qits-public holds too many streams open; the session is closed",
-					"streams", n, "maxOpen", maxOpen)
 				_ = st.Close()
-				_ = sess.Close()
-				_ = l.Close()
-				return
+				if n > maxOpenHard {
+					g.log.Warn("qits-public holds far too many streams open; the session is closed",
+						"streams", n, "maxOpenHard", maxOpenHard)
+					_ = sess.Close()
+					_ = l.Close()
+					return
+				}
+				refused++
+				if time.Since(lastWarn) >= time.Second {
+					g.log.Warn("qits-public holds too many streams open; new streams are refused",
+						"streams", n, "maxOpen", maxOpen, "refused", refused)
+					lastWarn = time.Now()
+					refused = 0
+				}
+				continue
 			}
 			if !g.admit() {
 				_ = st.Close()
