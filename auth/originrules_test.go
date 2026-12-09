@@ -37,6 +37,11 @@ func TestOriginRuleEdges(t *testing.T) {
 		"https://":                          false,
 		"":                                  false,
 		"https://exampleXorg.evil.test":     false,
+		"https://ci.qits.example.org:":      false, // tenth review: an empty port
+		"https://ci.qits.example.org#":      false, // and an empty fragment
+		"https://ci.qits.example.org?":      false,
+		"https://ci.qits.example.org\t":     false,
+		"HTTPS://ci.qits.example.org":       true,
 	} {
 		if got := admitsOrigin(origin, " .Example.ORG. "); got != want {
 			t.Errorf("admitsOrigin(%q) = %v, want %v", origin, got, want)

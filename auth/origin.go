@@ -5,7 +5,6 @@ package auth
 // root holds the copies equal.
 
 import (
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -31,12 +30,18 @@ func admitsOrigin(origin, domain string) bool {
 	if origin == "" || domain == "" {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" ||
-		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() != "" || u.Host == "" {
+	// Read by hand, not through url.Parse, which accepts an empty port
+	// ("host:") and an empty query or fragment ("host?", "host#"): an Origin
+	// is "https://" and a bare host, nothing else (tenth review).
+	const scheme = "https://"
+	if len(origin) <= len(scheme) || !strings.EqualFold(origin[:len(scheme)], scheme) {
 		return false
 	}
-	return privateHost(strings.ToLower(u.Hostname()), domain)
+	host := origin[len(scheme):]
+	if strings.ContainsAny(host, ":/?#@[]\\%") {
+		return false
+	}
+	return privateHost(strings.ToLower(host), domain)
 }
 
 // privateHost reports whether host is qits.domain or <app>.qits.domain with

@@ -22,7 +22,7 @@ const publicHostLabel = "public"
 // BearerAllowed reports whether the service's own bearer may be sent to u.
 //
 // Allowed are https URLs on the default port whose host is qits.<domain> or
-// ends in .qits.<domain> (domain is QITS_DOMAIN when empty), and the origins
+// <app>.qits.<domain> with one label (domain is QITS_DOMAIN when empty), and the origins
 // listed in allowedHosts. qits-public's host, public.qits.<domain>, and every
 // name under it never get the bearer, not even when listed. An allowedHosts entry is an origin,
 // "scheme://host[:port]", or a bare host, which means https on the default
@@ -58,7 +58,26 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 		return false
 	}
 	platform := "qits." + domain
-	return host == platform || strings.HasSuffix(host, "."+platform)
+	if host == platform {
+		return true
+	}
+	// One label under qits.<domain>, not qits-public's (tenth review).
+	app, ok := strings.CutSuffix(host, "."+platform)
+	return ok && app != publicHostLabel && bearerLabel(app)
+}
+
+// bearerLabel: one DNS label, [a-z0-9] with inner '-'.
+func bearerLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func normaliseOrigin(scheme, host string) string {

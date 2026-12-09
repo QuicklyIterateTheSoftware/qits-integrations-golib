@@ -142,7 +142,11 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   in, `{token, access_token, expires_in, issued_at}` out. Set
   `Normalizer.Realm`, so a 401 names `https://<host>/token`.
 - `SessionGate.Middleware`, for routes that serve pages: the `qits-session`
-  cookie, introspected at `<idp>/api/sessions/introspect` with the service's
+  cookie (the configured `CookieName`), read from the raw `Cookie` lines by
+  one strict reader: when the name appears more than once, in any spelling a
+  lenient reader also accepts (after `,` or whitespace, another case, a second
+  `Cookie` line), the request has no session, because a host under the domain
+  can plant a second cookie that browsers send first. It is introspected at `<idp>/api/sessions/introspect` with the service's
   own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
   session a navigation gets 302 to `https://idp.qits.<domain>/idp/login?return_host=…&return_path=…`,
   anything else 401. A WebSocket upgrade, or a method other than GET, HEAD and
@@ -523,8 +527,8 @@ Content-Disposition, Link`.
   token and tries once more when the body can be replayed.
 - **The bearer goes only to platform hosts.** It is the service's qits:system
   credential, so `Transport` attaches it only where `BearerAllowed` says: https
-  on the default port to `qits.$QITS_DOMAIN` or a host ending in
-  `.qits.$QITS_DOMAIN`, plus the origins in `Transport.AllowedHosts` (for
+  on the default port to `qits.$QITS_DOMAIN` or `<app>.qits.$QITS_DOMAIN` with
+  one label, plus the origins in `Transport.AllowedHosts` (for
   example `http://dev-qits-idp:8080`). qits-public's `public.qits.$QITS_DOMAIN`
   and every name under it never get the bearer, even when listed. Look-alikes (`qits.<domain>.evil.com`,
   `evilqits.<domain>`), plain http and other ports get none, and no token is

@@ -32,6 +32,10 @@ func TestBearerRuleEdges(t *testing.T) {
 		"https://PUBLIC.qits.example.org./x":  false,
 		"https://a.public.qits.example.org/x": false,
 		"https://ci.qits.example.org/x":       true,
+		"https://a.b.qits.example.org/x":      false, // tenth review: one label only
+		"https://ci.dev.qits.example.org/x":   false,
+		"https://-ci.qits.example.org/x":      false,
+		"https://ci_x.qits.example.org/x":     false,
 	}
 	for raw, want := range cases {
 		u, err := url.Parse(raw)

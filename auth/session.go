@@ -242,12 +242,62 @@ func headerSafe(v string) bool {
 	return true
 }
 
+// cookieValue is the one reader of the session cookie (tenth review). It
+// reads the raw Cookie lines itself, never through r.Cookie. When the name
+// appears more than once, in any spelling a lenient reader would also take
+// for it (after a ',', after whitespace, in another case, in a second Cookie
+// line), the request carries no session: a sibling host under the domain can
+// plant a second cookie with a longer Path, which browsers send first. A
+// single clean pair "name=value" (value optionally quoted, cookie-octets
+// only) is the session; anything else is none.
 func cookieValue(r *http.Request, name string) string {
-	c, err := r.Cookie(name)
-	if err != nil {
+	return sessionCookie(r.Header.Values("Cookie"), name)
+}
+
+func sessionCookie(lines []string, name string) string {
+	if name == "" {
 		return ""
 	}
-	return strings.Trim(c.Value, `"`)
+	lower := strings.ToLower(name)
+	seen, value := 0, ""
+	for _, line := range lines {
+		l := strings.ToLower(line)
+		for i := 0; ; {
+			j := strings.Index(l[i:], lower)
+			if j < 0 {
+				break
+			}
+			at := i + j
+			i = at + len(lower)
+			if at > 0 && !strings.ContainsRune(" \t;,\"", rune(l[at-1])) {
+				continue
+			}
+			rest := strings.TrimLeft(l[i:], " \t")
+			if !strings.HasPrefix(rest, "=") {
+				continue
+			}
+			seen++
+		}
+		for _, pair := range strings.Split(line, ";") {
+			pair = strings.TrimPrefix(pair, " ")
+			if v, ok := strings.CutPrefix(pair, name+"="); ok {
+				value = v
+			}
+		}
+	}
+	if seen != 1 {
+		return ""
+	}
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '"' || c == ',' || c == ';' || c == '\\' {
+			return ""
+		}
+	}
+	return value
 }
 
 // needsOrigin: a WebSocket upgrade, or a method that is not safe.
