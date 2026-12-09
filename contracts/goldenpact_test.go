@@ -77,7 +77,7 @@ func TestTheAnswerIsMatchedAsTheIndexFreezesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := responseBody(op, recorded, []string{"event.id", "event.occurredAt", "event.name"}, []string{"event.name"})
+	body, err := responseBody(op, recorded, []string{"event.id", "event.occurredAt", "event.name"}, []string{"event.name"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestAnArrayIsItsRecordedLengthUnlessFilteredToTheState(t *testing.T) {
 	g := MustReadGoldenMasters(t, idpMasters, "qits-idp-service")
 	op, _ := g.Operation("a published signing key", "getOpenIdConfiguration")
 	recorded, _ := g.Answer(op.State, op.OperationID)
-	body, err := responseBody(op, recorded, []string{"grant_types_supported"}, nil)
+	body, err := responseBody(op, recorded, []string{"grant_types_supported"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestAnArrayIsItsRecordedLengthUnlessFilteredToTheState(t *testing.T) {
 	}
 	op, _ = g.Operation("a published signing key", "getJwks")
 	recorded, _ = g.Answer(op.State, op.OperationID)
-	body, err = responseBody(op, recorded, []string{"keys[].kid"}, nil)
+	body, err = responseBody(op, recorded, []string{"keys[].kid"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestTheArrayElementsMustAgree(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := Operation{State: "s", OperationID: "o", ids: map[string]bool{}, instants: map[string]bool{}, keys: map[string]bool{}}
-		if _, err := responseBody(op, v, []string{"l"}, nil); err == nil || !strings.Contains(err.Error(), "cannot express") {
+		if _, err := responseBody(op, v, []string{"l"}, nil, nil); err == nil || !strings.Contains(err.Error(), "cannot express") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

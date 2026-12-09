@@ -312,6 +312,14 @@ type GoldenRow struct {
 	// Exact are leaves whose recorded value the pact binds exactly; each at
 	// or beneath a consumed path, crossing no array.
 	Exact []string
+	// AnyLength are arrays whose length the pact must not pin (pins[].shas:
+	// a provider that answers one or two versions per element). Same path
+	// spelling as Consumes; * stands for any one object key. Such an array
+	// is matched by type with no length (min 0, no max), its template merged
+	// from every element the recording holds at any path the pattern names;
+	// with no element recorded there the row fails. The Java kit's
+	// GoldenInteraction#anyLength.
+	AnyLength []string
 	// RequestHeaders are headers the consumer sends that the recording does
 	// not hold (Authorization); {param} in a value is a provider-state expression.
 	RequestHeaders map[string]string
@@ -362,7 +370,7 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 		if err != nil {
 			return Row{}, err
 		}
-		answer, err = responseBody(op, recorded, r.Consumes, r.Exact)
+		answer, err = responseBody(op, recorded, r.Consumes, r.Exact, r.AnyLength)
 		if err != nil {
 			return Row{}, err
 		}
@@ -679,8 +687,9 @@ func project(v any, node *pick) any {
 // The matchers, as the Java kit reads them off the index, never off a value's
 // shape: frozen.ids a UUID regex, frozen.instants an ISO-8601 regex, every
 // other leaf a type match (an integer by "number"), frozen.listFilteredTo a
-// minimum length ("contains", never "equals"), every other non-empty array its
-// recorded length, its template the merge of every recorded element. Exact
+// minimum length ("contains", never "equals"), an array named in AnyLength no
+// length (min 0), every other non-empty array its recorded length, its template
+// the merge of every recorded element. Exact
 // leaves are the recorded value with no rule. What the Java kit expresses and
 // this does not yet (a leaf null in some elements, a keyed object, an array
 // whose elements disagree) fails naming the path.
@@ -694,14 +703,100 @@ type answerContext struct {
 	op    Operation
 	exact map[string]bool
 	bound map[string]bool
+	// anyLength are the AnyLength patterns, each with its merged template
+	// (nil: no element recorded at any path it names).
+	anyLength []*regexp.Regexp
+	templates map[*regexp.Regexp]any
 }
 
-func responseBody(op Operation, recorded any, consumes, exact []string) (any, error) {
+// anyLengthPattern is an AnyLength path as a pattern over internal paths
+// ($.pins[*].shas): [] any element, * any one object key.
+func anyLengthPattern(p string) (*regexp.Regexp, error) {
+	walk, err := steps(p)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteString(`^\$`)
+	for _, s := range walk {
+		switch s {
+		case "[]":
+			b.WriteString(`\[\*\]`)
+		case "*":
+			b.WriteString(`\.[^.\[]+`)
+		default:
+			b.WriteString(`\.` + regexp.QuoteMeta(s))
+		}
+	}
+	return regexp.Compile(b.String() + "$")
+}
+
+// collectElements appends every element of every array in v whose path
+// matches re.
+func collectElements(v any, p string, re *regexp.Regexp, out *[]any) {
+	switch v := v.(type) {
+	case []any:
+		if re.MatchString(p) {
+			*out = append(*out, v...)
+		}
+		for _, e := range v {
+			collectElements(e, p+"[*]", re, out)
+		}
+	case *object:
+		for _, k := range v.keys {
+			collectElements(v.vals[k], p+"."+k, re, out)
+		}
+	}
+}
+
+// anyLengthTemplate is the merged template of the arrays at p when an
+// AnyLength pattern names p (ok); an error when none was recorded.
+func (c *answerContext) anyLengthTemplate(p string) (template any, ok bool, err error) {
+	for _, re := range c.anyLength {
+		if re.MatchString(p) {
+			t := c.templates[re]
+			if t == nil {
+				return nil, true, c.unsupported(p, "an array with no length, and no element recorded at "+re.String()+" to take its template from")
+			}
+			return t, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (c *answerContext) isAnyLength(p string) bool {
+	for _, re := range c.anyLength {
+		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func responseBody(op Operation, recorded any, consumes, exact, anyLength []string) (any, error) {
 	body, err := consumed(op, recorded, consumes)
 	if err != nil {
 		return nil, err
 	}
-	ctx := &answerContext{op: op, exact: map[string]bool{}, bound: map[string]bool{}}
+	ctx := &answerContext{op: op, exact: map[string]bool{}, bound: map[string]bool{}, templates: map[*regexp.Regexp]any{}}
+	for _, a := range anyLength {
+		re, err := anyLengthPattern(a)
+		if err != nil {
+			return nil, err
+		}
+		ctx.anyLength = append(ctx.anyLength, re)
+	}
+	for _, re := range ctx.anyLength {
+		var elements []any
+		collectElements(body, "$", re, &elements)
+		if len(elements) > 0 {
+			t, err := ctx.merge(elements, "$any")
+			if err != nil {
+				return nil, ctx.unsupported(re.String(), "an array with no length whose elements disagree ("+err.Error()+")")
+			}
+			ctx.templates[re] = t
+		}
+	}
 	for _, e := range exact {
 		walk, err := steps(op.Example(e))
 		if err != nil {
@@ -790,10 +885,20 @@ func (c *answerContext) leaf(v any, p string) (any, error) {
 
 func (c *answerContext) array(list []any, p string) (any, error) {
 	elem := p + "[*]"
+	if t, ok, err := c.anyLengthTemplate(p); err != nil {
+		return nil, err
+	} else if ok {
+		// No length: at least none, at most any, as the Java kit's anyLength.
+		m, err := c.value(t, elem)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"pact:matcher:type": "type", "min": 0, "value": []any{m}}, nil
+	}
 	if len(list) == 0 {
 		return []any{}, nil // nothing to build a template from: compared as exactly empty
 	}
-	template, err := merge(list)
+	template, err := c.merge(list, elem)
 	if err != nil {
 		return nil, c.unsupported(p, "an array whose elements disagree ("+err.Error()+")")
 	}
@@ -815,6 +920,12 @@ func (c *answerContext) array(list []any, p string) (any, error) {
 // merge is the elements' common template: the same kind everywhere, objects
 // with the same keys, no null. Anything else the Go kit does not express yet.
 func merge(list []any) (any, error) {
+	return (&answerContext{}).merge(list, "")
+}
+
+// merge as above, the elements at path p: an array beneath them that an
+// AnyLength pattern names may differ in length, as its own template decides.
+func (c *answerContext) merge(list []any, p string) (any, error) {
 	var out any
 	for i, e := range list {
 		if i == 0 {
@@ -822,14 +933,14 @@ func merge(list []any) (any, error) {
 			continue
 		}
 		var err error
-		if out, err = mergeTwo(out, e); err != nil {
+		if out, err = c.mergeTwo(out, e, p); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-func mergeTwo(a, b any) (any, error) {
+func (c *answerContext) mergeTwo(a, b any, p string) (any, error) {
 	switch a := a.(type) {
 	case nil:
 		return nil, fmt.Errorf("null in some elements")
@@ -843,7 +954,7 @@ func mergeTwo(a, b any) (any, error) {
 		}
 		out := newObject()
 		for _, k := range a.keys {
-			v, err := mergeTwo(a.vals[k], o.vals[k])
+			v, err := c.mergeTwo(a.vals[k], o.vals[k], p+"."+k)
 			if err != nil {
 				return nil, err
 			}
@@ -852,6 +963,9 @@ func mergeTwo(a, b any) (any, error) {
 		return out, nil
 	case []any:
 		l, ok := b.([]any)
+		if ok && c.isAnyLength(p) {
+			return a, nil
+		}
 		if !ok || len(l) != len(a) {
 			return nil, fmt.Errorf("arrays of different lengths")
 		}

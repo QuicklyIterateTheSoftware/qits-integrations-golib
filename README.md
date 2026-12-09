@@ -854,7 +854,11 @@ the package from one test package; it keeps no contract logic of its own.
   and the response headers it reads. The request, its params, the status and
   the matchers come from the recording: `frozen.ids` a UUID regex,
   `frozen.instants` an ISO-8601 regex, other leaves by type, an array its
-  recorded length (`listFilteredTo`: a minimum). A library whose request is
+  recorded length (`listFilteredTo`: a minimum), except an array named in
+  `AnyLength` (`pins[].shas`; same spelling as `Consumes`, `*` any one object
+  key): matched by type with no length (min 0, no max), its template merged
+  from every element recorded at that path, and refused when none is, as the
+  Java kit's `anyLength`. A library whose request is
   its own sets `Body`. A missing recording fails, naming the state it needs.
   `IdpPact` and `EventsPact` are the
   kits of the calls `auth` and qits-eventstream-golib make for a service; their

@@ -567,7 +567,7 @@ func TestResponseBodyRefusesWhatItCannotMatch(t *testing.T) {
 		{answerOp(nil, []string{"$.l[*]"}, nil), []string{"l"}, nil, "frozen names $.l[*], which holds no string"},
 		{answerOp(nil, nil, nil), []string{"missing"}, nil, "which the recorded body does not hold"},
 	} {
-		if _, err := responseBody(c.op, body, c.consumes, c.exact); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := responseBody(c.op, body, c.consumes, c.exact, nil); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v / %v: %v, want %q", c.consumes, c.exact, err, c.want)
 		}
 	}
@@ -575,7 +575,7 @@ func TestResponseBodyRefusesWhatItCannotMatch(t *testing.T) {
 
 func TestResponseBodyMatchers(t *testing.T) {
 	body := pj(t, `{"price":1.5,"big":1e3,"count":2,"ok":true,"at":"2026-01-01T00:00:00Z","none":null,"o":{"k":"v"},"e":[]}`)
-	got, err := responseBody(answerOp(nil, []string{"$.at"}, nil), body, []string{"$"}, []string{"o.k"})
+	got, err := responseBody(answerOp(nil, []string{"$.at"}, nil), body, []string{"$"}, []string{"o.k"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
