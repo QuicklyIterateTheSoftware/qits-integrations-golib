@@ -434,11 +434,12 @@ client parses each request itself and checks it before `Handler` sees it:
 - **The session.** A limit that one stream can reach acts on that stream,
   never on the session: an anonymous client can make qits-public send any
   request, and must not cut the other users of the service.
-  - *Per stream:* `LimitSession` resets (both ways) a stream whose data
-    would pass `(MaxStreams + 1) × 256 KiB` not yet read over the whole
-    session: one full window for each stream served and one for the
-    control stream, so those always fit (yamux gives every stream a fixed
-    256 KiB window). A new stream while the session holds more than
+  - *Own allowance:* each served stream and the control stream keep their
+    own window of 256 KiB (yamux's fixed window), which no other stream can
+    use.
+  - *Per stream:* `LimitSession` resets (both ways) a stream not admitted
+    yet whose data would pass 4 MiB not yet read, over all such streams of
+    the session, and a refused stream at its next data. A new stream while the session holds more than
     `2 × MaxStreams + 16` streams open (a refused stream lingers until
     qits-public closes it, at most 5 s) is refused with a WARN. At most
     `MaxStreams` opened streams wait to be accepted.

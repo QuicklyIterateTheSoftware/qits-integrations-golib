@@ -36,10 +36,12 @@ const (
 type Limits struct {
 	// PingsPerSecond and PingBurst bound ping requests.
 	PingsPerSecond, PingBurst int
-	// MaxBuffered bounds the bytes received on all streams together and not
-	// yet read (window not yet returned). Default: DefaultMaxStreams + 1
-	// windows of 256 KiB. Keep it at least one window per stream served,
-	// plus the control stream's, so those always fit.
+	// MaxBuffered bounds the bytes received and not yet read (window not
+	// yet returned) on the streams the peer opened and this side has not
+	// admitted yet, together. Default: 16 windows of 256 KiB. Admitted
+	// streams (see Admit) and the streams this side opened are outside it:
+	// yamux's window gives each its own allowance of 256 KiB, which no other
+	// stream can use.
 	MaxBuffered int64
 }
 
@@ -49,11 +51,13 @@ type Limits struct {
 //   - Ping requests faster than the limits close the connection:
 //     hashicorp/yamux v0.1.2 starts one goroutine per ping. Only the peer
 //     itself sends pings, so this cannot be caused by a client of the peer.
-//   - A data frame that would put more than MaxBuffered bytes, over all
-//     streams, in this side's buffers is not passed on: its stream is reset
-//     both ways (yamux here gets a reset in its place, the peer gets one
-//     too) and the session goes on. yamux gives every stream a fixed
-//     256 KiB window, so many streams nobody reads could hold far more.
+//   - A data frame that would put more than MaxBuffered bytes in the
+//     buffers of streams not yet admitted is not passed on: its stream is
+//     reset both ways (yamux here gets a reset in its place, the peer gets
+//     one too) and the session goes on. yamux gives every stream a fixed
+//     256 KiB window, so many streams nobody serves could hold far more.
+//     An admitted stream keeps its own window; a refused one (see Refuse) is
+//     reset at its first data.
 //
 // Data counts from its arrival until this side returns window for it, or
 // the stream ends (a reset either way, or FIN both ways). Both sides of the
@@ -71,7 +75,7 @@ func newLimited(c net.Conn, l Limits) *limited {
 		l.PingBurst = DefaultPingBurst
 	}
 	if l.MaxBuffered <= 0 {
-		l.MaxBuffered = (DefaultMaxStreams + 1) * yamuxWindow
+		l.MaxBuffered = 16 * yamuxWindow
 	}
 	return &limited{Conn: c, l: l, tokens: float64(l.PingBurst), last: time.Now(),
 		streams: map[uint32]*tracked{}, raw: make([]byte, 32<<10)}
@@ -80,6 +84,9 @@ func newLimited(c net.Conn, l Limits) *limited {
 type tracked struct {
 	unread        int64
 	finIn, finOut bool
+	// admitted: outside the shared bound (served, or opened by this side);
+	// refused: reset at its first data.
+	admitted, refused bool
 }
 
 // frames follows frame boundaries over one direction of the byte stream.
@@ -213,8 +220,8 @@ func (p *limited) received(typ byte, flags uint16, id, length uint32) (bool, err
 	if t == nil {
 		return true, nil
 	}
-	if typ == yamuxTypeData {
-		if p.buffered+int64(length) > p.l.MaxBuffered {
+	if typ == yamuxTypeData && length > 0 {
+		if t.refused || (!t.admitted && p.buffered+int64(length) > p.l.MaxBuffered) {
 			p.end(id, t)
 			p.resetN++
 			p.resets = append(p.resets, id)
@@ -222,7 +229,9 @@ func (p *limited) received(typ byte, flags uint16, id, length uint32) (bool, err
 			return false, nil
 		}
 		t.unread += int64(length)
-		p.buffered += int64(length)
+		if !t.admitted {
+			p.buffered += int64(length)
+		}
 	}
 	if flags&yamuxFlagFIN != 0 {
 		t.finIn = true
@@ -245,8 +254,32 @@ func (p *limited) stream(id uint32, flags uint16) *tracked {
 }
 
 func (p *limited) end(id uint32, t *tracked) {
-	p.buffered -= t.unread
+	if !t.admitted {
+		p.buffered -= t.unread
+	}
 	delete(p.streams, id)
+}
+
+// Admit takes a stream the peer opened out of the shared bound: it is
+// served, and its own window is its allowance.
+func (p *limited) Admit(id uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t := p.streams[id]; t != nil && !t.admitted {
+		t.admitted = true
+		p.buffered -= t.unread
+	}
+}
+
+// Refuse marks a stream this side will not serve: its next data resets it
+// both ways. What it already holds (its request head, usually) counts in
+// the shared bound until yamux lets the stream go.
+func (p *limited) Refuse(id uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t := p.streams[id]; t != nil {
+		t.refused = true
+	}
 }
 
 func (p *limited) Write(b []byte) (int, error) {
@@ -328,11 +361,16 @@ func (p *limited) sent(typ byte, flags uint16, id, length uint32) {
 	if t == nil {
 		return
 	}
+	if flags&yamuxFlagSYN != 0 {
+		t.admitted = true // a stream this side opened: the control stream
+	}
 	if typ == yamuxTypeWindowUpd {
 		// Window returned: the bytes were read.
 		freed := min(int64(length), t.unread)
 		t.unread -= freed
-		p.buffered -= freed
+		if !t.admitted {
+			p.buffered -= freed
+		}
 	}
 	if flags&yamuxFlagFIN != 0 {
 		t.finOut = true

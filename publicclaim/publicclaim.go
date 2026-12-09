@@ -390,10 +390,10 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	// the host closes it too or this timeout ends it; keep that short.
 	cfg.StreamCloseTimeout = streamCloseTimeout
 	cfg.AcceptBacklog = c.opts.MaxStreams
-	// The limiter ends a session whose peer floods pings, and resets a
-	// stream whose data would pass one full window for every stream served
-	// and one for the control stream: those always fit.
-	lc := newLimited(conn, Limits{MaxBuffered: int64(c.opts.MaxStreams+1) * yamuxWindow})
+	// The limiter ends a session whose peer floods pings. Each served
+	// stream and the control stream keep their own window; the streams not
+	// admitted yet share one bound, past which a stream is reset.
+	lc := newLimited(conn, Limits{})
 	ys, err := yamux.Client(lc, cfg)
 	if err != nil {
 		_ = conn.Close()
@@ -439,7 +439,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	// The listener serves streams from now on: qits-public may route to
 	// the session as soon as it has granted the claim, before we read it.
-	ln := newListener(ys, c.gate, c.opts.IdleTimeout, 2*c.opts.MaxStreams+16)
+	ln := newListener(ys, c.gate, c.opts.IdleTimeout, 2*c.opts.MaxStreams+16, lc)
 	srv := c.server(log)
 	served := make(chan struct{})
 	go func() {
@@ -562,7 +562,10 @@ type listener struct {
 // host, or waiting) is refused, like one over the gate's caps. Only past
 // maxOpenHard is the session closed: a correct qits-public closes refused
 // streams at once, so only a hostile one gets there, whatever its clients do.
-func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) *listener {
+func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int, adm admitter) *listener {
+	if adm == nil {
+		adm = noAdmitter{}
+	}
 	l := &listener{sess: sess, gate: g, idle: idle, streams: make(chan net.Conn), done: make(chan struct{})}
 	maxOpenHard := 16 * maxOpen
 	var lastWarn time.Time
@@ -575,6 +578,7 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) 
 				return
 			}
 			if n := sess.NumStreams(); n > maxOpen {
+				adm.Refuse(st.StreamID())
 				_ = st.Close()
 				if n > maxOpenHard {
 					g.log.Warn("qits-public holds far too many streams open; the session is closed",
@@ -593,9 +597,11 @@ func newListener(sess *yamux.Session, g *gate, idle time.Duration, maxOpen int) 
 				continue
 			}
 			if !g.admit() {
+				adm.Refuse(st.StreamID())
 				_ = st.Close()
 				continue
 			}
+			adm.Admit(st.StreamID())
 			conn := newStream(st, g, idle)
 			select {
 			case l.streams <- conn:
@@ -652,3 +658,14 @@ func (r *revokedLog) log(log *slog.Logger, prefixes []string) {
 	r.last = now
 	r.suppressed = 0
 }
+
+// admitter is told which streams are served and which refused (LimitSession).
+type admitter interface {
+	Admit(id uint32)
+	Refuse(id uint32)
+}
+
+type noAdmitter struct{}
+
+func (noAdmitter) Admit(uint32)  {}
+func (noAdmitter) Refuse(uint32) {}

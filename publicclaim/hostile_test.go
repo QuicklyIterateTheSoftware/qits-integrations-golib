@@ -25,6 +25,7 @@ import (
 
 type hostileHost struct {
 	ys     *yamux.Session
+	ctl    net.Conn
 	calls  atomic.Int32
 	mu     sync.Mutex
 	seen   []*http.Request
@@ -53,6 +54,7 @@ func startHostile(t *testing.T, handler http.Handler, tune func(*Options)) *host
 	end := make(chan struct{})
 	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
 		_, _ = io.WriteString(ctl, `{"op":"claimed","prefixes":["/svc/api/public"],"task":"t1"}`+"\n")
+		h.ctl = ctl
 		got <- ys
 		<-end
 	})
@@ -108,6 +110,11 @@ func (h *hostileHost) send(t *testing.T, raw string) *http.Response {
 	}
 	_, _ = io.ReadAll(res.Body)
 	return res
+}
+
+// control writes a line on the control stream.
+func (h *hostileHost) control(line string) {
+	_, _ = io.WriteString(h.ctl, line)
 }
 
 func rawGet(path string, headers ...string) string {
@@ -719,12 +726,12 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	_, _ = io.WriteString(st0, rawGet("/svc/api/public/x"))
 	chunk := make([]byte, 64<<10)
 	resets := 0
-	for i := 0; i < 200 && !h.ys.IsClosed(); i++ {
+	for i := 0; i < 40 && !h.ys.IsClosed(); i++ {
 		st, err := h.ys.OpenStream()
 		if err != nil {
 			break
 		}
-		_ = st.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = st.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 		for range 8 {
 			if _, err := st.Write(chunk); err != nil {
 				if errors.Is(err, yamux.ErrConnectionReset) {
@@ -747,10 +754,10 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	}
 }
 
-// Fourth review: data over the bound resets the stream that brought it, and
-// only that one. The bound is MaxStreams full windows, so the streams served
-// always fit.
-func TestUnreadDataOverTheBoundResetsOnlyThatStream(t *testing.T) {
+// Fifth review: every served stream and the control stream keep a full
+// window of their own. Streams not admitted share one bound: past it, and
+// at its next data for a refused stream, only those are reset.
+func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release // never reads the body: a slow upload
@@ -767,27 +774,56 @@ func TestUnreadDataOverTheBoundResetsOnlyThatStream(t *testing.T) {
 		defer st.Close()
 		_ = st.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		_, _ = io.WriteString(st, head)
-		if _, err := st.Write(full); err != nil {
-			t.Fatalf("a served stream's window: %v", err)
-		}
 		served = append(served, st)
 	}
-	time.Sleep(200 * time.Millisecond)
-	extra, err := h.ys.OpenStream()
-	if err != nil {
-		t.Fatal(err)
+	time.Sleep(200 * time.Millisecond) // admitted by now
+	// Streams nobody serves (refused over the cap, or waiting) try to fill
+	// far more than the shared bound.
+	resets := 0
+	for range 40 {
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		_ = st.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err = st.Write(full)
+		if err == nil {
+			_ = st.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			_, err = io.Copy(io.Discard, st)
+		}
+		if errors.Is(err, yamux.ErrConnectionReset) {
+			resets++
+		}
 	}
+	for i, st := range served {
+		if _, err := st.Write(full); err != nil {
+			t.Fatalf("served stream %d lost its window: %v", i, err)
+		}
+	}
+	// A refused stream is reset at its next data.
+	extra, _ := h.ys.OpenStream()
 	defer extra.Close()
-	_ = extra.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	_, _ = io.WriteString(extra, head)
-	// The window lets the write through; the reset follows it.
-	_, err = extra.Write(full)
-	if err == nil {
-		_ = extra.SetReadDeadline(time.Now().Add(3 * time.Second))
-		_, err = io.Copy(io.Discard, extra)
+	time.Sleep(200 * time.Millisecond)
+	_ = extra.SetDeadline(time.Now().Add(3 * time.Second))
+	// The client's FIN may arrive before its reset: write until the reset
+	// shows.
+	_, err := extra.Write(full)
+	for deadline := time.Now().Add(3 * time.Second); err == nil && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+		_, err = extra.Write([]byte("x"))
 	}
 	if !errors.Is(err, yamux.ErrConnectionReset) {
-		t.Fatalf("the stream over the bound: %v, want a reset", err)
+		t.Fatalf("a refused stream with data: %v, want a reset", err)
+	}
+	// The control stream still takes a large line.
+	said := h.logged.signalOn("revoked public prefixes")
+	h.control(`{"op":"revoked","prefixes":["` + strings.Repeat("p", 60000) + `"]}` + "\n")
+	select {
+	case <-said:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the control stream took no line")
 	}
 	if h.ys.IsClosed() {
 		t.Fatal("the session ended")
@@ -798,6 +834,9 @@ func TestUnreadDataOverTheBoundResetsOnlyThatStream(t *testing.T) {
 		if err != nil || res.StatusCode != 200 {
 			t.Fatalf("served stream %d: %v %v", i, res, err)
 		}
+	}
+	if resets == 0 {
+		t.Fatal("nothing past the shared bound was reset")
 	}
 }
 
