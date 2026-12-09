@@ -229,8 +229,8 @@ func headerHasToken(h http.Header, name, token string) bool {
 }
 
 // gate caps the streams served at a time, over every session of a client:
-// at most max. A new stream over the cap is refused at once (503), alone:
-// the accept loop never waits, so a burst over the cap delays nobody else.
+// at most max. The limiter asks it for each new stream; one over the cap is
+// reset at once, alone, so a burst over the cap delays nobody else.
 // There is no rate cap: one shared by all users would let one anonymous
 // client get everyone's streams refused; qits-public limits each address.
 // Refusals are logged as WARN at most once a second, with counts.

@@ -112,6 +112,21 @@ func (h *hostileHost) send(t *testing.T, raw string) *http.Response {
 	return res
 }
 
+// reset reports whether a stream with this request is reset (refused at
+// once) rather than answered.
+func (h *hostileHost) reset(t *testing.T, raw string) bool {
+	t.Helper()
+	st, err := h.ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(st, raw)
+	_, err = http.ReadResponse(bufio.NewReader(st), nil)
+	return errors.Is(err, yamux.ErrConnectionReset)
+}
+
 // control writes a line on the control stream.
 func (h *hostileHost) control(line string) {
 	_, _ = io.WriteString(h.ctl, line)
@@ -428,8 +443,8 @@ func TestConcurrentStreamsAreCapped(t *testing.T) {
 		held = append(held, st)
 	}
 	time.Sleep(100 * time.Millisecond) // both in the handler
-	if c := status(h.send(t, rawGet("/svc/api/public/x"))); c != http.StatusServiceUnavailable {
-		t.Fatalf("a third stream over a cap of 2: %d, want 503", c)
+	if !h.reset(t, rawGet("/svc/api/public/x")) {
+		t.Fatal("a third stream over a cap of 2 was not reset")
 	}
 	select {
 	case <-warned:
@@ -467,9 +482,9 @@ func TestQuickRequestsAreNeverRefused(t *testing.T) {
 	}
 }
 
-// Review note: the accept loop never waits. A stream over the cap is
-// refused at once with 503, and a burst over the cap delays no stream
-// behind it (no head-of-line blocking).
+// Review note: nothing waits for a slot. A stream over the cap is reset at
+// once (qits-public answers that request 502), and a burst over the cap
+// delays no stream behind it (no head-of-line blocking).
 func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -483,21 +498,20 @@ func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 	_, _ = io.WriteString(st, rawGet("/svc/api/public/held"))
 	time.Sleep(100 * time.Millisecond)
 	var wg sync.WaitGroup
-	codes := make(chan int, 10)
+	var notReset atomic.Int32
 	start := time.Now()
 	for range 10 { // 10 × the cap
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codes <- status(h.send(t, rawGet("/svc/api/public/x")))
+			if !h.reset(t, rawGet("/svc/api/public/x")) {
+				notReset.Add(1)
+			}
 		}()
 	}
 	wg.Wait()
-	close(codes)
-	for c := range codes {
-		if c != http.StatusServiceUnavailable {
-			t.Fatalf("a stream over the cap: %d, want 503", c)
-		}
+	if n := notReset.Load(); n != 0 {
+		t.Fatalf("%d streams over the cap were not reset", n)
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("10 refusals took %v", d)
@@ -766,7 +780,7 @@ func TestPingsWithinTheLimitPass(t *testing.T) {
 }
 
 // Refused streams the host keeps writing to must not pile up, and must not
-// end the session either (fourth review): their data is dropped, the
+// end the session either (fourth review): they are reset at once, the
 // served request answers.
 func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	release := make(chan struct{})
@@ -801,8 +815,8 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 }
 
 // Fifth review: every served stream and the control stream keep a full
-// window of their own, whatever streams nobody serves send. A refused
-// stream's data is dropped and leaves the shared bound.
+// window of their own, whatever streams nobody serves send. Those are
+// reset at once and hold nothing.
 func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -843,17 +857,9 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 			t.Fatalf("served stream %d lost its window: %v", i, err)
 		}
 	}
-	// A refused stream gets a 503; its data is dropped, never kept.
-	extra, _ := h.ys.OpenStream()
-	defer extra.Close()
-	_ = extra.SetDeadline(time.Now().Add(3 * time.Second))
-	_, _ = io.WriteString(extra, head)
-	res, err := http.ReadResponse(bufio.NewReader(extra), nil)
-	if err != nil || res.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("a refused stream: %v %v, want 503", res, err)
-	}
-	if _, err := extra.Write(full); err != nil && !errors.Is(err, yamux.ErrConnectionReset) && !errors.Is(err, yamux.ErrStreamClosed) {
-		t.Fatalf("writing to a refused stream: %v", err)
+	// A stream over the cap is reset at once.
+	if !h.reset(t, head) {
+		t.Fatal("a stream over the cap was not reset")
 	}
 
 	// The control stream still takes a large line.
@@ -979,7 +985,7 @@ func TestDataThatIsReadDoesNotCount(t *testing.T) {
 	defer b.Close()
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
-	client, err := yamux.Client(LimitSession(a, Limits{MaxBuffered: 1 << 20}), cfg)
+	client, err := yamux.Client(LimitSession(a, Limits{MaxOpen: 4}), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1012,7 +1018,7 @@ func TestDataThatIsReadDoesNotCount(t *testing.T) {
 		_ = st.Close()
 	}
 	if client.IsClosed() {
-		t.Fatal("data that was read counted against the bound")
+		t.Fatal("streams that ended counted against MaxOpen")
 	}
 }
 

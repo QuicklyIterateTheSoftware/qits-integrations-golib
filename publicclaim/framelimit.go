@@ -1,5 +1,28 @@
 package publicclaim
 
+// The limiter under the client's yamux session. What it bounds, by what
+// number, and who can reach each bound (each has a test):
+//
+//  1. Ping requests: PingBurst at once, PingsPerSecond after. Past it the
+//     session ends. Only qits-public itself sends pings.
+//  2. A stream qits-public opens is admitted only when Admit says so (a
+//     free slot under MaxStreams of the client). Otherwise it is reset at
+//     once: its frames never reach yamux, so it holds no bytes and starts
+//     no goroutine, and qits-public gets one RST. Anonymous clients reach
+//     this; qits-public answers that one request with 502.
+//  3. An admitted stream, and a stream this side opens (the control
+//     stream), hold at most yamux's window, 256 KiB. yamux ends the session
+//     if qits-public sends past it; only qits-public can.
+//  4. Open streams: at most MaxOpen tracked at once (admitted, closing, the
+//     control stream). A stream past it ends the session at once.
+//     qits-public opens at most 32 per session, so only a hostile one gets
+//     there. A frame for a stream not tracked is dropped.
+//  5. Resets waiting to be written: one per stream, at most 256; past
+//     that a reset is dropped (the stream ends on its own timeout).
+//  6. Writes: one with no progress for WriteTimeout ends the session, the
+//     proof that qits-public does not read. Nothing else ends it for a slow
+//     reader.
+
 import (
 	"encoding/binary"
 	"errors"
@@ -11,35 +34,36 @@ import (
 // yamux frame layout (hashicorp/yamux spec.md): a 12-byte header (version,
 // type, flags, stream id, length); a data frame carries length bytes.
 const (
-	yamuxHeader         = 12
-	yamuxTypeData       = 0
-	yamuxTypeWindowUpd  = 1
-	yamuxTypePing       = 2
-	yamuxFlagSYN        = 1
-	yamuxFlagFIN        = 4
-	yamuxFlagRST        = 8
-	yamuxWindow         = 256 << 10
-	yamuxMaxTrackStream = 1 << 16
+	yamuxHeader        = 12
+	yamuxTypeData      = 0
+	yamuxTypeWindowUpd = 1
+	yamuxTypePing      = 2
+	yamuxFlagSYN       = 1
+	yamuxFlagFIN       = 4
+	yamuxFlagRST       = 8
+	yamuxWindow        = 256 << 10
 )
 
 var (
 	// ErrPingFlood ends a connection whose peer sent pings faster than allowed.
 	ErrPingFlood = errors.New("publicclaim: the peer sent pings faster than allowed")
+	// ErrTooManyStreams ends a connection whose peer holds more streams
+	// open than MaxOpen.
+	ErrTooManyStreams = errors.New("publicclaim: the peer holds more streams open than allowed")
 	// ErrPeerNotReading ends a connection on which a write made no progress
 	// for the write timeout: the proof that the peer does not read.
 	ErrPeerNotReading = errors.New("publicclaim: a write to the peer made no progress for the write timeout")
 )
 
 // maxWaitingResets bounds the resets that wait to be written, one per
-// stream. Past it a reset is dropped: an unsent reset only delays cleanup
-// (the stream stays until its own timeout), so a slow peer never ends the
-// session through it.
+// stream.
 const maxWaitingResets = 256
 
 // Defaults of Limits.
 const (
 	DefaultPingsPerSecond = 5
 	DefaultPingBurst      = 20
+	DefaultMaxOpen        = 2*DefaultMaxStreams + 16
 )
 
 // Limits bound what the peer of a yamux session can make this side hold.
@@ -47,36 +71,22 @@ const (
 type Limits struct {
 	// PingsPerSecond and PingBurst bound ping requests.
 	PingsPerSecond, PingBurst int
+	// MaxOpen bounds the streams open at once; past it the session ends.
+	MaxOpen int
 	// WriteTimeout bounds each write to the peer; a write with no progress
 	// for this long ends the session. Default: DefaultWriteTimeout.
 	WriteTimeout time.Duration
-	// MaxBuffered bounds the bytes received and not yet read (window not
-	// yet returned) on the streams the peer opened and this side has not
-	// admitted yet, together. Default: 16 windows of 256 KiB. Admitted
-	// streams (see Admit) and the streams this side opened are outside it:
-	// yamux's window gives each its own allowance of 256 KiB, which no other
-	// stream can use.
-	MaxBuffered int64
+	// Admit is asked once for each stream the peer opens; false resets the
+	// stream at once. Release gives back the slot of a stream admitted but
+	// never handed on (see Handed) when the connection closes. Nil admits
+	// every stream.
+	Admit   func() bool
+	Release func()
 }
 
 // LimitSession wraps the connection under a yamux session. It reads the
-// frame headers as they pass both ways.
-//
-//   - Ping requests faster than the limits close the connection:
-//     hashicorp/yamux v0.1.2 starts one goroutine per ping. Only the peer
-//     itself sends pings, so this cannot be caused by a client of the peer.
-//   - A data frame that would put more than MaxBuffered bytes in the
-//     buffers of streams not yet admitted is not passed on: its stream is
-//     reset both ways (yamux here gets a reset in its place, the peer gets
-//     one too) and the session goes on. yamux gives every stream a fixed
-//     256 KiB window, so many streams nobody serves could hold far more.
-//     An admitted stream keeps its own window; a refused one (see Refuse)
-//     has its later data dropped.
-//
-// Data counts from its arrival until this side returns window for it, or
-// the stream ends (a reset either way, or FIN both ways). Both sides of the
-// qits-public session can use it: the client here, and qits-public itself,
-// which may import this package (qits-3523).
+// frame headers as they pass both ways and holds the bounds listed at the
+// top of this file. Both sides of the qits-public session can use it.
 func LimitSession(c net.Conn, l Limits) net.Conn {
 	return newLimited(c, l)
 }
@@ -88,36 +98,29 @@ func newLimited(c net.Conn, l Limits) *limited {
 	if l.PingBurst <= 0 {
 		l.PingBurst = DefaultPingBurst
 	}
+	if l.MaxOpen <= 0 {
+		l.MaxOpen = DefaultMaxOpen
+	}
 	if l.WriteTimeout <= 0 {
 		l.WriteTimeout = DefaultWriteTimeout
 	}
-	if l.MaxBuffered <= 0 {
-		l.MaxBuffered = 16 * yamuxWindow
+	if l.Admit == nil {
+		l.Admit = func() bool { return true }
+	}
+	if l.Release == nil {
+		l.Release = func() {}
 	}
 	p := &limited{Conn: c, l: l, tokens: float64(l.PingBurst), last: time.Now(),
-		streams: map[uint32]*tracked{}, raw: make([]byte, 32<<10),
+		streams: map[uint32]*tracked{}, held: map[uint32]bool{}, raw: make([]byte, 32<<10),
 		waiting: map[uint32]bool{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go p.flusher()
 	return p
 }
 
+// tracked is one open stream: it ends on a reset either way, or FIN both
+// ways.
 type tracked struct {
-	unread        int64
 	finIn, finOut bool
-	// admitted: outside the shared bound (served, or opened by this side);
-	// refused: its data is dropped; old: refused longer than refuseGrace
-	// ago and still open.
-	admitted, refused, old bool
-}
-
-// refuseGrace is how long a correct peer may take to close a refused
-// stream. One still open after it counts as lingering.
-const refuseGrace = 2 * time.Second
-
-type refusal struct {
-	id uint32
-	t  *tracked
-	at time.Time
 }
 
 // frames follows frame boundaries over one direction of the byte stream.
@@ -137,28 +140,24 @@ type limited struct {
 	pending []byte
 	readErr error
 
-	mu            sync.Mutex
-	in, out       frames
-	tokens        float64
-	last          time.Time
-	streams       map[uint32]*tracked
-	buffered      int64
-	err           error
-	resets        []uint32        // resets for the peer, written at the next frame boundary
-	waiting       map[uint32]bool // the ids in resets: one reset per stream
-	resetN        int             // streams reset over the bound, for the log
-	resetsDropped int             // resets not sent: the queue was full
-	young         []refusal       // refused streams within refuseGrace, oldest first
-	lingering     int             // refused streams open past refuseGrace
-	wake          chan struct{}   // wakes the one flusher; buffer 1
-	done          chan struct{}   // closed with the connection
-	closing       sync.Once
+	mu      sync.Mutex
+	in, out frames
+	tokens  float64
+	last    time.Time
+	streams map[uint32]*tracked
+	held    map[uint32]bool // admitted, not yet handed on: their slots
+	err     error
+	resets  []uint32        // resets for the peer, written at the next frame boundary
+	waiting map[uint32]bool // the ids in resets: one reset per stream
+	refused int             // streams reset at once, for the log
+	wake    chan struct{}   // wakes the one flusher; buffer 1
+	done    chan struct{}   // closed with the connection
+	closing sync.Once
 
 	wmu sync.Mutex // one writer at a time: yamux's sendLoop or a reset
 }
 
-// Read passes the frames on, with a reset in place of a frame over the
-// bound.
+// Read passes the frames on, without those of refused streams.
 func (p *limited) Read(b []byte) (int, error) {
 	for len(p.pending) == 0 {
 		if p.readErr != nil {
@@ -187,7 +186,7 @@ func (p *limited) incoming(b []byte) ([]byte, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	out := make([]byte, 0, len(b)+yamuxHeader)
+	out := make([]byte, 0, len(b))
 	f := &p.in
 	for len(b) > 0 {
 		if f.skip > 0 {
@@ -209,173 +208,85 @@ func (p *limited) incoming(b []byte) ([]byte, error) {
 		typ := f.head[1]
 		flags := binary.BigEndian.Uint16(f.head[2:4])
 		id := binary.BigEndian.Uint32(f.head[4:8])
-		length := binary.BigEndian.Uint32(f.head[8:12])
-		f.swallow = false
 		if typ == yamuxTypeData {
-			f.skip = length
+			f.skip = binary.BigEndian.Uint32(f.head[8:12])
 		}
-		act, err := p.received(typ, flags, id, length)
+		pass, err := p.received(typ, flags, id)
 		if err != nil {
 			p.err = err
 			return nil, err
 		}
-		if act == framePass {
+		f.swallow = !pass
+		if pass {
 			out = append(out, f.head[:]...)
-			continue
 		}
-		if act == frameStrip {
-			// A refused stream: its data is dropped, its flags (a FIN)
-			// still reach yamux, in a frame with no data.
-			f.swallow = true
-			var h [yamuxHeader]byte
-			copy(h[:8], f.head[:8])
-			out = append(out, h[:]...)
-			continue
-		}
-		// Over the bound: yamux gets a reset for the stream instead of the
-		// frame (a reset for a stream it does not know is ignored), and the
-		// body is dropped.
-		f.swallow = true
-		var rst [yamuxHeader]byte
-		rst[1] = yamuxTypeWindowUpd
-		binary.BigEndian.PutUint16(rst[2:4], yamuxFlagRST)
-		binary.BigEndian.PutUint32(rst[4:8], id)
-		out = append(out, rst[:]...)
 	}
 	return out, nil
 }
 
-// What becomes of a frame from the peer.
-const (
-	framePass  = iota // passed on
-	frameReset        // its stream is reset both ways, the frame dropped
-	frameStrip        // its data dropped, its flags passed on
-)
-
-// received accounts for one frame from the peer.
-func (p *limited) received(typ byte, flags uint16, id, length uint32) (int, error) {
+// received accounts for one frame from the peer; false: drop it.
+func (p *limited) received(typ byte, flags uint16, id uint32) (bool, error) {
 	if typ == yamuxTypePing {
 		if flags&yamuxFlagSYN == 0 {
-			return framePass, nil
+			return true, nil
 		}
 		now := time.Now()
 		p.tokens = min(float64(p.l.PingBurst), p.tokens+now.Sub(p.last).Seconds()*float64(p.l.PingsPerSecond))
 		p.last = now
 		if p.tokens < 1 {
-			return frameReset, ErrPingFlood
+			return false, ErrPingFlood
 		}
 		p.tokens--
-		return framePass, nil
+		return true, nil
 	}
 	if typ != yamuxTypeData && typ != yamuxTypeWindowUpd {
-		return framePass, nil
+		return true, nil
 	}
-	t := p.stream(id, flags)
-	if t == nil {
-		return framePass, nil
-	}
-	act := framePass
-	if typ == yamuxTypeData && length > 0 {
-		if t.refused {
-			// A refused stream never needs data: it is dropped, not kept;
-			// its flags are still handled below.
-			act = frameStrip
-		} else if !t.admitted && p.buffered+int64(length) > p.l.MaxBuffered {
-			p.end(id, t)
-			p.resetN++
-			if err := p.queueReset(id); err != nil {
-				return frameReset, err
-			}
-			return frameReset, nil
-		} else {
-			t.unread += int64(length)
-			if !t.admitted {
-				p.buffered += int64(length)
-			}
-		}
-	}
-	if flags&yamuxFlagFIN != 0 {
-		t.finIn = true
-	}
-	if flags&yamuxFlagRST != 0 || (t.finIn && t.finOut) {
-		p.end(id, t)
-	}
-	return act, nil
-}
-
-// stream returns the tracked stream, opening it on SYN; unknown ids are
-// not tracked: yamux drops their data.
-func (p *limited) stream(id uint32, flags uint16) *tracked {
 	t := p.streams[id]
-	if t == nil && flags&yamuxFlagSYN != 0 && len(p.streams) < yamuxMaxTrackStream {
+	if t == nil {
+		if flags&yamuxFlagSYN == 0 || flags&yamuxFlagRST != 0 {
+			return false, nil // refused, ended or never opened
+		}
+		if len(p.streams) >= p.l.MaxOpen {
+			return false, ErrTooManyStreams
+		}
+		if !p.l.Admit() {
+			p.refused++
+			p.queueReset(id)
+			return false, nil
+		}
 		t = &tracked{}
 		p.streams[id] = t
+		p.held[id] = true
 	}
-	return t
+	p.flags(id, t, flags, true)
+	return true, nil
 }
 
-func (p *limited) end(id uint32, t *tracked) {
-	if !t.admitted {
-		p.buffered -= t.unread
-	}
-	if t.old {
-		p.lingering--
-		t.old = false
-	}
-	delete(p.streams, id)
-}
-
-// Admit takes a stream the peer opened out of the shared bound: it is
-// served, and its own window is its allowance.
-func (p *limited) Admit(id uint32) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if t := p.streams[id]; t != nil && !t.admitted {
-		t.admitted = true
-		p.buffered -= t.unread
-	}
-}
-
-// Refuse marks a stream this side will not serve: its later data is
-// dropped before yamux sees it (its flags still pass), so it holds nothing
-// more, and its 503 still reaches the peer. What it already holds leaves
-// the shared bound at once.
-func (p *limited) Refuse(id uint32) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	t := p.streams[id]
-	if t == nil || t.refused {
-		return
-	}
-	t.refused = true
-	// What it holds leaves the shared bound now; nothing more is counted.
-	if !t.admitted {
-		p.buffered -= t.unread
-		t.admitted = true
-	}
-	t.unread = 0
-	p.young = append(p.young, refusal{id: id, t: t, at: time.Now()})
-}
-
-// Lingering counts refused streams the peer kept open past refuseGrace.
-// A correct peer closes a refused stream at once, so only a hostile one
-// makes this grow, whatever its clients do.
-func (p *limited) Lingering() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cutoff := time.Now().Add(-refuseGrace)
-	i := 0
-	for ; i < len(p.young) && p.young[i].at.Before(cutoff); i++ {
-		r := p.young[i]
-		if p.streams[r.id] == r.t {
-			r.t.old = true
-			p.lingering++
+// flags ends a stream on a reset either way, or FIN both ways.
+func (p *limited) flags(id uint32, t *tracked, flags uint16, in bool) {
+	if flags&yamuxFlagFIN != 0 {
+		if in {
+			t.finIn = true
+		} else {
+			t.finOut = true
 		}
 	}
-	if i > 0 {
-		p.young = append(p.young[:0], p.young[i:]...)
+	if flags&yamuxFlagRST != 0 || (t.finIn && t.finOut) {
+		delete(p.streams, id)
 	}
-	return p.lingering
+}
+
+// Handed reports that the stream was handed on: its slot now belongs to
+// whoever took it. False: the connection closed and released the slot.
+func (p *limited) Handed(id uint32) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.held[id] {
+		return false
+	}
+	delete(p.held, id)
+	return true
 }
 
 func (p *limited) Write(b []byte) (int, error) {
@@ -413,13 +324,9 @@ func (p *limited) write(b []byte) (int, error) {
 
 // queueReset queues one reset for the peer and wakes the flusher; mu is
 // held. Past maxWaitingResets the reset is dropped, never the session.
-func (p *limited) queueReset(id uint32) error {
-	if p.waiting[id] {
-		return nil
-	}
-	if len(p.resets) >= maxWaitingResets {
-		p.resetsDropped++
-		return nil
+func (p *limited) queueReset(id uint32) {
+	if p.waiting[id] || len(p.resets) >= maxWaitingResets {
+		return
 	}
 	p.waiting[id] = true
 	p.resets = append(p.resets, id)
@@ -427,7 +334,6 @@ func (p *limited) queueReset(id uint32) error {
 	case p.wake <- struct{}{}:
 	default: // already woken
 	}
-	return nil
 }
 
 // flusher is the one goroutine that writes resets the reader queued, when
@@ -449,9 +355,19 @@ func (p *limited) flusher() {
 	}
 }
 
-// Close closes the connection and ends the flusher.
+// Close closes the connection, ends the flusher and releases the slots of
+// streams admitted but never handed on.
 func (p *limited) Close() error {
-	p.closing.Do(func() { close(p.done) })
+	p.closing.Do(func() {
+		close(p.done)
+		p.mu.Lock()
+		n := len(p.held)
+		clear(p.held)
+		p.mu.Unlock()
+		for range n {
+			p.l.Release()
+		}
+	})
 	return p.Conn.Close()
 }
 
@@ -505,31 +421,19 @@ func (f *frames) next(b []byte, on func(typ byte, flags uint16, id, length uint3
 	return nil
 }
 
-func (p *limited) sent(typ byte, flags uint16, id, length uint32) {
+func (p *limited) sent(typ byte, flags uint16, id, _ uint32) {
 	if typ != yamuxTypeData && typ != yamuxTypeWindowUpd {
 		return
 	}
-	t := p.stream(id, flags)
+	t := p.streams[id]
 	if t == nil {
-		return
-	}
-	if flags&yamuxFlagSYN != 0 {
-		t.admitted = true // a stream this side opened: the control stream
-	}
-	if typ == yamuxTypeWindowUpd {
-		// Window returned: the bytes were read.
-		freed := min(int64(length), t.unread)
-		t.unread -= freed
-		if !t.admitted {
-			p.buffered -= freed
+		if flags&yamuxFlagSYN == 0 {
+			return
 		}
+		t = &tracked{} // a stream this side opens: the control stream
+		p.streams[id] = t
 	}
-	if flags&yamuxFlagFIN != 0 {
-		t.finOut = true
-	}
-	if flags&yamuxFlagRST != 0 || (t.finIn && t.finOut) {
-		p.end(id, t)
-	}
+	p.flags(id, t, flags, false)
 }
 
 // Err says why the connection was closed here, or nil.
@@ -539,9 +443,9 @@ func (p *limited) Err() error {
 	return p.err
 }
 
-// ResetsOverBound counts the streams reset because they passed MaxBuffered.
-func (p *limited) ResetsOverBound() int {
+// Refused counts the streams reset at once because Admit said no.
+func (p *limited) Refused() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.resetN
+	return p.refused
 }
