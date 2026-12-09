@@ -1,8 +1,10 @@
 // Package cors gives a service the CORS rules the platform edge applied, so a
 // service that terminates its own TLS (qits-3260) answers browsers the same.
 //
-//   - An Origin under the platform domain, at any depth, or the domain itself,
-//     https and no port, is echoed with Access-Control-Allow-Credentials.
+//   - An Origin that is a private platform page (qits.domain or
+//     <app>.qits.domain, see admitsOrigin), https and no port, is echoed
+//     with Access-Control-Allow-Credentials. qits-public's host and "null"
+//     never are (qits-3523).
 //   - A loopback page (http://localhost[:port], http://127.0.0.1[:port]) is
 //     echoed without credentials: an SPA under ng serve calls with a bearer,
 //     never with the session cookie (owner ruling, epic qits-112).
@@ -79,7 +81,7 @@ func isPreflight(r *http.Request) bool {
 // applyRule writes the rule onto one response's headers: every Access-Control-*
 // header is dropped, then this package's own are written. origin is the
 // admitted origin, or "" for a foreign or absent one; credentials is true
-// under the domain and false for a loopback page; pre is the preflight being
+// for a private platform page and false for a loopback page; pre is the preflight being
 // answered, or nil.
 func applyRule(h http.Header, origin string, credentials bool, pre *preflight) {
 	for name := range h {

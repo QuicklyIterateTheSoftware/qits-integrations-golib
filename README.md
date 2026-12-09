@@ -11,7 +11,7 @@ std-lib-first packages.
 | `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. | none (yamux over mTLS on the public port) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
-| `cors` | The edge's CORS rules: origins under the domain with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
+| `cors` | The edge's CORS rules: the platform's private pages with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
 | `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`, `X-Qits-Origin-Trace-Id`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
@@ -135,20 +135,26 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
     that is presented is always checked.
   - A browser WebSocket's `['qits.bearer', <token>]` subprotocol offer moves
     into `Authorization` (403 from a page that is neither on the loopback nor
-    under the domain).
+    a private platform page, see `cors`).
   - Every inbound `X-Qits-*` header is removed unless the caller presented a
     JWT bearer with `qits:system`.
 - `DockerRealm` serves the docker token endpoint (`GET|POST /token`): Basic
   in, `{token, access_token, expires_in, issued_at}` out. Set
   `Normalizer.Realm`, so a 401 names `https://<host>/token`.
 - `SessionGate.Middleware`, for routes that serve pages: the `qits-session`
-  cookie, introspected at `<idp>/api/sessions/introspect` with the service's
+  cookie (the configured `CookieName`), read from the raw `Cookie` lines by
+  one strict reader: when the name appears more than once, in any spelling a
+  lenient reader also accepts (after `,` or whitespace, another case, a second
+  `Cookie` line), the request has no session, because a host under the domain
+  can plant a second cookie that browsers send first. It is introspected at `<idp>/api/sessions/introspect` with the service's
   own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
   session a navigation gets 302 to `https://idp.qits.<domain>/idp/login?return_host=…&return_path=…`,
   anything else 401. A WebSocket upgrade, or a method other than GET, HEAD and
   OPTIONS, that relies on the cookie alone gets 403 unless its `Origin`
-  (without one, on a navigation, its `Referer`) is a page under the domain; a
-  loopback page never counts for the cookie.
+  (without one, on a navigation, its `Referer`) is a private platform page
+  (see `cors`); a loopback page never counts for the cookie. The return host
+  is never qits-public's `public.qits.<domain>`; that name falls back to
+  `qits.<domain>`. A 401 never names qits-public's host as a realm.
 
 The service's own `Validator.Middleware(roles…)` stays as it is behind them.
 `Normalizer` without a `Validator`, and `SessionGate` without the service's idp
@@ -489,9 +495,17 @@ client parses each request itself and checks it before `Handler` sees it:
 ## cors
 
 `cors.Middleware(domain)` (domain `QITS_DOMAIN` when empty) gives browsers the
-edge's rules (`EdgeCors`): an `Origin` under the domain at any depth, or the
-domain itself, https and no port, is echoed with
-`Access-Control-Allow-Credentials`; a loopback page (`http://localhost[:port]`,
+edge's rules (`EdgeCors`), narrowed (qits-3523): an `Origin` that is a
+private platform page, https and no port, is echoed with
+`Access-Control-Allow-Credentials`. A private page is the door
+`qits.<domain>`, or one application `<app>.qits.<domain>` (one label).
+Never admitted: the apex `<domain>` and `node.<domain>` (both resolve to the
+public address, where qits-public answers), qits-public's
+`public.qits.<domain>` (it serves the public internet and may be hostile) and
+any name under it, `Origin: null`, deeper names, and other projects' hosts.
+The same rule decides the `SessionGate` origin check, the WebSocket bearer
+and the `SessionGate` login return host (any other host returns to
+`qits.<domain>`); a loopback page (`http://localhost[:port]`,
 `http://127.0.0.1[:port]`) is echoed without credentials; other origins get no
 `Access-Control-Allow-Origin`. An admitted preflight is answered 204 before any
 auth (max-age 600). The middleware owns every `Access-Control-*` header, sets
@@ -572,9 +586,10 @@ Content-Disposition, Link`.
   token and tries once more when the body can be replayed.
 - **The bearer goes only to platform hosts.** It is the service's qits:system
   credential, so `Transport` attaches it only where `BearerAllowed` says: https
-  on the default port to `qits.$QITS_DOMAIN` or a host ending in
-  `.qits.$QITS_DOMAIN`, plus the origins in `Transport.AllowedHosts` (for
-  example `http://dev-qits-idp:8080`). Look-alikes (`qits.<domain>.evil.com`,
+  on the default port to `qits.$QITS_DOMAIN` or `<app>.qits.$QITS_DOMAIN` with
+  one label, plus the origins in `Transport.AllowedHosts` (for
+  example `http://dev-qits-idp:8080`). qits-public's `public.qits.$QITS_DOMAIN`
+  and every name under it never get the bearer, even when listed. Look-alikes (`qits.<domain>.evil.com`,
   `evilqits.<domain>`), plain http and other ports get none, and no token is
   fetched for them. A redirect to another host carries no Authorization header,
   not even one the caller set. Do not use this client for outside URLs except

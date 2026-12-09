@@ -55,11 +55,11 @@ func SessionFrom(ctx context.Context) *Session {
 //
 // A WebSocket upgrade, or a request with a method other than GET, HEAD and
 // OPTIONS, that relies on the cookie gets 403 unless its Origin (without one,
-// on a navigation, its Referer) is a page under the domain; a loopback page
+// on a navigation, its Referer) is a private platform page (admitsOrigin); a loopback page
 // never counts for the cookie.
 //
-// The return host is the request's host when it is the domain or at most
-// three labels under it, else qits.<domain>. The return path is a same-origin
+// The return host is the request's host when it is a private application
+// host (qits.<domain> or <app>.qits.<domain>, no port), else qits.<domain>. The return path is a same-origin
 // path only. Put it in front of the Normalizer.
 type SessionGate struct {
 	// Client is this service's own idp client. Required.
@@ -245,12 +245,62 @@ func headerSafe(v string) bool {
 	return true
 }
 
+// cookieValue is the one reader of the session cookie (tenth review). It
+// reads the raw Cookie lines itself, never through r.Cookie. When the name
+// appears more than once, in any spelling a lenient reader would also take
+// for it (after a ',', after whitespace, in another case, in a second Cookie
+// line), the request carries no session: a sibling host under the domain can
+// plant a second cookie with a longer Path, which browsers send first. A
+// single clean pair "name=value" (value optionally quoted, cookie-octets
+// only) is the session; anything else is none.
 func cookieValue(r *http.Request, name string) string {
-	c, err := r.Cookie(name)
-	if err != nil {
+	return sessionCookie(r.Header.Values("Cookie"), name)
+}
+
+func sessionCookie(lines []string, name string) string {
+	if name == "" {
 		return ""
 	}
-	return strings.Trim(c.Value, `"`)
+	lower := strings.ToLower(name)
+	seen, value := 0, ""
+	for _, line := range lines {
+		l := strings.ToLower(line)
+		for i := 0; ; {
+			j := strings.Index(l[i:], lower)
+			if j < 0 {
+				break
+			}
+			at := i + j
+			i = at + len(lower)
+			if at > 0 && !strings.ContainsRune(" \t;,\"", rune(l[at-1])) {
+				continue
+			}
+			rest := strings.TrimLeft(l[i:], " \t")
+			if !strings.HasPrefix(rest, "=") {
+				continue
+			}
+			seen++
+		}
+		for _, pair := range strings.Split(line, ";") {
+			pair = strings.TrimPrefix(pair, " ")
+			if v, ok := strings.CutPrefix(pair, name+"="); ok {
+				value = v
+			}
+		}
+	}
+	if seen != 1 {
+		return ""
+	}
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c >= 0x7f || c == '"' || c == ',' || c == ';' || c == '\\' {
+			return ""
+		}
+	}
+	return value
 }
 
 // needsOrigin: a WebSocket upgrade, or a method that is not safe.
@@ -263,7 +313,7 @@ func needsOrigin(r *http.Request) bool {
 }
 
 // sameSite reports whether the request's Origin passes the CORS rule with
-// credentials (under the domain; never a loopback page). Without an Origin,
+// credentials (a private platform page; never a loopback page). Without an Origin,
 // a navigation is judged by the origin of its Referer.
 func (g *SessionGate) sameSite(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
@@ -312,13 +362,12 @@ func (g *SessionGate) loginLocation(r *http.Request) string {
 		"?return_host=" + url.QueryEscape(host) + "&return_path=" + url.QueryEscape(redirectTarget(r.URL.RequestURI()))
 }
 
-// browserHost: the domain itself, or at most three labels under it, no port.
+// browserHost: a private application host, qits.domain or <app>.qits.domain
+// (one label, not qits-public's), with no port. Never the apex or
+// node.domain: both resolve to the public address, where qits-public answers
+// (ninth review).
 func browserHost(host, domain string) bool {
-	if host == domain {
-		return true
-	}
-	lead, ok := strings.CutSuffix(host, "."+domain)
-	return ok && lead != "" && strings.Count(lead, ".") < 3
+	return !strings.Contains(host, ":") && privateHost(host, domain)
 }
 
 // authorityOf is a Host header as a lower-case host[:port], or "" when it is

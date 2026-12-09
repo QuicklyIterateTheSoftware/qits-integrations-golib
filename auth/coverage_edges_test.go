@@ -79,7 +79,9 @@ func TestReadSessionRefusesWhatCannotBeAHeader(t *testing.T) {
 }
 
 func TestLoginLocationHelpers(t *testing.T) {
-	if !browserHost("example.test", "example.test") || browserHost("a.b.c.d.example.test", "example.test") {
+	if browserHost("example.test", "example.test") || browserHost("a.b.c.d.example.test", "example.test") ||
+		browserHost("public.qits.example.test", "example.test") || browserHost("x.public.qits.example.test", "example.test") ||
+		!browserHost("ci.qits.example.test", "example.test") {
 		t.Fatal("browserHost")
 	}
 	for raw, want := range map[string]string{

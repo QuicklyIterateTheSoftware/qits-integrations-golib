@@ -23,7 +23,7 @@ func upstream(w http.ResponseWriter, _ *http.Request) {
 }
 
 func TestAnOriginUnderTheDomainIsEchoedWithCredentials(t *testing.T) {
-	for _, origin := range []string{"https://ci.qits.example.test", "https://a.b.c.d.example.test", "https://example.test", "https://CI.qits.Example.Test"} {
+	for _, origin := range []string{"https://ci.qits.example.test", "https://qits.example.test", "https://CI.qits.Example.Test"} {
 		r := httptest.NewRequest("GET", "/x", nil)
 		r.Header.Set("Origin", origin)
 		rec := serve(t, r, upstream)
@@ -56,6 +56,10 @@ func TestAForeignOriginGetsNoAllowOrigin(t *testing.T) {
 		"https://evil.test", "https://example.test.evil.test", "https://evilexample.test",
 		"http://ci.qits.example.test", "https://ci.qits.example.test:8443", "https://ci.qits.example.test/",
 		"https://localhost:4200", "http://localhost.evil.test", "http://localhost:99999", "http://127.0.0.1:80x", "",
+		// qits-3523: qits-public's host may be hostile; "null" (a sandboxed or
+		// file page) and other names under the domain are no platform page.
+		"https://public.qits.example.test", "https://x.public.qits.example.test", "null",
+		"https://a.b.c.d.example.test", "https://app.acme.example.test",
 	} {
 		r := httptest.NewRequest("GET", "/x", nil)
 		if origin != "" {
@@ -104,9 +108,9 @@ func TestAForeignPreflightReachesTheHandler(t *testing.T) {
 
 func TestAHandlerThatWritesNothingStillGetsTheRule(t *testing.T) {
 	r := httptest.NewRequest("GET", "/x", nil)
-	r.Header.Set("Origin", "https://example.test")
+	r.Header.Set("Origin", "https://qits.example.test")
 	h := serve(t, r, func(http.ResponseWriter, *http.Request) {}).Header()
-	if h.Get(AllowOrigin) != "https://example.test" {
+	if h.Get(AllowOrigin) != "https://qits.example.test" {
 		t.Fatalf("headers = %v", h)
 	}
 }

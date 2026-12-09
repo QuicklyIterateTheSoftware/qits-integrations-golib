@@ -14,7 +14,7 @@ func TestBearerAllowed(t *testing.T) {
 		"https://git.qits.example.org/x":        true,
 		"https://GIT.QITS.example.org:443/x":    true,
 		"https://qits.example.org/":             true,
-		"https://a.b.qits.example.org/":         true,
+		"https://a.b.qits.example.org/":         false, // one label only (tenth review)
 		"https://qits.example.org.evil.com/":    false,
 		"https://git.qits.example.org.evil.com": false,
 		"https://evilqits.example.org/":         false,

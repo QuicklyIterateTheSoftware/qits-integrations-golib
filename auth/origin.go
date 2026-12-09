@@ -5,16 +5,23 @@ package auth
 // root holds the copies equal.
 
 import (
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 )
 
-// admitsOrigin reports whether origin is a page of the platform itself: https,
-// no port, and a host that is domain or ends in .domain, at any depth.
-// domain is QITS_DOMAIN when empty. The edge used the same anchor for CORS,
-// the WebSocket bearer and the login return (EdgeSessions.admitsOrigin).
+// publicHostLabel is qits-public's label: it serves the public internet at
+// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// every file that decides whether a host is the platform's (publicHostRule in
+// the root test holds them equal).
+const publicHostLabel = "public"
+
+// admitsOrigin reports whether origin is a private page of the platform, one
+// that may call with the session cookie: https, no port, and a host that is
+// the platform's door (qits.domain) or one application of it
+// (<app>.qits.domain, one label). qits-public's host is never admitted, nor
+// the apex or node.domain (both resolve to the public address), a deeper
+// name, another project's host or "null". domain is QITS_DOMAIN when empty.
 func admitsOrigin(origin, domain string) bool {
 	if domain == "" {
 		domain = os.Getenv("QITS_DOMAIN")
@@ -23,16 +30,55 @@ func admitsOrigin(origin, domain string) bool {
 	if origin == "" || domain == "" {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" ||
-		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() != "" || u.Host == "" {
+	// Read by hand, not through url.Parse, which accepts an empty port
+	// ("host:") and an empty query or fragment ("host?", "host#"): an Origin
+	// is "https://" and a bare host, nothing else (tenth review).
+	const scheme = "https://"
+	if len(origin) <= len(scheme) || !strings.EqualFold(origin[:len(scheme)], scheme) {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == domain {
+	host := origin[len(scheme):]
+	if strings.ContainsAny(host, ":/?#@[]\\%") {
+		return false
+	}
+	return privateHost(strings.ToLower(host), domain)
+}
+
+// privateHost reports whether host is qits.domain or <app>.qits.domain with
+// one label that is not qits-public's: a private application host.
+func privateHost(host, domain string) bool {
+	door := "qits." + domain
+	if host == door {
 		return true
 	}
-	return strings.HasSuffix(host, "."+domain) && len(host) > len(domain)+1 && !strings.HasPrefix(host, ".")
+	app, ok := strings.CutSuffix(host, "."+door)
+	return ok && app != publicHostLabel && hostLabel(app)
+}
+
+// isPublicHost reports whether host (no port) is qits-public's,
+// public.qits.domain, or a name under it. domain is QITS_DOMAIN when empty.
+func isPublicHost(host, domain string) bool {
+	if domain == "" {
+		domain = os.Getenv("QITS_DOMAIN")
+	}
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	public := publicHostLabel + ".qits." + domain
+	return domain != "" && (host == public || strings.HasSuffix(host, "."+public))
+}
+
+// hostLabel: one DNS label, [a-z0-9] with inner '-'.
+func hostLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // isLoopback reports whether origin is a page served from this machine's

@@ -144,13 +144,19 @@ type Options struct {
 	PlatformCookies []string
 }
 
+// publicHostLabel is qits-public's label: it serves the public internet at
+// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// every file that decides whether a host is the platform's (publicHostRule in
+// the root test holds them equal).
+const publicHostLabel = "public"
+
 // DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
 func DefaultAddress() string {
 	d := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
 	if d == "" {
 		return ""
 	}
-	return "public.qits." + d + ":" + DefaultPort
+	return publicHostLabel + ".qits." + d + ":" + DefaultPort
 }
 
 // Serve claims the prefixes on qits-public and serves the requests until ctx

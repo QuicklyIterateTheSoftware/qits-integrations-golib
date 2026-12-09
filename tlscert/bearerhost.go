@@ -13,16 +13,32 @@ import (
 	"strings"
 )
 
+// publicHostLabel is qits-public's label: it serves the public internet at
+// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// every file that decides whether a host is the platform's (publicHostRule in
+// the root test holds them equal).
+const publicHostLabel = "public"
+
 // BearerAllowed reports whether the service's own bearer may be sent to u.
 //
 // Allowed are https URLs on the default port whose host is qits.<domain> or
-// ends in .qits.<domain> (domain is QITS_DOMAIN when empty), and the origins
-// listed in allowedHosts. An allowedHosts entry is an origin,
+// <app>.qits.<domain> with one label (domain is QITS_DOMAIN when empty), and the origins
+// listed in allowedHosts. qits-public's host, public.qits.<domain>, and every
+// name under it never get the bearer, not even when listed. An allowedHosts entry is an origin,
 // "scheme://host[:port]", or a bare host, which means https on the default
 // port; it matches exactly. Everything else gets no bearer: another host, a
 // look-alike such as qits.<domain>.evil.com, plain http, another port.
 func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	if u == nil || u.Host == "" {
+		return false
+	}
+	if domain == "" {
+		domain = os.Getenv("QITS_DOMAIN")
+	}
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	public := publicHostLabel + ".qits." + domain
+	if domain != "" && (host == public || strings.HasSuffix(host, "."+public)) {
 		return false
 	}
 	origin := normaliseOrigin(u.Scheme, u.Host)
@@ -35,19 +51,33 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 			return true
 		}
 	}
-	if domain == "" {
-		domain = os.Getenv("QITS_DOMAIN")
-	}
-	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
 	if domain == "" || !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	platform := "qits." + domain
-	return host == platform || strings.HasSuffix(host, "."+platform)
+	if host == platform {
+		return true
+	}
+	// One label under qits.<domain>, not qits-public's (tenth review).
+	app, ok := strings.CutSuffix(host, "."+platform)
+	return ok && app != publicHostLabel && bearerLabel(app)
+}
+
+// bearerLabel: one DNS label, [a-z0-9] with inner '-'.
+func bearerLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func normaliseOrigin(scheme, host string) string {
