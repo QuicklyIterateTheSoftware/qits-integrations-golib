@@ -395,7 +395,7 @@ client parses each request itself and checks it before `Handler` sees it:
   with `Connection: close` and reads nothing after it.
 - **Headers: an allowlist.** Only these request headers from qits-public
   reach `Handler`: `Accept`, `Accept-Charset`, `Accept-Encoding`,
-  `Accept-Language`, `Authorization`, `Cache-Control`, `Pragma`,
+  `Accept-Language`, `Cache-Control`, `Pragma`,
   `Content-Type`, `Content-Length`, `Content-Encoding`, `Content-Language`,
   `Cookie`, `User-Agent`, `Origin`, `Referer`, `If-Match`, `If-None-Match`,
   `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`, `Range`, `DNT`,
@@ -405,8 +405,14 @@ client parses each request itself and checks it before `Handler` sees it:
   `X-Original-URL`, `X-HTTP-Method-Override`, `traceparent` (a public caller
   does not join the platform's traces), and every name with `_`. To let one
   more header through, name it in `ExtraHeaders`, exactly; a wildcard, a
-  name with `_`, `X-Qits-*`, `X-Forwarded-*`, `Forwarded`, `Host` or a
-  hop-by-hop name refuses to start. Then the client sets `Host` and
+  name with `_`, `X-Qits-*`, `X-Forwarded-*`, `Forwarded`, `Host`,
+  `Authorization` or a hop-by-hop name refuses to start.
+- **Anonymous, always.** `Authorization` never reaches `Handler`, and the
+  platform's own cookies (`qits-session`, `qits-device`, names matched
+  without case) are taken out of `Cookie`; other cookies pass. So no
+  platform credential can authenticate a public request, whatever the
+  public caller or qits-public sends: put no `SessionGate` or `Normalizer`
+  in front of `Handler` expecting to find a user there. Then the client sets `Host` and
   `X-Forwarded-Host` to `PublicHost` (default `ServerName`, the public
   name), `X-Forwarded-Proto: https`, and `X-Qits-Public-Prefix` to the
   claimed prefix the path matched. `X-Qits-Public-Prefix` is on every public

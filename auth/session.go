@@ -14,7 +14,10 @@ import (
 
 // Defaults of the SessionGate.
 const (
-	DefaultSessionCookie     = "qits-session"
+	DefaultSessionCookie = "qits-session"
+	// DeviceCookie is idp's remembered-browser credential (idp's
+	// DeviceCookie.NAME); no service reads it, and none may pass it on.
+	DeviceCookie             = "qits-device"
 	DefaultLoginPath         = "/idp/login"
 	DefaultSessionTTL        = 30 * time.Second
 	DefaultSessionStaleGrace = 60 * time.Second

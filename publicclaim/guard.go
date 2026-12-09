@@ -56,9 +56,12 @@ var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 // allowlist: X-Real-IP, Via, X-Original-URL, X-HTTP-Method-Override and
 // names nobody thought of yet never pass). traceparent and tracestate are
 // dropped too: a public caller does not join the platform's traces.
+// Authorization is dropped, and the platform's own cookies are taken out of
+// Cookie (see publicCookies): a public request reaches Handler anonymous, so
+// no platform credential can authenticate it, whatever it carries.
 var allowed = map[string]bool{
 	"accept": true, "accept-charset": true, "accept-encoding": true, "accept-language": true,
-	"authorization": true, "cache-control": true, "pragma": true,
+	"cache-control": true, "pragma": true,
 	"content-type": true, "content-length": true, "content-encoding": true, "content-language": true,
 	"cookie": true, "user-agent": true, "origin": true, "referer": true,
 	"if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
@@ -80,15 +83,15 @@ func headerAllowed(name string, extra map[string]bool) bool {
 }
 
 // checkExtraHeaders validates Options.ExtraHeaders: exact names, never a
-// wildcard, '_', X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop
-// header.
+// wildcard, '_', X-Qits-*, X-Forwarded-*, Forwarded, Host, Authorization or
+// a hop-by-hop header.
 func checkExtraHeaders(names []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, n := range names {
 		lower := strings.ToLower(strings.TrimSpace(n))
 		bad := lower == "" || strings.ContainsAny(lower, "*_ :") ||
 			strings.HasPrefix(lower, "x-qits-") || strings.HasPrefix(lower, "x-forwarded-") ||
-			lower == "forwarded" || lower == "host" || hopByHop[lower]
+			lower == "forwarded" || lower == "host" || lower == "authorization" || hopByHop[lower]
 		if bad {
 			return nil, fmt.Errorf("publicclaim: ExtraHeaders may not name %q", n)
 		}
@@ -172,12 +175,49 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header[name] = v
 		}
 	}
+	publicCookies(out.Header)
 	out.Host = g.publicHost
 	out.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
 	out.Header.Set("X-Forwarded-Proto", "https")
 	out.Header.Set("X-Forwarded-Host", g.publicHost)
 	out.Header.Set(PrefixHeader, prefix)
 	g.next.ServeHTTP(w, out)
+}
+
+// platformCookies are the platform's credentials: a public request never
+// carries them to Handler. Names are matched without case, as some readers
+// do. They are auth.DefaultSessionCookie and auth.DeviceCookie: no package
+// of this module imports another (README, "Module path"), so
+// TestPlatformCookiesAreAuthsNames reads them from auth/session.go.
+var platformCookies = []string{"qits-session", "qits-device"}
+
+// publicCookies takes the platform's cookies out of the Cookie headers and
+// joins what is left into one.
+func publicCookies(h http.Header) {
+	var kept []string
+	for _, line := range h.Values("Cookie") {
+		for _, pair := range strings.Split(line, ";") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			name, _, _ := strings.Cut(pair, "=")
+			name = strings.TrimSpace(name)
+			drop := false
+			for _, p := range platformCookies {
+				if strings.EqualFold(name, p) {
+					drop = true
+				}
+			}
+			if !drop {
+				kept = append(kept, pair)
+			}
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
 }
 
 // match is the longest claimed prefix that covers p on a segment boundary,

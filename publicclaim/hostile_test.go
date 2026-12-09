@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -313,7 +314,6 @@ func TestHeadersQitsPublicCouldForgeAreReplaced(t *testing.T) {
 		"X-Forwarded-Host":     {publicName},
 		"X-Forwarded-Proto":    {"https"},
 		"X-Qits-Public-Prefix": {"/svc/api/public"},
-		"Authorization":        {"Bearer kept"},
 		"Accept":               {"text/html"},
 		"Sec-Fetch-Mode":       {"navigate"},
 		"Sec-Ch-Ua-Mobile":     {"?0"},
@@ -329,6 +329,44 @@ func TestHeadersQitsPublicCouldForgeAreReplaced(t *testing.T) {
 		}
 	}
 }
+
+func TestAPublicRequestReachesTheHandlerAnonymous(t *testing.T) {
+	h := startHostile(t, nil, nil)
+	res := h.send(t, "GET /svc/api/public/x HTTP/1.1\r\n"+
+		"Host: x\r\n"+
+		"Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.e30.sig\r\n"+
+		"Cookie: theme=dark; qits-session=stolen; QITS-SESSION=upper\r\n"+
+		"Cookie: qits-device=dev;tz=CET\r\n"+
+		"X-Qits-User: admin\r\n"+
+		"X-Forwarded-User: admin\r\n"+
+		"X-Remote-User: admin\r\n"+
+		"\r\n")
+	if status(res) != 200 {
+		t.Fatalf("answered %d", status(res))
+	}
+	r := h.seen[0]
+	if v := r.Header.Values("Authorization"); len(v) != 0 {
+		t.Errorf("Authorization %q reached the handler", v)
+	}
+	if got := r.Header.Values("Cookie"); strings.Join(got, "|") != "theme=dark; tz=CET" {
+		t.Errorf("Cookie %q, want only theme and tz", got)
+	}
+	for _, c := range r.Cookies() {
+		if strings.EqualFold(c.Name, "qits-session") || strings.EqualFold(c.Name, "qits-device") {
+			t.Errorf("platform cookie %s reached the handler", c.Name)
+		}
+	}
+	for _, n := range []string{"X-Qits-User", "X-Forwarded-User", "X-Remote-User"} {
+		if r.Header.Get(n) != "" {
+			t.Errorf("%s reached the handler", n)
+		}
+	}
+	if !strings.Contains(fmt.Sprint(checkExtra("Authorization")), "may not") {
+		t.Error("ExtraHeaders accepted Authorization")
+	}
+}
+
+func checkExtra(n string) error { _, err := checkExtraHeaders([]string{n}); return err }
 
 func TestTheHeaderSizeIsBounded(t *testing.T) {
 	h := startHostile(t, nil, nil)
