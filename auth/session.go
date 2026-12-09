@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -150,6 +151,15 @@ func (g *SessionGate) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// A request that came through qits-public has no session, whatever it
+		// carries (eleventh review): the public host reads public traffic in
+		// plain text and may forward a cookie it saw. publicclaim sets Host and
+		// X-Forwarded-Host to the public host, so the gate needs no list of
+		// cookie names from the service.
+		if g.viaPublicHost(r) {
+			g.refuse(w, r)
+			return
+		}
 		if cookie := cookieValue(r, g.CookieName); cookie != "" {
 			if needsOrigin(r) && !g.sameSite(r) {
 				// A cookie goes with every request the browser makes, also one
@@ -165,6 +175,23 @@ func (g *SessionGate) Middleware(next http.Handler) http.Handler {
 		}
 		g.refuse(w, r)
 	})
+}
+
+// viaPublicHost reports whether Host or X-Forwarded-Host names qits-public's
+// host (any case, any port).
+func (g *SessionGate) viaPublicHost(r *http.Request) bool {
+	for _, authority := range append([]string{r.Host}, r.Header.Values("X-Forwarded-Host")...) {
+		for _, a := range strings.Split(authority, ",") {
+			host := strings.TrimSpace(a)
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			if host != "" && isPublicHost(host, g.domain) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *SessionGate) gated(path string) bool {
