@@ -52,7 +52,7 @@ func SessionFrom(ctx context.Context) *Session {
 //
 // A WebSocket upgrade, or a request with a method other than GET, HEAD and
 // OPTIONS, that relies on the cookie gets 403 unless its Origin (without one,
-// on a navigation, its Referer) is a page under the domain; a loopback page
+// on a navigation, its Referer) is a private platform page (admitsOrigin); a loopback page
 // never counts for the cookie.
 //
 // The return host is the request's host when it is the domain or at most
@@ -260,7 +260,7 @@ func needsOrigin(r *http.Request) bool {
 }
 
 // sameSite reports whether the request's Origin passes the CORS rule with
-// credentials (under the domain; never a loopback page). Without an Origin,
+// credentials (a private platform page; never a loopback page). Without an Origin,
 // a navigation is judged by the origin of its Referer.
 func (g *SessionGate) sameSite(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
@@ -309,10 +309,14 @@ func (g *SessionGate) loginLocation(r *http.Request) string {
 		"?return_host=" + url.QueryEscape(host) + "&return_path=" + url.QueryEscape(redirectTarget(r.URL.RequestURI()))
 }
 
-// browserHost: the domain itself, or at most three labels under it, no port.
+// browserHost: the domain itself, or at most three labels under it, no port;
+// never qits-public's host or a name under it.
 func browserHost(host, domain string) bool {
 	if host == domain {
 		return true
+	}
+	if isPublicHost(host, domain) {
+		return false
 	}
 	lead, ok := strings.CutSuffix(host, "."+domain)
 	return ok && lead != "" && strings.Count(lead, ".") < 3

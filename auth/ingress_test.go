@@ -312,6 +312,22 @@ func TestTheChallengeNamesTheRealmWhenTheServiceServesIt(t *testing.T) {
 	}
 }
 
+// qits-3523: a request that names qits-public's host is never told to log
+// in there.
+func TestTheChallengeNeverNamesThePublicHost(t *testing.T) {
+	idp := newMockIdp(t)
+	n := idp.normalizer()
+	n.Realm = true
+	r := request("GET", "/v2/", "")
+	r.Host = "public.qits.example.test"
+	rec := do(n.Middleware(http.NotFoundHandler()), r)
+	for _, got := range rec.Header().Values("WWW-Authenticate") {
+		if strings.Contains(got, "public") {
+			t.Errorf("challenge %q names the public host", got)
+		}
+	}
+}
+
 func TestAnUnreachableIdpIs503NotA401(t *testing.T) {
 	idp := newMockIdp(t)
 	n := idp.normalizer()
@@ -379,7 +395,7 @@ func TestTheWebSocketBearerSubprotocol(t *testing.T) {
 			t.Errorf("%s: %d auth=%q offer=%q", origin, rec.Code, s.auth, s.subprotcol)
 		}
 	}
-	for _, origin := range []string{"https://evil.test", "https://example.test.evil.test", ""} {
+	for _, origin := range []string{"https://evil.test", "https://example.test.evil.test", "", "null", "https://public.qits.example.test"} {
 		if rec := do(n.Middleware(http.NotFoundHandler()), upgrade(origin, WebSocketBearerMarker+", "+good)); rec.Code != 403 {
 			t.Errorf("%q: %d", origin, rec.Code)
 		}
@@ -647,6 +663,10 @@ func TestACookieAloneMustComeFromAPlatformPageToWrite(t *testing.T) {
 		"POST from the platform":       {"POST", "https://docs.qits.example.test", "", false, 200},
 		"POST from the apex":           {"POST", "https://example.test", "", false, 200},
 		"POST from another site":       {"POST", "https://evil.test", "", false, 403},
+		"POST from qits-public":        {"POST", "https://public.qits.example.test", "", false, 403},
+		"POST from a null origin":      {"POST", "null", "", false, 403},
+		"socket from qits-public":      {"GET", "https://public.qits.example.test", "", true, 403},
+		"navigating POST, public ref":  {"POST", "", "https://public.qits.example.test/x", false, 403},
 		"POST from a look-alike":       {"POST", "https://example.test.evil.test", "", false, 403},
 		"POST from a loopback page":    {"POST", "http://localhost:4200", "", false, 403},
 		"POST with no origin":          {"POST", "", "", false, 403},

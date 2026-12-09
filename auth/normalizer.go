@@ -56,7 +56,7 @@ const (
 // admitted. A path with an encoded slash or a dot segment is never anonymous.
 //
 // It also takes a bearer from a WebSocket's Sec-WebSocket-Protocol offer
-// (['qits.bearer', token]) from a loopback page or a page under the domain
+// (['qits.bearer', token]) from a loopback page or a private platform page
 // (403 from any other page), and removes every inbound X-Qits-* header unless
 // the caller presented a JWT bearer with qits:system.
 //
@@ -384,7 +384,11 @@ const noBearer = "no bearer token"
 func (n *Normalizer) challenge(w http.ResponseWriter, r *http.Request, reason string) {
 	authority := safeAuthority(r.Host)
 	bearer := `Bearer realm="qits"`
-	if n.Realm {
+	if h, _, _ := strings.Cut(authority, ":"); isPublicHost(h, n.Domain) {
+		// qits-public's name is never a realm: no client is sent there to
+		// log in (qits-3523).
+		authority = "qits"
+	} else if n.Realm {
 		bearer = `Bearer realm="` + requestScheme(r) + "://" + authority + TokenPath + `",service="` + authority + `"`
 	}
 	if reason != noBearer {

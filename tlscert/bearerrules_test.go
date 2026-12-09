@@ -16,7 +16,7 @@ func TestBearerRuleEdges(t *testing.T) {
 	if BearerAllowed(&url.URL{Path: "/only/a/path"}, "example.org", nil) {
 		t.Error("a URL without a host got the bearer")
 	}
-	allowed := []string{"http://dev-qits-idp:80", "://broken", " https://ok.internal:443 ", "bare.internal"}
+	allowed := []string{"http://dev-qits-idp:80", "://broken", " https://ok.internal:443 ", "bare.internal", "public.qits.example.org"}
 	cases := map[string]bool{
 		"http://dev-qits-idp/x":              true, // :80 is the default port of http
 		"http://dev-qits-idp:80/x":           true,
@@ -27,6 +27,11 @@ func TestBearerRuleEdges(t *testing.T) {
 		"https://git.qits.example.org:8443/": false,
 		"https://bare.internal/x":            true,
 		"http://bare.internal/x":             false,
+		// qits-3523: qits-public's host may be hostile, listed or not.
+		"https://public.qits.example.org/x":   false,
+		"https://PUBLIC.qits.example.org./x":  false,
+		"https://a.public.qits.example.org/x": false,
+		"https://ci.qits.example.org/x":       true,
 	}
 	for raw, want := range cases {
 		u, err := url.Parse(raw)

@@ -7,32 +7,64 @@ import "testing"
 
 func TestOriginRuleEdges(t *testing.T) {
 	for origin, want := range map[string]bool{
-		"https://example.org":           true,
-		"https://ci.qits.example.org":   true,
-		"https://..example.org":         false,
-		"https://example.org:443":       false,
-		"https://user@ci.example.org":   false,
-		"https://ci.example.org/":       false,
-		"https://ci.example.org?q":      false,
-		"https://ci.example.org#f":      false,
-		"http://ci.example.org":         false,
-		"https:opaque.example.org":      false,
-		"https://ci.example.org%zz":     false,
-		"https://":                      false,
-		"":                              false,
-		"https://exampleXorg.evil.test": false,
+		"https://example.org":               true,
+		"https://qits.example.org":          true,
+		"https://ci.qits.example.org":       true,
+		"https://CI.Qits.Example.Org":       true,
+		"https://public.qits.example.org":   false,
+		"https://PUBLIC.qits.example.org":   false,
+		"https://public.qits.example.org.":  false,
+		"https://x.public.qits.example.org": false,
+		"https://ci.example.org":            false,
+		"https://a.b.qits.example.org":      false,
+		"https://-ci.qits.example.org":      false,
+		"https://ci_x.qits.example.org":     false,
+		"https://ci.acme.example.org":       false,
+		"null":                              false,
+		"https://null":                      false,
+		"https://..example.org":             false,
+		"https://example.org:443":           false,
+		"https://user@ci.example.org":       false,
+		"https://ci.example.org/":           false,
+		"https://ci.example.org?q":          false,
+		"https://ci.example.org#f":          false,
+		"http://ci.example.org":             false,
+		"https:opaque.example.org":          false,
+		"https://ci.example.org%zz":         false,
+		"https://":                          false,
+		"":                                  false,
+		"https://exampleXorg.evil.test":     false,
 	} {
 		if got := admitsOrigin(origin, " .Example.ORG. "); got != want {
 			t.Errorf("admitsOrigin(%q) = %v, want %v", origin, got, want)
 		}
 	}
 	t.Setenv("QITS_DOMAIN", "example.org")
-	if !admitsOrigin("https://ci.example.org", "") {
+	if !admitsOrigin("https://ci.qits.example.org", "") {
 		t.Error("QITS_DOMAIN is not used when the domain is empty")
 	}
 	t.Setenv("QITS_DOMAIN", "")
-	if admitsOrigin("https://ci.example.org", "") {
+	if admitsOrigin("https://ci.qits.example.org", "") {
 		t.Error("an origin was admitted with no domain at all")
+	}
+}
+
+func TestThePublicHostIsKnown(t *testing.T) {
+	for host, want := range map[string]bool{
+		"public.qits.example.org":    true,
+		"PUBLIC.qits.example.org.":   true,
+		"a.public.qits.example.org":  true,
+		"public.qits.example.org.ev": false,
+		"ci.qits.example.org":        false,
+		"public.example.org":         false,
+		"xpublic.qits.example.org":   false,
+	} {
+		if got := isPublicHost(host, "example.org"); got != want {
+			t.Errorf("isPublicHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+	if isPublicHost("public.qits.", "") && isPublicHost("public.qits.example.org", " ") {
+		t.Error("a public host without a domain")
 	}
 }
 

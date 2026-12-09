@@ -13,16 +13,32 @@ import (
 	"strings"
 )
 
+// publicHostLabel is qits-public's label: it serves the public internet at
+// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// every file that decides whether a host is the platform's (publicHostRule in
+// the root test holds them equal).
+const publicHostLabel = "public"
+
 // BearerAllowed reports whether the service's own bearer may be sent to u.
 //
 // Allowed are https URLs on the default port whose host is qits.<domain> or
 // ends in .qits.<domain> (domain is QITS_DOMAIN when empty), and the origins
-// listed in allowedHosts. An allowedHosts entry is an origin,
+// listed in allowedHosts. qits-public's host, public.qits.<domain>, and every
+// name under it never get the bearer, not even when listed. An allowedHosts entry is an origin,
 // "scheme://host[:port]", or a bare host, which means https on the default
 // port; it matches exactly. Everything else gets no bearer: another host, a
 // look-alike such as qits.<domain>.evil.com, plain http, another port.
 func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	if u == nil || u.Host == "" {
+		return false
+	}
+	if domain == "" {
+		domain = os.Getenv("QITS_DOMAIN")
+	}
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	public := publicHostLabel + ".qits." + domain
+	if domain != "" && (host == public || strings.HasSuffix(host, "."+public)) {
 		return false
 	}
 	origin := normaliseOrigin(u.Scheme, u.Host)
@@ -35,17 +51,12 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 			return true
 		}
 	}
-	if domain == "" {
-		domain = os.Getenv("QITS_DOMAIN")
-	}
-	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
 	if domain == "" || !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	platform := "qits." + domain
 	return host == platform || strings.HasSuffix(host, "."+platform)
 }
