@@ -136,6 +136,12 @@ type Options struct {
 	// top of the allowlist (guard.go). Never a wildcard, a name with '_',
 	// X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop header.
 	ExtraHeaders []string
+	// PlatformCookies names more cookies that are credentials of this
+	// service, dropped from every public request like qits-session and
+	// qits-device (matched without case, '_' read as '-'). A service whose
+	// auth.SessionGate sets CookieName must name it here: Handler would
+	// otherwise receive a session cookie the gate trusts.
+	PlatformCookies []string
 }
 
 // DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
@@ -206,6 +212,11 @@ func (c *claimer) track(ys *yamux.Session) func() {
 }
 
 func newClaimer(opts Options) (*claimer, error) {
+	for _, n := range opts.PlatformCookies {
+		if !cookieName(n) {
+			return nil, fmt.Errorf("publicclaim: PlatformCookies may not name %q: a cookie name is [A-Za-z0-9_-]{1,%d}", n, maxCookieName)
+		}
+	}
 	if len(opts.Prefixes) == 0 {
 		return nil, errors.New("publicclaim: no prefixes to claim (Options.Prefixes)")
 	}
@@ -517,7 +528,8 @@ func (c *claimer) server(log *slog.Logger) *http.Server {
 	srv := &http.Server{
 		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
 			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, extra: c.extra,
-			next: c.opts.Handler},
+			cookies: c.opts.PlatformCookies,
+			next:    c.opts.Handler},
 		ReadHeaderTimeout: c.opts.HeaderTimeout,
 		IdleTimeout:       c.opts.IdleTimeout,
 		MaxHeaderBytes:    c.opts.MaxHeaderBytes,

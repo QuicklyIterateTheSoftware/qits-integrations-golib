@@ -1198,3 +1198,24 @@ func TestACompressedBodyIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A service whose auth.SessionGate reads another cookie name (CookieName)
+// names it in Options.PlatformCookies; it is dropped like qits-session
+// (tenth review, D).
+func TestAConfiguredSessionCookieNeverReachesTheHandler(t *testing.T) {
+	h := startHostile(t, nil, func(o *Options) { o.PlatformCookies = []string{"qits-sid"} })
+	for _, cookie := range []string{"qits-sid=STOLEN", "theme=dark; QITS-SID=STOLEN", "qits_sid=STOLEN"} {
+		before := len(h.seen)
+		if code := status(h.send(t, rawGet("/svc/api/public/x", "Cookie: "+cookie+"\r\n"))); code != 200 {
+			t.Fatalf("%q: answered %d", cookie, code)
+		}
+		if raw := strings.Join(h.seen[before].Header.Values("Cookie"), "|"); strings.Contains(raw, "STOLEN") {
+			t.Errorf("%q: the handler's Cookie header is %q", cookie, raw)
+		}
+	}
+	for _, bad := range []string{"", "qits sid", "a=b", strings.Repeat("n", maxCookieName+1)} {
+		if _, err := newClaimer(Options{PlatformCookies: []string{bad}}); err == nil || !strings.Contains(err.Error(), "PlatformCookies") {
+			t.Errorf("PlatformCookies %q: %v, want refused", bad, err)
+		}
+	}
+}

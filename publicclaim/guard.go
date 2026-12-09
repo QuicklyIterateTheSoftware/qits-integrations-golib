@@ -116,6 +116,7 @@ type guard struct {
 	maxBody    int64
 	bodyWait   time.Duration
 	extra      map[string]bool
+	cookies    []string // Options.PlatformCookies, dropped with platformCookies
 	next       http.Handler
 }
 
@@ -182,7 +183,7 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header[name] = v
 		}
 	}
-	publicCookies(out.Header)
+	publicCookies(out.Header, g.cookies)
 	out.Host = g.publicHost
 	out.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
 	out.Header.Set("X-Forwarded-Proto", "https")
@@ -231,15 +232,15 @@ const (
 // matched without case and with '_' read as '-'. A comma outside a quoted value,
 // more than maxCookiePairs pairs or more than maxCookieBytes bytes yields
 // no cookies at all. The result is "name=value; name=value".
-func publicCookies(h http.Header) {
+func publicCookies(h http.Header, drop []string) {
 	lines := h.Values("Cookie")
 	h.Del("Cookie")
-	if kept := buildCookies(lines); kept != "" {
+	if kept := buildCookies(lines, drop); kept != "" {
 		h.Set("Cookie", kept)
 	}
 }
 
-func buildCookies(lines []string) string {
+func buildCookies(lines []string, drop []string) string {
 	total := 0
 	for _, l := range lines {
 		total += len(l)
@@ -265,7 +266,7 @@ func buildCookies(lines []string) string {
 				continue
 			}
 			platform := false
-			for _, pc := range platformCookies {
+			for _, pc := range append(platformCookies[:len(platformCookies):len(platformCookies)], drop...) {
 				if foldCookieName(name) == foldCookieName(pc) {
 					platform = true
 				}

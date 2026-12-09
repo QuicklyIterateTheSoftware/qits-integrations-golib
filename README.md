@@ -409,7 +409,9 @@ client parses each request itself and checks it before `Handler` sees it:
   `Authorization` or a hop-by-hop name refuses to start.
 - **Anonymous, always.** `Authorization` never reaches `Handler`, and the
   platform's own cookies (`qits-session`, `qits-device`, names matched
-  without case) never pass. `Cookie` is written anew, not filtered: it is
+  without case) never pass, nor any name in `PlatformCookies`: a service
+  whose `auth.SessionGate` sets `CookieName` must name it there, or
+  `Handler` receives the session cookie the gate trusts. `Cookie` is written anew, not filtered: it is
   parsed strictly: pairs split by `;` and at most one space; a name is
   `[A-Za-z0-9_-]{1,64}` exactly (no `%`, `.`, space or other token
   characters, which some readers decode or turn into `_`); a value is at most
