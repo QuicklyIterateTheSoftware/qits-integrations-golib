@@ -418,7 +418,7 @@ client parses each request itself and checks it before `Handler` sees it:
   name with `_`, `X-Qits-*`, `X-Forwarded-*`, `Forwarded`, `Host`,
   `Authorization` or a hop-by-hop name refuses to start.
 - **Anonymous, always.** `Authorization` never reaches `Handler`, and the
-  platform's own cookies (`qits-session`, `qits-device`, names matched
+  platform's own cookies (`qits-session`, `qits-device`, `__Host-qits-device`, names matched
   without case) never pass, nor any name in `PlatformCookies`: a service
   whose `auth.SessionGate` sets `CookieName` must name it there, or
   `Handler` receives the session cookie the gate trusts. `Cookie` is written anew, not filtered: it is

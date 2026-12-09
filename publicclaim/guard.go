@@ -207,10 +207,11 @@ func identityOnly(values []string) bool {
 
 // platformCookies are the platform's credentials: a public request never
 // carries them to Handler. Names are matched without case, as some readers
-// do. They are auth.DefaultSessionCookie and auth.DeviceCookie: no package
+// do. They are auth.DefaultSessionCookie, auth.DeviceCookie and
+// auth.HostDeviceCookie: no package
 // of this module imports another (README, "Module path"), so
 // TestPlatformCookiesAreAuthsNames reads them from auth/session.go.
-var platformCookies = []string{"qits-session", "qits-device"}
+var platformCookies = []string{"qits-session", "qits-device", "__Host-qits-device"}
 
 // Bounds of the Cookie header publicCookies writes.
 const (

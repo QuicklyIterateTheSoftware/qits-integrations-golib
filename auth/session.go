@@ -18,7 +18,10 @@ const (
 	DefaultSessionCookie = "qits-session"
 	// DeviceCookie is idp's remembered-browser credential (idp's
 	// DeviceCookie.NAME); no service reads it, and none may pass it on.
-	DeviceCookie             = "qits-device"
+	DeviceCookie = "qits-device"
+	// HostDeviceCookie is the same credential on a public installation since
+	// qits-3523 (idp's DeviceCookie.NAME): host-only on idp's host.
+	HostDeviceCookie         = "__Host-qits-device"
 	DefaultLoginPath         = "/idp/login"
 	DefaultSessionTTL        = 30 * time.Second
 	DefaultSessionStaleGrace = 60 * time.Second

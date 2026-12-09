@@ -26,11 +26,12 @@ func TestPlatformCookiesAreAuthsNames(t *testing.T) {
 		}
 		return true
 	})
-	want := []string{names["DefaultSessionCookie"], names["DeviceCookie"]}
-	if want[0] == "" || want[1] == "" {
-		t.Fatalf("auth/session.go no longer defines both cookie names: %v", want)
+	want := []string{names["DefaultSessionCookie"], names["DeviceCookie"], names["HostDeviceCookie"]}
+	if want[0] == "" || want[1] == "" || want[2] == "" {
+		t.Fatalf("auth/session.go no longer defines the three cookie names: %v", want)
 	}
-	if len(platformCookies) != 2 || platformCookies[0] != want[0] || platformCookies[1] != want[1] {
+	if len(platformCookies) != 3 || platformCookies[0] != want[0] || platformCookies[1] != want[1] ||
+		platformCookies[2] != want[2] {
 		t.Fatalf("platformCookies %v, auth defines %v", platformCookies, want)
 	}
 }
