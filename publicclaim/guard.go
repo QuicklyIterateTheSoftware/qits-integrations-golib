@@ -191,33 +191,111 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // TestPlatformCookiesAreAuthsNames reads them from auth/session.go.
 var platformCookies = []string{"qits-session", "qits-device"}
 
-// publicCookies takes the platform's cookies out of the Cookie headers and
-// joins what is left into one.
+// Bounds of the Cookie header publicCookies writes.
+const (
+	maxCookiePairs = 50
+	maxCookieBytes = 8192
+)
+
+// publicCookies writes the Cookie header anew (eighth review, qits-3523). A
+// filter that compares names after its own split is not enough: a reader
+// that parses the header more leniently may find a platform cookie the
+// filter did not see (",qits-session=x"). So the header is parsed strictly
+// (RFC 6265 4.2.1): pairs separated by ';' and at most one space; a name is
+// a token that does not start with '$'; a value is cookie-octets, optionally
+// in double quotes. A pair that does not parse is dropped, and so is every
+// platform cookie, matched without case. A comma outside a quoted value,
+// more than maxCookiePairs pairs or more than maxCookieBytes bytes yields
+// no cookies at all. The result is "name=value; name=value".
 func publicCookies(h http.Header) {
+	lines := h.Values("Cookie")
+	h.Del("Cookie")
+	if kept := buildCookies(lines); kept != "" {
+		h.Set("Cookie", kept)
+	}
+}
+
+func buildCookies(lines []string) string {
+	total := 0
+	for _, l := range lines {
+		total += len(l)
+	}
+	if total > maxCookieBytes {
+		return ""
+	}
 	var kept []string
-	for _, line := range h.Values("Cookie") {
-		for _, pair := range strings.Split(line, ";") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
+	pairs := 0
+	for _, line := range lines {
+		if bareComma(line) {
+			return ""
+		}
+		for i, p := range strings.Split(line, ";") {
+			if i > 0 {
+				p = strings.TrimPrefix(p, " ")
+			}
+			if pairs++; pairs > maxCookiePairs {
+				return ""
+			}
+			name, value, ok := strings.Cut(p, "=")
+			if !ok || !cookieToken(name) || name[0] == '$' || !cookieValue(value) {
 				continue
 			}
-			name, _, _ := strings.Cut(pair, "=")
-			name = strings.TrimSpace(name)
-			drop := false
-			for _, p := range platformCookies {
-				if strings.EqualFold(name, p) {
-					drop = true
+			platform := false
+			for _, pc := range platformCookies {
+				if strings.EqualFold(name, pc) {
+					platform = true
 				}
 			}
-			if !drop {
-				kept = append(kept, pair)
+			if !platform {
+				kept = append(kept, name+"="+value)
 			}
 		}
 	}
-	h.Del("Cookie")
-	if len(kept) > 0 {
-		h.Set("Cookie", strings.Join(kept, "; "))
+	return strings.Join(kept, "; ")
+}
+
+// bareComma reports a ',' outside double quotes.
+func bareComma(s string) bool {
+	quoted := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			quoted = !quoted
+		case ',':
+			if !quoted {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+// cookieToken: an RFC 9110 token.
+func cookieToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// cookieValue: *cookie-octet, or the same in double quotes.
+func cookieValue(v string) bool {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c == 0x21 || c >= 0x23 && c <= 0x2b || c >= 0x2d && c <= 0x3a || c >= 0x3c && c <= 0x5b || c >= 0x5d && c <= 0x7e) {
+			return false
+		}
+	}
+	return true
 }
 
 // match is the longest claimed prefix that covers p on a segment boundary,

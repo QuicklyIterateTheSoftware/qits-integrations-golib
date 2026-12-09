@@ -409,7 +409,12 @@ client parses each request itself and checks it before `Handler` sees it:
   `Authorization` or a hop-by-hop name refuses to start.
 - **Anonymous, always.** `Authorization` never reaches `Handler`, and the
   platform's own cookies (`qits-session`, `qits-device`, names matched
-  without case) are taken out of `Cookie`; other cookies pass. So no
+  without case) never pass. `Cookie` is written anew, not filtered: it is
+  parsed strictly (pairs split by `;` and at most one space, a token name
+  not starting with `$`, a value of cookie-octets, optionally quoted), and
+  only the pairs that parse and are not the platform's are written back, as
+  `name=value; name=value`. A comma outside a quoted value, more than 50
+  pairs or more than 8 KiB yields no cookies at all. So no
   platform credential can authenticate a public request, whatever the
   public caller or qits-public sends: put no `SessionGate` or `Normalizer`
   in front of `Handler` expecting to find a user there. Then the client sets `Host` and

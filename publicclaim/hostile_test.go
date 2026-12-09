@@ -366,6 +366,63 @@ func TestAPublicRequestReachesTheHandlerAnonymous(t *testing.T) {
 	}
 }
 
+// hostileCookies carry the value STOLEN in a platform cookie, spelled so a
+// filter may miss it (eighth review).
+var hostileCookies = []string{
+	",qits-session=STOLEN",
+	"theme=dark,qits-session=STOLEN",
+	"qits-session =STOLEN",
+	" qits-session=STOLEN",
+	`"qits-session"=STOLEN`,
+	"QITS-SESSION=STOLEN",
+	"Qits-Device=STOLEN",
+	"$Version=1; qits-session=STOLEN",
+	"$Version=1, qits-session=STOLEN",
+	"\tqits-session=STOLEN",
+	"theme=dark;\tqits-session=STOLEN",
+	"theme=dark;  qits-session=STOLEN",
+	"theme=dark;qits-session=STOLEN",
+	"\x00qits-session=STOLEN",
+	"theme=dark; \x00qits-session=STOLEN",
+	"\x80qits-session=STOLEN",
+	"theme=dark; \x80qits-session=STOLEN",
+	`theme="dark,qits-session=STOLEN"`,
+	"theme=dark; qits-session=STOLEN; qits-device=STOLEN",
+}
+
+func TestNoSpellingOfAPlatformCookieReachesTheHandler(t *testing.T) {
+	h := startHostile(t, nil, nil)
+	for _, cookie := range hostileCookies {
+		before := len(h.seen)
+		code := status(h.send(t, rawGet("/svc/api/public/x", "Cookie: "+cookie+"\r\n")))
+		if code == 400 {
+			continue
+		}
+		if code != 200 || len(h.seen) != before+1 {
+			t.Fatalf("%q: answered %d", cookie, code)
+		}
+		r := h.seen[len(h.seen)-1]
+		for _, name := range []string{"qits-session", "QITS-SESSION", "qits-device", "Qits-Device"} {
+			if c, err := r.Cookie(name); err == nil {
+				t.Errorf("%q: r.Cookie(%s) = %q", cookie, name, c.Value)
+			}
+		}
+		if raw := strings.Join(r.Header.Values("Cookie"), "|"); strings.Contains(raw, "STOLEN") {
+			t.Errorf("%q: the handler's Cookie header is %q", cookie, raw)
+		}
+	}
+	before := len(h.seen)
+	h.send(t, rawGet("/svc/api/public/x", "Cookie: theme=dark;  tz=CET; a=\"q\"; $x=1; b=c d; c=d\r\n"))
+	if got := h.seen[before].Header.Values("Cookie"); strings.Join(got, "|") != `theme=dark; a="q"; c=d` {
+		t.Errorf("Cookie %q, want only the pairs that parse, written anew", got)
+	}
+	before = len(h.seen)
+	h.send(t, rawGet("/svc/api/public/x", "Cookie: "+strings.Repeat("a=b; ", maxCookiePairs)+"c=d\r\n"))
+	if got := h.seen[before].Header.Values("Cookie"); len(got) != 0 {
+		t.Errorf("too many pairs: Cookie %q", got)
+	}
+}
+
 func checkExtra(n string) error { _, err := checkExtraHeaders([]string{n}); return err }
 
 func TestTheHeaderSizeIsBounded(t *testing.T) {
