@@ -22,7 +22,7 @@ var fakeCatchUpCalls = func() EventsCalls {
 		return n > 0, err
 	}
 	c.After = func(ctx context.Context, cl *http.Client, base string, names []string) (int, bool, error) {
-		return readEvents(ctx, cl, base, names, url.Values{"limit": {"200"}, "order": {"asc"}})
+		return readEvents(ctx, cl, base, names, url.Values{"limit": {"200"}, "order": {"stored"}})
 	}
 	return c
 }()
@@ -110,8 +110,8 @@ func TestEventsPactHoldsTheCatchUpReads(t *testing.T) {
 	}
 	for d, q := range map[string]string{
 		"eventstream.Bus.initialize(release-facts): listEvents (2 names)": "map[limit:[1] name:[BuildSuccessful,SCMRelease]]",
-		"eventstream.Bus.CatchUp(release-facts): listEvents (2 names)":    "map[limit:[200] name:[BuildSuccessful,SCMRelease] order:[asc]]",
-		"eventstream.Bus.CatchUp(everything): listEvents (every name)":    "map[limit:[200] order:[asc]]",
+		"eventstream.Bus.CatchUp(release-facts): listEvents (2 names)":    "map[limit:[200] name:[BuildSuccessful,SCMRelease] order:[stored]]",
+		"eventstream.Bus.CatchUp(everything): listEvents (every name)":    "map[limit:[200] order:[stored]]",
 	} {
 		if queries[d] != q {
 			t.Errorf("%s sends %s, want %s", d, queries[d], q)

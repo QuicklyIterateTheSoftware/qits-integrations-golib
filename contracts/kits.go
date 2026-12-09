@@ -204,8 +204,10 @@ const (
 //   - per durable listener that does not replay from the epoch, the read of
 //     the newest event it starts at (GET ?limit=1[&name=..]) under "no events";
 //   - per durable listener, the first catch-up page
-//     (GET ?order=asc&limit=<PageSize>[&name=..]): under "a few recent events"
-//     when it takes every event ("*"), else under "no events".
+//     (GET ?order=stored&limit=<PageSize>[&name=..]): under "a few recent events"
+//     when it takes every event ("*"), else under "no events". Storage order,
+//     not occurredAt (qits-3637, as qits-3633 in the Java kit): an outbox
+//     stores a late row behind a watermark already past its occurredAt.
 //
 // A listener with no names makes no row, as the bus reads nothing for it.
 // Names are sorted, so the committed file does not depend on the order given;
@@ -305,7 +307,7 @@ func catchUpRows(events *GoldenMasters, calls EventsCalls) ([]GoldenRow, error) 
 		}
 		rows = append(rows, GoldenRow{
 			Trigger: OnSchedule("eventstream.Bus.CatchUp(" + l.ConsumerID + ")"), State: state,
-			OperationID: listEvents, Variant: variant, Query: query("order", "asc", "limit", fmt.Sprint(calls.PageSize)),
+			OperationID: listEvents, Variant: variant, Query: query("order", "stored", "limit", fmt.Sprint(calls.PageSize)),
 			Consumes: consumes,
 			Call: func(ctx context.Context, base string, _ Operation) error {
 				n, last, err := calls.After(ctx, http.DefaultClient, base, names)
