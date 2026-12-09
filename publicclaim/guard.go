@@ -195,6 +195,8 @@ var platformCookies = []string{"qits-session", "qits-device"}
 const (
 	maxCookiePairs = 50
 	maxCookieBytes = 8192
+	maxCookieName  = 64
+	maxCookieValue = 4096
 )
 
 // publicCookies writes the Cookie header anew (eighth review, qits-3523). A
@@ -202,9 +204,11 @@ const (
 // that parses the header more leniently may find a platform cookie the
 // filter did not see (",qits-session=x"). So the header is parsed strictly
 // (RFC 6265 4.2.1): pairs separated by ';' and at most one space; a name is
-// a token that does not start with '$'; a value is cookie-octets, optionally
-// in double quotes. A pair that does not parse is dropped, and so is every
-// platform cookie, matched without case. A comma outside a quoted value,
+// [A-Za-z0-9_-]{1,64} exactly (narrower than a token, because some readers
+// percent-decode a name or turn '.' or a space into '_'); a value is at most
+// 4096 cookie-octets, optionally in double quotes, and nothing is decoded. A
+// pair that does not parse is dropped, and so is every platform cookie,
+// matched without case and with '_' read as '-'. A comma outside a quoted value,
 // more than maxCookiePairs pairs or more than maxCookieBytes bytes yields
 // no cookies at all. The result is "name=value; name=value".
 func publicCookies(h http.Header) {
@@ -237,12 +241,12 @@ func buildCookies(lines []string) string {
 				return ""
 			}
 			name, value, ok := strings.Cut(p, "=")
-			if !ok || !cookieToken(name) || name[0] == '$' || !cookieValue(value) {
+			if !ok || !cookieName(name) || len(value) > maxCookieValue || !cookieValue(value) {
 				continue
 			}
 			platform := false
 			for _, pc := range platformCookies {
-				if strings.EqualFold(name, pc) {
+				if foldCookieName(name) == foldCookieName(pc) {
 					platform = true
 				}
 			}
@@ -270,18 +274,24 @@ func bareComma(s string) bool {
 	return false
 }
 
-// cookieToken: an RFC 9110 token.
-func cookieToken(s string) bool {
-	if s == "" {
+// cookieName: [A-Za-z0-9_-]{1,maxCookieName}.
+func cookieName(s string) bool {
+	if s == "" || len(s) > maxCookieName {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
 			return false
 		}
 	}
 	return true
+}
+
+// foldCookieName is a name as compared with the platform's: lower case, '_'
+// read as '-'.
+func foldCookieName(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "_", "-")
 }
 
 // cookieValue: *cookie-octet, or the same in double quotes.

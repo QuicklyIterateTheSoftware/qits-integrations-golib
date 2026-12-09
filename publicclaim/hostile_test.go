@@ -388,6 +388,13 @@ var hostileCookies = []string{
 	"theme=dark; \x80qits-session=STOLEN",
 	`theme="dark,qits-session=STOLEN"`,
 	"theme=dark; qits-session=STOLEN; qits-device=STOLEN",
+	"qits%2Dsession=STOLEN",
+	"qits%2dsession=STOLEN",
+	"qits.session=STOLEN",
+	"qits_session=STOLEN",
+	"QITS_DEVICE=STOLEN",
+	"qits-session%00=STOLEN",
+	"qits session=STOLEN",
 }
 
 func TestNoSpellingOfAPlatformCookieReachesTheHandler(t *testing.T) {
@@ -402,7 +409,7 @@ func TestNoSpellingOfAPlatformCookieReachesTheHandler(t *testing.T) {
 			t.Fatalf("%q: answered %d", cookie, code)
 		}
 		r := h.seen[len(h.seen)-1]
-		for _, name := range []string{"qits-session", "QITS-SESSION", "qits-device", "Qits-Device"} {
+		for _, name := range []string{"qits-session", "QITS-SESSION", "qits-device", "Qits-Device", "qits_session", "qits.session", "qits%2Dsession"} {
 			if c, err := r.Cookie(name); err == nil {
 				t.Errorf("%q: r.Cookie(%s) = %q", cookie, name, c.Value)
 			}
@@ -412,8 +419,9 @@ func TestNoSpellingOfAPlatformCookieReachesTheHandler(t *testing.T) {
 		}
 	}
 	before := len(h.seen)
-	h.send(t, rawGet("/svc/api/public/x", "Cookie: theme=dark;  tz=CET; a=\"q\"; $x=1; b=c d; c=d\r\n"))
-	if got := h.seen[before].Header.Values("Cookie"); strings.Join(got, "|") != `theme=dark; a="q"; c=d` {
+	h.send(t, rawGet("/svc/api/public/x", "Cookie: theme=dark;  tz=CET; a=\"q\"; $x=1; b=c d; c=d; e.f=1; g%2Dh=1; i_j=2; "+
+		"k="+strings.Repeat("v", maxCookieValue+1)+"; "+strings.Repeat("n", maxCookieName+1)+"=1\r\n"))
+	if got := h.seen[before].Header.Values("Cookie"); strings.Join(got, "|") != `theme=dark; a="q"; c=d; i_j=2` {
 		t.Errorf("Cookie %q, want only the pairs that parse, written anew", got)
 	}
 	before = len(h.seen)

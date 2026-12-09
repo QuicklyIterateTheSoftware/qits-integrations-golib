@@ -410,10 +410,12 @@ client parses each request itself and checks it before `Handler` sees it:
 - **Anonymous, always.** `Authorization` never reaches `Handler`, and the
   platform's own cookies (`qits-session`, `qits-device`, names matched
   without case) never pass. `Cookie` is written anew, not filtered: it is
-  parsed strictly (pairs split by `;` and at most one space, a token name
-  not starting with `$`, a value of cookie-octets, optionally quoted), and
-  only the pairs that parse and are not the platform's are written back, as
-  `name=value; name=value`. A comma outside a quoted value, more than 50
+  parsed strictly: pairs split by `;` and at most one space; a name is
+  `[A-Za-z0-9_-]{1,64}` exactly (no `%`, `.`, space or other token
+  characters, which some readers decode or turn into `_`); a value is at most
+  4096 cookie-octets, optionally quoted, never decoded. Only the pairs that
+  parse and are not the platform's (compared without case, `_` read as `-`)
+  are written back, as `name=value; name=value`. A comma outside a quoted value, more than 50
   pairs or more than 8 KiB yields no cookies at all. So no
   platform credential can authenticate a public request, whatever the
   public caller or qits-public sends: put no `SessionGate` or `Normalizer`
