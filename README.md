@@ -424,12 +424,14 @@ client parses each request itself and checks it before `Handler` sees it:
   | `HeaderTimeout` | 10 s for the request line and headers | stream closed |
   | `BodyTimeout` | 60 s for the body, after the headers | read error |
   | `IdleTimeout` | 60 s with no byte moving either way | stream closed |
-  | `WriteTimeout` | 60 s to write one answer | stream closed |
-  | `MaxStreams` | 64 streams at a time, over every session | after 500 ms of waiting for a slot: stream closed, WARN |
+  | `WriteTimeout` | 60 s to write one answer; also each write to qits-public on the session | stream closed; on the session: session ended |
+  | `MaxStreams` | 64 streams at a time, over every session | 503 at once for that stream, WARN |
 
   The body deadline starts when the headers are read, so it also bounds a
   body nobody reads after a 400 or 404. The stream cap holds for the whole
-  client, across every session. There is no rate cap in the client: one
+  client, across every session. A stream over it is answered 503 on a
+  goroutine of its own: the accept loop never waits, so a burst over the
+  cap delays no other stream. There is no rate cap in the client: one
   shared by all users would let one anonymous client get everyone's
   streams refused. qits-public limits each address.
 - **The session.** A limit that one stream can reach acts on that stream,
@@ -440,15 +442,17 @@ client parses each request itself and checks it before `Handler` sees it:
     use.
   - *Per stream:* `LimitSession` resets (both ways) a stream not admitted
     yet whose data would pass 4 MiB not yet read, over all such streams of
-    the session, and a refused stream at its next data. A new stream while the session holds more than
+    the session. A refused stream gets its 503; data qits-public sends on
+    it later is dropped. A new stream while the session holds more than
     `2 × MaxStreams + 16` streams open (a refused stream lingers until
     qits-public closes it, at most 5 s) is refused with a WARN. At most
-    `MaxStreams` opened streams wait to be accepted.
+    256 resets wait to be written, one per stream; past that a reset is
+    dropped (its stream stays until its own timeout), never the session.
   - *Per session, only qits-public itself can cause these:* more than 5
     ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
     goroutine per ping), or more than `16 × (2 × MaxStreams + 16)` streams
-    open; more than 256 resets waiting for a qits-public that does not
-    read them (one per stream, written by one goroutine per session).
+    open; a write to qits-public that makes no progress for `WriteTimeout`
+    (the proof that qits-public does not read).
   qits-public can wrap its own connections with `LimitSession`. When a
   claimed session ends, a WARN says why, at most once a second. A
   `revoked` line is logged at most once a second, 10 prefixes of 200 bytes

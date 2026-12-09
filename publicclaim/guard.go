@@ -228,15 +228,12 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// gateWait is how long a new stream waits for a slot before it is refused.
-const gateWait = 500 * time.Millisecond
-
 // gate caps the streams served at a time, over every session of a client:
-// at most max. A new stream over the cap waits up to gateWait for a slot,
-// then is refused alone. There is no rate cap: one shared by all users
-// would let one anonymous client get everyone's streams refused; qits-public
-// limits each address. Refusals are logged as WARN at most once a second,
-// with counts.
+// at most max. A new stream over the cap is refused at once (503), alone:
+// the accept loop never waits, so a burst over the cap delays nobody else.
+// There is no rate cap: one shared by all users would let one anonymous
+// client get everyone's streams refused; qits-public limits each address.
+// Refusals are logged as WARN at most once a second, with counts.
 type gate struct {
 	max   int
 	slots chan struct{}
@@ -251,19 +248,12 @@ func newGate(max int, log *slog.Logger) *gate {
 	return &gate{max: max, slots: make(chan struct{}, max), log: log}
 }
 
-// admit takes a slot for a new stream, waiting briefly, or refuses it.
+// admit takes a slot for a new stream, or refuses it at once.
 func (g *gate) admit() bool {
 	select {
 	case g.slots <- struct{}{}:
 		return true
 	default:
-	}
-	t := time.NewTimer(gateWait)
-	defer t.Stop()
-	select {
-	case g.slots <- struct{}{}:
-		return true
-	case <-t.C:
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()

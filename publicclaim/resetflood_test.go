@@ -33,7 +33,7 @@ type r5rig struct {
 	srv  *http.Server
 }
 
-func newR5Rig(t *testing.T, smallBuffers bool) *r5rig {
+func newR5Rig(t *testing.T, smallBuffers bool, writeTimeout time.Duration) *r5rig {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func newR5Rig(t *testing.T, smallBuffers bool) *r5rig {
 	cfg.LogOutput = io.Discard
 	cfg.StreamCloseTimeout = streamCloseTimeout
 	cfg.AcceptBacklog = c.opts.MaxStreams
-	lc := newLimited(cc, Limits{})
+	lc := newLimited(cc, Limits{WriteTimeout: writeTimeout})
 	ys, err := yamux.Client(lc, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func (r *r5rig) state() (int64, int, int) {
 // one flusher, and past the bound the session ends. Before: one goroutine
 // and one queue entry per frame, millions of each.
 func TestAResetFloodFromAHostThatDoesNotReadIsBounded(t *testing.T) {
-	r := newR5Rig(t, true)
+	r := newR5Rig(t, true, time.Second)
 	id := uint32(2)
 	// 64 streams hold the gate with an unfinished request head.
 	head := []byte("GET /svc/x HTTP/1.1\r\n")
@@ -138,8 +138,52 @@ func TestAResetFloodFromAHostThatDoesNotReadIsBounded(t *testing.T) {
 	if int64(ms1.HeapAlloc)-int64(ms0.HeapAlloc) > 64<<20 {
 		t.Fatalf("heap %d MiB -> %d MiB", ms0.HeapAlloc>>20, ms1.HeapAlloc>>20)
 	}
+	// Ended on the proof that the host does not read: a write with no
+	// progress for the write timeout.
 	eventually(t, "the session ended", r.ys.IsClosed)
-	if !errors.Is(r.lc.Err(), ErrResetsPileUp) {
+	if !errors.Is(r.lc.Err(), ErrPeerNotReading) {
 		t.Fatalf("the session ended on %v", r.lc.Err())
+	}
+}
+
+// Review note: many anonymous streams over the bound at once while the
+// host is only slow (it pauses, for less than the write timeout) must not
+// end the session: past the queue, resets are dropped (each stream stays
+// until its own timeout). Before, 257 waiting resets ended it.
+func TestManyResetsAtOnceForASlowHostKeepTheSession(t *testing.T) {
+	r := newR5Rig(t, true, 10*time.Second)
+	id := uint32(2)
+	head := []byte("GET /svc/x HTTP/1.1\r\n")
+	for i := 0; i < 64; i++ {
+		_, _ = r.host.Write(r5frame(yamuxTypeData, yamuxFlagSYN, id, uint32(len(head)), head))
+		id += 2
+	}
+	time.Sleep(200 * time.Millisecond)
+	body := make([]byte, yamuxWindow)
+	for i := 0; i < 16; i++ {
+		_, _ = r.host.Write(r5frame(yamuxTypeData, yamuxFlagSYN, id, uint32(len(body)), body))
+		id += 2
+	}
+	time.Sleep(200 * time.Millisecond)
+	buf := make([]byte, 0, 4096*13)
+	for i := 0; i < 4096; i++ {
+		buf = append(buf, r5frame(yamuxTypeData, yamuxFlagSYN, id, 1, []byte{'x'})...)
+		id += 2
+	}
+	_ = r.host.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = r.host.Write(buf)
+	time.Sleep(time.Second)
+	if r.ys.IsClosed() {
+		t.Fatalf("the session ended for a host that paused: %v", r.lc.Err())
+	}
+	_, _, q := r.state()
+	if q > maxWaitingResets {
+		t.Fatalf("%d resets wait", q)
+	}
+	// Now the host reads again: the session works on.
+	go func() { _, _ = io.Copy(io.Discard, r.host) }()
+	time.Sleep(500 * time.Millisecond)
+	if r.ys.IsClosed() {
+		t.Fatalf("the session ended: %v", r.lc.Err())
 	}
 }

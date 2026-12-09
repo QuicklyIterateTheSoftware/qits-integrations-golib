@@ -428,8 +428,8 @@ func TestConcurrentStreamsAreCapped(t *testing.T) {
 		held = append(held, st)
 	}
 	time.Sleep(100 * time.Millisecond) // both in the handler
-	if h.send(t, rawGet("/svc/api/public/x")) != nil {
-		t.Fatal("a third stream was served over a cap of 2")
+	if c := status(h.send(t, rawGet("/svc/api/public/x"))); c != http.StatusServiceUnavailable {
+		t.Fatalf("a third stream over a cap of 2: %d, want 503", c)
 	}
 	select {
 	case <-warned:
@@ -467,8 +467,10 @@ func TestQuickRequestsAreNeverRefused(t *testing.T) {
 	}
 }
 
-// Fifth review: a stream over the cap waits briefly for a slot.
-func TestAStreamOverTheCapWaitsBrieflyForASlot(t *testing.T) {
+// Review note: the accept loop never waits. A stream over the cap is
+// refused at once with 503, and a burst over the cap delays no stream
+// behind it (no head-of-line blocking).
+func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/svc/api/public/held" {
@@ -480,9 +482,34 @@ func TestAStreamOverTheCapWaitsBrieflyForASlot(t *testing.T) {
 	defer st.Close()
 	_, _ = io.WriteString(st, rawGet("/svc/api/public/held"))
 	time.Sleep(100 * time.Millisecond)
-	go func() { time.Sleep(200 * time.Millisecond); close(release) }()
+	var wg sync.WaitGroup
+	codes := make(chan int, 20)
+	start := time.Now()
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- status(h.send(t, rawGet("/svc/api/public/x")))
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != http.StatusServiceUnavailable {
+			t.Fatalf("a stream over the cap: %d, want 503", c)
+		}
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("20 refusals took %v", d)
+	}
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+	begin := time.Now()
 	if s := status(h.send(t, rawGet("/svc/api/public/x"))); s != 200 {
-		t.Fatalf("status %d, want 200 after a brief wait", s)
+		t.Fatalf("after the burst: %d", s)
+	}
+	if d := time.Since(begin); d > 300*time.Millisecond {
+		t.Fatalf("the stream after the burst waited %v", d)
 	}
 }
 
@@ -739,8 +766,8 @@ func TestPingsWithinTheLimitPass(t *testing.T) {
 }
 
 // Refused streams the host keeps writing to must not pile up, and must not
-// end the session either (fourth review): the data over the bound resets
-// those streams, the served request answers.
+// end the session either (fourth review): their data is dropped, the
+// served request answers.
 func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	release := make(chan struct{})
 	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -751,7 +778,6 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 	defer st0.Close()
 	_, _ = io.WriteString(st0, rawGet("/svc/api/public/x"))
 	chunk := make([]byte, 64<<10)
-	resets := 0
 	for i := 0; i < 40 && !h.ys.IsClosed(); i++ {
 		st, err := h.ys.OpenStream()
 		if err != nil {
@@ -760,18 +786,12 @@ func TestRefusedStreamsCannotPileUp(t *testing.T) {
 		_ = st.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 		for range 8 {
 			if _, err := st.Write(chunk); err != nil {
-				if errors.Is(err, yamux.ErrConnectionReset) {
-					resets++
-				}
 				break
 			}
 		}
 	}
 	if h.ys.IsClosed() {
 		t.Fatal("the session ended")
-	}
-	if resets == 0 {
-		t.Fatal("no refused stream was reset over the bound")
 	}
 	close(release)
 	res, err := http.ReadResponse(bufio.NewReader(st0), nil)
@@ -827,22 +847,19 @@ func TestServedStreamsKeepTheirWindowWhateverOthersHold(t *testing.T) {
 			t.Fatalf("served stream %d lost its window: %v", i, err)
 		}
 	}
-	// A refused stream is reset at its next data.
+	// A refused stream gets a 503; its data is dropped, never kept.
 	extra, _ := h.ys.OpenStream()
 	defer extra.Close()
-	_, _ = io.WriteString(extra, head)
-	time.Sleep(200 * time.Millisecond)
 	_ = extra.SetDeadline(time.Now().Add(3 * time.Second))
-	// The client's FIN may arrive before its reset: write until the reset
-	// shows.
-	_, err := extra.Write(full)
-	for deadline := time.Now().Add(3 * time.Second); err == nil && time.Now().Before(deadline); {
-		time.Sleep(20 * time.Millisecond)
-		_, err = extra.Write([]byte("x"))
+	_, _ = io.WriteString(extra, head)
+	res, err := http.ReadResponse(bufio.NewReader(extra), nil)
+	if err != nil || res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a refused stream: %v %v, want 503", res, err)
 	}
-	if !errors.Is(err, yamux.ErrConnectionReset) {
-		t.Fatalf("a refused stream with data: %v, want a reset", err)
+	if _, err := extra.Write(full); err != nil && !errors.Is(err, yamux.ErrConnectionReset) && !errors.Is(err, yamux.ErrStreamClosed) {
+		t.Fatalf("writing to a refused stream: %v", err)
 	}
+
 	// The control stream still takes a large line.
 	said := h.logged.signalOn("revoked public prefixes")
 	h.control(`{"op":"revoked","prefixes":["` + strings.Repeat("p", 60000) + `"]}` + "\n")
