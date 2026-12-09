@@ -437,25 +437,52 @@ func TestConcurrentStreamsAreCapped(t *testing.T) {
 		t.Fatal("no WARN")
 	}
 	log := h.logged.String()
-	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "cap=concurrent") || !strings.Contains(log, "active=2") || !strings.Contains(log, "refused=1") {
+	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "active=2") || !strings.Contains(log, "refused=1") {
 		t.Fatalf("log %q", log)
 	}
 	_ = held
 }
 
-func TestStreamsPerSecondAreCapped(t *testing.T) {
-	h := startHostile(t, nil, func(o *Options) { o.StreamsPerSecond = 5 })
-	served := 0
-	for range 20 {
-		if status(h.send(t, rawGet("/svc/api/public/x"))) == 200 {
-			served++
+// Fifth review: there is no rate cap in the client. One shared by all users
+// let one anonymous address that sends quick requests get everyone's streams
+// refused; qits-public limits each address.
+func TestQuickRequestsAreNeverRefused(t *testing.T) {
+	h := startHostile(t, nil, nil)
+	var served atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if status(h.send(t, rawGet("/svc/api/public/x"))) == 200 {
+					served.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := served.Load(); n != 400 {
+		t.Fatalf("%d of 400 quick requests served", n)
+	}
+}
+
+// Fifth review: a stream over the cap waits briefly for a slot.
+func TestAStreamOverTheCapWaitsBrieflyForASlot(t *testing.T) {
+	release := make(chan struct{})
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/svc/api/public/held" {
+			<-release
 		}
-	}
-	if served > 7 {
-		t.Fatalf("%d of 20 streams served at 5 per second", served)
-	}
-	if log := h.logged.String(); !strings.Contains(log, "cap=rate") {
-		t.Fatalf("log %q", log)
+		_, _ = io.WriteString(w, "ok")
+	}), func(o *Options) { o.MaxStreams = 1 })
+	st, _ := h.ys.OpenStream()
+	defer st.Close()
+	_, _ = io.WriteString(st, rawGet("/svc/api/public/held"))
+	time.Sleep(100 * time.Millisecond)
+	go func() { time.Sleep(200 * time.Millisecond); close(release) }()
+	if s := status(h.send(t, rawGet("/svc/api/public/x"))); s != 200 {
+		t.Fatalf("status %d, want 200 after a brief wait", s)
 	}
 }
 
@@ -464,17 +491,16 @@ func TestNoBoundCanBeTurnedOff(t *testing.T) {
 		return Options{Prefixes: []string{"/svc"}, Handler: http.NotFoundHandler(), Workload: workload{}, Address: "h:1"}
 	}
 	for name, tune := range map[string]func(*Options){
-		"MaxHeaderBytes":   func(o *Options) { o.MaxHeaderBytes = -1 },
-		"MaxBodyBytes":     func(o *Options) { o.MaxBodyBytes = -1 },
-		"HeaderTimeout":    func(o *Options) { o.HeaderTimeout = -1 },
-		"BodyTimeout":      func(o *Options) { o.BodyTimeout = -1 },
-		"IdleTimeout":      func(o *Options) { o.IdleTimeout = -1 },
-		"MaxStreams":       func(o *Options) { o.MaxStreams = -1 },
-		"StreamsPerSecond": func(o *Options) { o.StreamsPerSecond = -1 },
-		"prefix /":         func(o *Options) { o.Prefixes = []string{"/"} },
-		"prefix dots":      func(o *Options) { o.Prefixes = []string{"/a/../b"} },
-		"prefix upper":     func(o *Options) { o.Prefixes = []string{"/A"} },
-		"prefix slash":     func(o *Options) { o.Prefixes = []string{"/a/"} },
+		"MaxHeaderBytes": func(o *Options) { o.MaxHeaderBytes = -1 },
+		"MaxBodyBytes":   func(o *Options) { o.MaxBodyBytes = -1 },
+		"HeaderTimeout":  func(o *Options) { o.HeaderTimeout = -1 },
+		"BodyTimeout":    func(o *Options) { o.BodyTimeout = -1 },
+		"IdleTimeout":    func(o *Options) { o.IdleTimeout = -1 },
+		"MaxStreams":     func(o *Options) { o.MaxStreams = -1 },
+		"prefix /":       func(o *Options) { o.Prefixes = []string{"/"} },
+		"prefix dots":    func(o *Options) { o.Prefixes = []string{"/a/../b"} },
+		"prefix upper":   func(o *Options) { o.Prefixes = []string{"/A"} },
+		"prefix slash":   func(o *Options) { o.Prefixes = []string{"/a/"} },
 	} {
 		o := base()
 		tune(&o)

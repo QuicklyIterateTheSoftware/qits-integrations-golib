@@ -425,12 +425,13 @@ client parses each request itself and checks it before `Handler` sees it:
   | `BodyTimeout` | 60 s for the body, after the headers | read error |
   | `IdleTimeout` | 60 s with no byte moving either way | stream closed |
   | `WriteTimeout` | 60 s to write one answer | stream closed |
-  | `MaxStreams` | 64 streams at a time per session | stream closed, WARN |
-  | `StreamsPerSecond` | 100 new streams per second per session | stream closed, WARN |
+  | `MaxStreams` | 64 streams at a time, over every session | after 500 ms of waiting for a slot: stream closed, WARN |
 
   The body deadline starts when the headers are read, so it also bounds a
-  body nobody reads after a 400 or 404. The stream caps hold for the whole
-  client, across every session.
+  body nobody reads after a 400 or 404. The stream cap holds for the whole
+  client, across every session. There is no rate cap in the client: one
+  shared by all users would let one anonymous client get everyone's
+  streams refused. qits-public limits each address.
 - **The session.** A limit that one stream can reach acts on that stream,
   never on the session: an anonymous client can make qits-public send any
   request, and must not cut the other users of the service.
@@ -446,14 +447,14 @@ client parses each request itself and checks it before `Handler` sees it:
   - *Per session, only qits-public itself can cause these:* more than 5
     ping requests a second (burst 20; hashicorp/yamux v0.1.2 starts a
     goroutine per ping), or more than `16 × (2 × MaxStreams + 16)` streams
-    open.
+    open; more than 256 resets waiting for a qits-public that does not
+    read them (one per stream, written by one goroutine per session).
   qits-public can wrap its own connections with `LimitSession`. When a
   claimed session ends, a WARN says why, at most once a second. A
   `revoked` line is logged at most once a second, 10 prefixes of 200 bytes
   at most. The
   WARN (`refused streams from qits-public over the cap`) is logged at
-  most once a second with `cap` (`concurrent` or `rate`), `refused`,
-  `active` and the caps.
+  most once a second with `refused`, `active` and `maxStreams`.
 - Check the caller as on any other route: qits-public authenticates nobody.
 
 ## cors

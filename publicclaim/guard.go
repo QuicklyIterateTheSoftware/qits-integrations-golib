@@ -33,11 +33,9 @@ const (
 	DefaultIdleTimeout = 60 * time.Second
 	// DefaultWriteTimeout bounds writing one answer to qits-public.
 	DefaultWriteTimeout = 60 * time.Second
-	// DefaultMaxStreams caps the streams one session serves at a time.
+	// DefaultMaxStreams caps the streams served at a time, over every
+	// session.
 	DefaultMaxStreams = 64
-	// DefaultStreamsPerSecond caps the streams one session opens per second
-	// (a bucket of as many, refilled continuously).
-	DefaultStreamsPerSecond = 100
 )
 
 // PrefixHeader names the claimed prefix the request matched (contract C4).
@@ -230,50 +228,49 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// gate caps the streams of one session: at most max at a time and a bucket
-// of perSecond opens refilled continuously. A refused stream is closed at
-// once; refusals are logged as WARN at most once a second, with counts.
+// gateWait is how long a new stream waits for a slot before it is refused.
+const gateWait = 500 * time.Millisecond
+
+// gate caps the streams served at a time, over every session of a client:
+// at most max. A new stream over the cap waits up to gateWait for a slot,
+// then is refused alone. There is no rate cap: one shared by all users
+// would let one anonymous client get everyone's streams refused; qits-public
+// limits each address. Refusals are logged as WARN at most once a second,
+// with counts.
 type gate struct {
-	max       int
-	perSecond float64
-	log       *slog.Logger
+	max   int
+	slots chan struct{}
+	log   *slog.Logger
 
 	mu       sync.Mutex
-	active   int
-	tokens   float64
-	last     time.Time
 	refused  int
 	lastWarn time.Time
 }
 
-func newGate(max, perSecond int, log *slog.Logger) *gate {
-	return &gate{max: max, perSecond: float64(perSecond), log: log, tokens: float64(perSecond), last: time.Now()}
+func newGate(max int, log *slog.Logger) *gate {
+	return &gate{max: max, slots: make(chan struct{}, max), log: log}
 }
 
-// admit takes a slot for a new stream, or refuses it.
+// admit takes a slot for a new stream, waiting briefly, or refuses it.
 func (g *gate) admit() bool {
+	select {
+	case g.slots <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(gateWait)
+	defer t.Stop()
+	select {
+	case g.slots <- struct{}{}:
+		return true
+	case <-t.C:
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now()
-	g.tokens = min(g.perSecond, g.tokens+now.Sub(g.last).Seconds()*g.perSecond)
-	g.last = now
-	why := ""
-	switch {
-	case g.active >= g.max:
-		why = "concurrent"
-	case g.tokens < 1:
-		why = "rate"
-	}
-	if why == "" {
-		g.tokens--
-		g.active++
-		return true
-	}
 	g.refused++
-	if now.Sub(g.lastWarn) >= time.Second {
-		g.log.Warn("refused streams from qits-public over the cap", "cap", why,
-			"refused", g.refused, "active", g.active, "maxStreams", g.max,
-			"streamsPerSecond", g.perSecond)
+	if now := time.Now(); now.Sub(g.lastWarn) >= time.Second {
+		g.log.Warn("refused streams from qits-public over the cap",
+			"refused", g.refused, "active", len(g.slots), "maxStreams", g.max)
 		g.refused = 0
 		g.lastWarn = now
 	}
@@ -281,9 +278,7 @@ func (g *gate) admit() bool {
 }
 
 func (g *gate) done() {
-	g.mu.Lock()
-	g.active--
-	g.mu.Unlock()
+	<-g.slots
 }
 
 // stream is one admitted stream: it frees its slot once when closed, and it
@@ -352,7 +347,6 @@ func (o *Options) limits() error {
 	}{
 		{"MaxHeaderBytes", &o.MaxHeaderBytes, DefaultMaxHeaderBytes},
 		{"MaxStreams", &o.MaxStreams, DefaultMaxStreams},
-		{"StreamsPerSecond", &o.StreamsPerSecond, DefaultStreamsPerSecond},
 	}
 	for _, l := range ints {
 		if *l.v < 0 {

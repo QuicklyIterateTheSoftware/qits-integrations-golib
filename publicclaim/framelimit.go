@@ -22,8 +22,17 @@ const (
 	yamuxMaxTrackStream = 1 << 16
 )
 
-// ErrPingFlood ends a connection whose peer sent pings faster than allowed.
-var ErrPingFlood = errors.New("publicclaim: the peer sent pings faster than allowed")
+var (
+	// ErrPingFlood ends a connection whose peer sent pings faster than allowed.
+	ErrPingFlood = errors.New("publicclaim: the peer sent pings faster than allowed")
+	// ErrResetsPileUp ends a connection whose peer does not read the resets
+	// this side has to send it.
+	ErrResetsPileUp = errors.New("publicclaim: the peer does not read; too many resets wait")
+)
+
+// maxWaitingResets bounds the resets that wait for the peer to read. Only a
+// peer that stops reading lets them pile up; a correct one takes each at once.
+const maxWaitingResets = 256
 
 // Defaults of Limits.
 const (
@@ -77,8 +86,11 @@ func newLimited(c net.Conn, l Limits) *limited {
 	if l.MaxBuffered <= 0 {
 		l.MaxBuffered = 16 * yamuxWindow
 	}
-	return &limited{Conn: c, l: l, tokens: float64(l.PingBurst), last: time.Now(),
-		streams: map[uint32]*tracked{}, raw: make([]byte, 32<<10)}
+	p := &limited{Conn: c, l: l, tokens: float64(l.PingBurst), last: time.Now(),
+		streams: map[uint32]*tracked{}, raw: make([]byte, 32<<10),
+		waiting: map[uint32]bool{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	go p.flusher()
+	return p
 }
 
 type tracked struct {
@@ -113,8 +125,12 @@ type limited struct {
 	streams  map[uint32]*tracked
 	buffered int64
 	err      error
-	resets   []uint32 // resets for the peer, written at the next frame boundary
-	resetN   int      // streams reset over the bound, for the log
+	resets   []uint32        // resets for the peer, written at the next frame boundary
+	waiting  map[uint32]bool // the ids in resets: one reset per stream
+	resetN   int             // streams reset over the bound, for the log
+	wake     chan struct{}   // wakes the one flusher; buffer 1
+	done     chan struct{}   // closed with the connection
+	closing  sync.Once
 
 	wmu sync.Mutex // one writer at a time: yamux's sendLoop or a reset
 }
@@ -131,7 +147,7 @@ func (p *limited) Read(b []byte) (int, error) {
 		if n > 0 {
 			out, ferr := p.incoming(p.raw[:n])
 			if ferr != nil {
-				_ = p.Conn.Close()
+				_ = p.Close()
 				p.readErr = ferr
 				return 0, ferr
 			}
@@ -224,8 +240,9 @@ func (p *limited) received(typ byte, flags uint16, id, length uint32) (bool, err
 		if t.refused || (!t.admitted && p.buffered+int64(length) > p.l.MaxBuffered) {
 			p.end(id, t)
 			p.resetN++
-			p.resets = append(p.resets, id)
-			go p.flushResets()
+			if err := p.queueReset(id); err != nil {
+				return false, err
+			}
 			return false, nil
 		}
 		t.unread += int64(length)
@@ -297,11 +314,47 @@ func (p *limited) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// flushResets writes waiting resets when no frame is half written.
-func (p *limited) flushResets() {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	_ = p.writeResets()
+// queueReset queues one reset for the peer and wakes the flusher; mu is
+// held. Past maxWaitingResets the peer is not reading: the session ends.
+func (p *limited) queueReset(id uint32) error {
+	if p.waiting[id] {
+		return nil
+	}
+	if len(p.resets) >= maxWaitingResets {
+		return ErrResetsPileUp
+	}
+	p.waiting[id] = true
+	p.resets = append(p.resets, id)
+	select {
+	case p.wake <- struct{}{}:
+	default: // already woken
+	}
+	return nil
+}
+
+// flusher is the one goroutine that writes resets the reader queued, when
+// no frame is half written. It ends with the connection.
+func (p *limited) flusher() {
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-p.wake:
+		}
+		p.wmu.Lock()
+		err := p.writeResets()
+		p.wmu.Unlock()
+		if err != nil {
+			_ = p.Close()
+			return
+		}
+	}
+}
+
+// Close closes the connection and ends the flusher.
+func (p *limited) Close() error {
+	p.closing.Do(func() { close(p.done) })
+	return p.Conn.Close()
 }
 
 // writeResets writes the waiting resets, if the outgoing stream is at a
@@ -314,6 +367,7 @@ func (p *limited) writeResets() error {
 	}
 	ids := p.resets
 	p.resets = nil
+	clear(p.waiting)
 	p.mu.Unlock()
 	buf := make([]byte, 0, yamuxHeader*len(ids))
 	for _, id := range ids {

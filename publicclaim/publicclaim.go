@@ -121,14 +121,13 @@ type Options struct {
 	PublicHost string
 	// The bounds on what qits-public sends (guard.go). 0 means the default;
 	// a negative value refuses to start: no value turns a bound off.
-	MaxHeaderBytes   int
-	MaxBodyBytes     int64
-	HeaderTimeout    time.Duration
-	BodyTimeout      time.Duration
-	IdleTimeout      time.Duration
-	WriteTimeout     time.Duration
-	MaxStreams       int
-	StreamsPerSecond int
+	MaxHeaderBytes int
+	MaxBodyBytes   int64
+	HeaderTimeout  time.Duration
+	BodyTimeout    time.Duration
+	IdleTimeout    time.Duration
+	WriteTimeout   time.Duration
+	MaxStreams     int
 	// ExtraHeaders names request headers, exactly, that reach Handler on
 	// top of the allowlist (guard.go). Never a wildcard, a name with '_',
 	// X-Qits-*, X-Forwarded-*, Forwarded, Host or a hop-by-hop header.
@@ -250,7 +249,7 @@ func newClaimer(opts Options) (*claimer, error) {
 	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
 	instance, _ := os.Hostname()
 	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra,
-		gate: newGate(opts.MaxStreams, opts.StreamsPerSecond, log)}, nil
+		gate: newGate(opts.MaxStreams, log)}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -470,7 +469,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			switch m.Op {
 			case "claimed":
 				claimed = true
-				log.Info("claimed public prefixes", "qitsPublicTask", m.Task)
+				log.Info("claimed public prefixes", "qitsPublicTask", cut(m.Task))
 			case "refused":
 				stop()
 				return false, &RefusedError{Reason: m.Reason, Prefix: m.Prefix}
@@ -669,3 +668,11 @@ type noAdmitter struct{}
 
 func (noAdmitter) Admit(uint32)  {}
 func (noAdmitter) Refuse(uint32) {}
+
+// cut shortens text qits-public wrote to 200 bytes for the log.
+func cut(s string) string {
+	if len(s) > 200 {
+		return s[:200] + "…"
+	}
+	return s
+}

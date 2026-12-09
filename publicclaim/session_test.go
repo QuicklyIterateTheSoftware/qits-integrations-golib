@@ -238,7 +238,7 @@ func TestTheListenerAddressIsTheSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ys.Close()
-	l := newListener(ys, newGate(1, 1, slog.Default()), time.Second, 10, nil)
+	l := newListener(ys, newGate(1, slog.Default()), time.Second, 10, nil)
 	defer l.Close()
 	if l.Addr() != ys.Addr() {
 		t.Fatalf("%v != %v", l.Addr(), ys.Addr())
