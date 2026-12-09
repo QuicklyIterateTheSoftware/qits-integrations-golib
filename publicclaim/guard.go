@@ -62,7 +62,7 @@ var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 var allowed = map[string]bool{
 	"accept": true, "accept-charset": true, "accept-encoding": true, "accept-language": true,
 	"cache-control": true, "pragma": true,
-	"content-type": true, "content-length": true, "content-encoding": true, "content-language": true,
+	"content-type": true, "content-length": true, "content-language": true,
 	"cookie": true, "user-agent": true, "origin": true, "referer": true,
 	"if-match": true, "if-none-match": true, "if-modified-since": true, "if-unmodified-since": true,
 	"if-range": true, "range": true, "dnt": true, "upgrade-insecure-requests": true,
@@ -158,6 +158,13 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// The body bound counts the bytes Handler reads; a compressed body would
+	// pass it and grow past it in a server that decompresses (ninth
+	// review). So only identity passes, and the header is not forwarded.
+	if !identityOnly(r.Header.Values("Content-Encoding")) {
+		http.Error(w, "415 a public request body is not compressed", http.StatusUnsupportedMediaType)
+		return
+	}
 	if r.ContentLength > g.maxBody {
 		http.Error(w, "413 request body too large", http.StatusRequestEntityTooLarge)
 		return
@@ -182,6 +189,19 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Header.Set("X-Forwarded-Host", g.publicHost)
 	out.Header.Set(PrefixHeader, prefix)
 	g.next.ServeHTTP(w, out)
+}
+
+// identityOnly reports whether every Content-Encoding value is empty or
+// identity.
+func identityOnly(values []string) bool {
+	for _, v := range values {
+		for _, coding := range strings.Split(v, ",") {
+			if c := strings.TrimSpace(coding); c != "" && !strings.EqualFold(c, "identity") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // platformCookies are the platform's credentials: a public request never

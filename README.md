@@ -396,7 +396,7 @@ client parses each request itself and checks it before `Handler` sees it:
 - **Headers: an allowlist.** Only these request headers from qits-public
   reach `Handler`: `Accept`, `Accept-Charset`, `Accept-Encoding`,
   `Accept-Language`, `Cache-Control`, `Pragma`,
-  `Content-Type`, `Content-Length`, `Content-Encoding`, `Content-Language`,
+  `Content-Type`, `Content-Length`, `Content-Language`,
   `Cookie`, `User-Agent`, `Origin`, `Referer`, `If-Match`, `If-None-Match`,
   `If-Modified-Since`, `If-Unmodified-Since`, `If-Range`, `Range`, `DNT`,
   `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest`, `-Mode`, `-Site`, `-User`,
@@ -425,6 +425,10 @@ client parses each request itself and checks it before `Handler` sees it:
   claimed prefix the path matched. `X-Qits-Public-Prefix` is on every public
   request and qits-public cannot forge it: it marks a request from the
   public internet.
+- **No compressed bodies.** A request with any `Content-Encoding` but
+  `identity` answers 415, and the header never reaches `Handler`: the body
+  bound counts the bytes `Handler` reads, and a compressed body would grow
+  past it in a server that decompresses.
 - **No trailers.** A request with a `Trailer` header answers 400; trailers
   sent without one never reach `Handler` (`r.Trailer` stays empty).
 - **Bounds.** `0` means the default; a negative value refuses to start, so no

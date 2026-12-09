@@ -1151,3 +1151,50 @@ func TestADroppedSessionSaysWhy(t *testing.T) {
 		t.Fatalf("no reason logged:\n%s", h.logged.String())
 	}
 }
+
+// Ninth review: the body bound counts the bytes the handler reads, so a
+// compressed body would pass it and grow past it in a server that
+// decompresses. Any Content-Encoding but identity is refused with 415, and
+// the header never reaches the handler.
+func TestACompressedBodyIsRefused(t *testing.T) {
+	seen := make(chan http.Header, 16)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		seen <- r.Header.Clone()
+	}), nil)
+	for _, encoding := range []string{"gzip", "GZIP", "deflate", "br", "zstd", "identity, gzip", "x-gzip", "compress"} {
+		req := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Encoding: " + encoding +
+			"\r\nContent-Length: 2\r\n\r\nab"
+		if got := status(h.send(t, req)); got != 415 {
+			t.Errorf("Content-Encoding %q answered %d, want 415", encoding, got)
+		}
+	}
+	twice := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Encoding: identity\r\n" +
+		"Content-Encoding: gzip\r\nContent-Length: 2\r\n\r\nab"
+	if got := status(h.send(t, twice)); got != 415 {
+		t.Errorf("a second Content-Encoding line answered %d, want 415", got)
+	}
+	select {
+	case got := <-seen:
+		t.Fatalf("a compressed body reached the handler: %v", got)
+	default:
+	}
+	for _, encoding := range []string{"", "identity", "Identity"} {
+		req := "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\n"
+		if encoding != "" {
+			req += "Content-Encoding: " + encoding + "\r\n"
+		}
+		req += "Content-Length: 2\r\n\r\nab"
+		if got := status(h.send(t, req)); got != 200 {
+			t.Errorf("Content-Encoding %q answered %d, want 200", encoding, got)
+		}
+		select {
+		case got := <-seen:
+			if got.Get("Content-Encoding") != "" {
+				t.Errorf("Content-Encoding reached the handler: %v", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Content-Encoding %q: the handler never ran", encoding)
+		}
+	}
+}
