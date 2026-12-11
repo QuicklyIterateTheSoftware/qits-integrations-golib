@@ -1,6 +1,7 @@
 package contracts
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -429,7 +430,11 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 				_ = json.Unmarshal(op.Body, &text)
 				ct := or(op.ContentType, "text/plain")
 				b.Header("Content-Type", matchers.S(ct))
-				b.Body(ct, []byte(op.Example(text)))
+				if form, ok := formBody(op, ct, text); ok {
+					b.Body(ct, form)
+				} else {
+					b.Body(ct, []byte(op.Example(text)))
+				}
 			case reqBody != nil:
 				ct := or(op.ContentType, "application/json")
 				b.Header("Content-Type", matchers.S(ct))
@@ -464,6 +469,55 @@ func or(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+// formBody is a form body that names a {param} in a field value, given to the
+// pact FFI as a JSON object of its fields in recorded order: the FFI writes it
+// as form text and each {param} field as a provider-state generator at
+// $.<field>, as the Java pact does. ok is false for any other body, which
+// stays the recorded text.
+func formBody(op Operation, contentType, text string) ([]byte, bool) {
+	media := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	if !strings.EqualFold(media, "application/x-www-form-urlencoded") || !op.HasParam(text) {
+		return nil, false
+	}
+	var out bytes.Buffer
+	out.WriteByte('{')
+	seen := map[string]bool{}
+	for i, pair := range strings.Split(text, "&") {
+		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return nil, false
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return nil, false
+		}
+		key = op.Example(key)
+		if seen[key] {
+			// A repeated field has no single JSON member: keep the text.
+			return nil, false
+		}
+		seen[key] = true
+		var field any = value
+		if op.HasParam(value) {
+			field = matchers.FromProviderState(op.Expression(value), op.Example(value))
+		}
+		k, _ := json.Marshal(key)
+		v, err := json.Marshal(field)
+		if err != nil {
+			return nil, false
+		}
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(k)
+		out.WriteByte(':')
+		out.Write(v)
+	}
+	out.WriteByte('}')
+	return out.Bytes(), true
 }
 
 // valueMatcher is a request value: exact, or a provider-state expression when it names a param.
