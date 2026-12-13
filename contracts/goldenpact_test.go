@@ -163,8 +163,9 @@ func TestBasicCredential(t *testing.T) {
 }
 
 // A binary request body holding NUL bytes (such as a PNG or GIF) is passed
-// through pact-go's BinaryBody rather than Body (which C.CString truncates at
-// the first 0x00) and keeps the recording's Content-Type header.
+// through pactffi_with_binary_body rather than pact-go's Body (which C.CString
+// truncates at the first 0x00) or BinaryBody (which hardcodes
+// application/octet-stream) and keeps the recording's Content-Type.
 func TestGoldenRowBinaryBodyWithNulBytes(t *testing.T) {
 	root := fakeRepo(t, nil)
 	t.Setenv(UpdateEnv, "true")
@@ -201,7 +202,8 @@ func TestGoldenRowBinaryBodyWithNulBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), pngB64) || !strings.Contains(string(raw), `"image/png"`) {
-		t.Fatalf("pact missing binary body or content-type:\n%s", raw)
+	got := string(raw)
+	if !strings.Contains(got, pngB64) || !strings.Contains(got, `"contentType": "image/png"`) || strings.Contains(got, "application/octet-stream") {
+		t.Fatalf("pact missing binary body or wrong content-type:\n%s", got)
 	}
 }

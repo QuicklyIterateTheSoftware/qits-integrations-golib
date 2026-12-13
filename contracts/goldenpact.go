@@ -419,18 +419,15 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 			switch {
 			case r.Body != nil:
 				b.Header("Content-Type", matchers.S(r.BodyType))
-				b.Body(r.BodyType, r.Body)
+				if bytes.IndexByte(r.Body, 0) >= 0 {
+					setBinaryRequestBody(b, r.BodyType, r.Body)
+				} else {
+					b.Body(r.BodyType, r.Body)
+				}
 			case op.BinaryBody != nil:
 				ct := or(op.ContentType, "application/octet-stream")
-				if len(op.BinaryBody) > 0 {
-					// pact-go's Body() passes body through C.CString, which truncates
-					// binary payloads (such as PNG/GIF/WOFF2) at the first NUL byte.
-					b.BinaryBody(op.BinaryBody)
-					b.Header("Content-Type", matchers.S(ct))
-				} else {
-					b.Header("Content-Type", matchers.S(ct))
-					b.Body(ct, op.BinaryBody)
-				}
+				b.Header("Content-Type", matchers.S(ct))
+				setBinaryRequestBody(b, ct, op.BinaryBody)
 			case op.Body != nil && op.Body[0] == '"':
 				// A form or another non-JSON body: the recorded text, each {param} its example.
 				var text string
