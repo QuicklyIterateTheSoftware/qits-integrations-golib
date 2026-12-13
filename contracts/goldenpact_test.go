@@ -1,7 +1,14 @@
 package contracts
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -152,5 +159,49 @@ func TestBasicCredential(t *testing.T) {
 	}
 	if _, _, err := basicCredential("Bearer x"); err == nil {
 		t.Fatal("a bearer read as Basic")
+	}
+}
+
+// A binary request body holding NUL bytes (such as a PNG or GIF) is passed
+// through pact-go's BinaryBody rather than Body (which C.CString truncates at
+// the first 0x00) and keeps the recording's Content-Type header.
+func TestGoldenRowBinaryBodyWithNulBytes(t *testing.T) {
+	root := fakeRepo(t, nil)
+	t.Setenv(UpdateEnv, "true")
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAwEwAB"
+	idx := `{"formatVersion":1,"provider":"qits-demo","states":[{"name":"no blob","params":{},"operations":[` +
+		`{"operationId":"uploadBlob","method":"POST","path":"/demo/api/blobs","contentType":"image/png","bodyBase64":"` + pngB64 + `","status":201}` +
+		`]}]}`
+	g := MustReadGoldenMasters(t, masters(idx, nil), "qits-demo-service")
+	p := g.Pact(t, "qits-a-service", nil, GoldenRow{
+		Trigger: OnOperation("upload"), State: "no blob", OperationID: "uploadBlob",
+		Call: func(ctx context.Context, base string, op Operation) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/demo/api/blobs", bytes.NewReader(op.BinaryBody))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", op.ContentType)
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			if res.StatusCode != http.StatusCreated {
+				return fmt.Errorf("status %d, want 201", res.StatusCode)
+			}
+			return nil
+		},
+	})
+	p.Run(t)
+	if t.Failed() {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(root, PactsDir, "qits-a-service_qits-demo-service.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), pngB64) || !strings.Contains(string(raw), `"image/png"`) {
+		t.Fatalf("pact missing binary body or content-type:\n%s", raw)
 	}
 }
