@@ -44,14 +44,48 @@ type GoldenOptions struct {
 	// their interactions are replayed, the others are counted and left out.
 	// A listed operation the index does not record fails.
 	Operations []string
-	// Published, when set and the index records publishes, returns the names
-	// of the events published since its last call. It is called right before
-	// each request, to drop what the set-up published, and right after it;
-	// the names, sorted and without repeats, must be those the index records.
+	// Publishes, when set, records the events each request publishes: the
+	// recorder the provider's event bus reports to (a *publishes.Recorder
+	// whose Observe is the bus's publish observer). Its window opens after the
+	// state is set up, right before the request, and closes once the answer
+	// is read, so nothing the set-up published counts. The names, sorted and
+	// without repeats, must be those the index records under each operation's
+	// "publishes"; in a Dir (not FS) the index is written with them and
+	// "publishesRecorded": true under QITS_GOLDEN_UPDATE=true, as the Java
+	// recorders write it. Set Publishes or Published, not both.
+	Publishes PublishWindow
+	// Published is Publishes as one function: it returns the names of the
+	// events published since its last call. It is called right before each
+	// request, to drop what the set-up published, and right after it.
 	Published func() []string
 	// VolatileParams are params left out of the check against the params the
 	// index records. They are still expanded and frozen.
 	VolatileParams []string
+}
+
+// PublishWindow is a recorder of published events, as the publishes
+// package's Recorder is one: Start opens a window, Stop closes it and returns
+// the names of the events published inside it.
+type PublishWindow interface {
+	Start()
+	Stop() []string
+}
+
+// drainWindow is GoldenOptions.Published as a PublishWindow.
+type drainWindow func() []string
+
+func (d drainWindow) Start()         { d() }
+func (d drainWindow) Stop() []string { return d() }
+
+// window is the recorder of GoldenOptions, nil when it sets none.
+func (o GoldenOptions) window() PublishWindow {
+	if o.Publishes != nil {
+		return o.Publishes
+	}
+	if o.Published != nil {
+		return drainWindow(o.Published)
+	}
+	return nil
 }
 
 // GoldenState is a provider state as GoldenOptions.State sets it up.
@@ -128,7 +162,12 @@ func (s goldenSource) read(name string) ([]byte, error) {
 // that takes a Java one over replays the Java recordings, of the operations it
 // serves (GoldenOptions.Operations), and never rewrites them.
 //
-// The index itself is the declaration and is never rewritten here. A Go
+// With GoldenOptions.Publishes, each request's window of published events is
+// recorded and compared with the operation's "publishes"; under the update the
+// index in Dir is written with them and "publishesRecorded": true, as the Java
+// recorders write it (writeIndexPublishes).
+//
+// The index is otherwise the declaration and is never rewritten here. A Go
 // provider that takes over a Java one starts from the Java index and files, so
 // its consumers keep reading the same golden masters.
 func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
@@ -163,6 +202,16 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	if (opts.Setup == nil) == (opts.State == nil) {
 		t.Fatal("contracts: GoldenOptions needs exactly one of Setup and State")
 	}
+	if opts.Publishes != nil && opts.Published != nil {
+		t.Fatal("contracts: GoldenOptions.Publishes and GoldenOptions.Published both record the publishes; set one")
+	}
+	// The publishes are recorded where the index records them, and in a
+	// directory this provider writes, where the index is written with them.
+	window := opts.window()
+	if window != nil && !index.PublishesRecorded && src.fsys != nil {
+		window = nil
+	}
+	published := map[string][]string{}
 	served := map[string]bool{}
 	for _, op := range opts.Operations {
 		served[op] = true
@@ -182,7 +231,9 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 			}
 			replayed++
 			t.Run(state.Slug+"/"+op.OperationID, func(t *testing.T) {
-				replay(t, opts, src, index, state, op)
+				if names, ok := replay(t, opts, window, src, index, state, op); ok {
+					published[state.Slug+"/"+op.OperationID] = names
+				}
 			})
 		}
 	}
@@ -196,6 +247,9 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	}
 	if src.fsys != nil {
 		return
+	}
+	if window != nil {
+		writeIndexPublishes(t, src.dir, raw, index.PublishesRecorded, published)
 	}
 	_ = filepath.WalkDir(src.dir, func(file string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(file, ".json") {
@@ -214,7 +268,9 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 
 var templateParam = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
 
-func replay(t *testing.T, opts GoldenOptions, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) {
+// replay replays one recorded interaction. With a window, it returns the
+// events the request published and true once they are recorded.
+func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) ([]string, bool) {
 	base := opts.BaseURL
 	var params map[string]string
 	var tokens []string
@@ -294,29 +350,31 @@ func replay(t *testing.T, opts GoldenOptions, src goldenSource, index goldenInde
 	for _, name := range sortedKeys(op.Headers) {
 		req.Header.Set(name, expand(op.Headers[name]))
 	}
-	publishes := opts.Published != nil && index.PublishesRecorded
-	if publishes {
-		opts.Published()
+	// The window is this one request: opened after the state is set up and
+	// closed once the answer is read, as the Java recorders hold it.
+	if window != nil {
+		window.Start()
 	}
 	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	answer, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	if err != nil {
-		t.Fatal(err)
+	var answer []byte
+	if err == nil {
+		answer, err = io.ReadAll(res.Body)
+		res.Body.Close()
 	}
 	var published []string
-	if publishes {
-		published = eventNames(opts.Published())
+	if window != nil {
+		published = eventNames(window.Stop())
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	if res.StatusCode != op.Status {
 		t.Fatalf("contracts: %s %s in the state %q answered %d, the golden master records %d: %s", op.Method, op.Path, state.Name, res.StatusCode, op.Status, answer)
 	}
-	if want := eventNames(op.Publishes); publishes && !slices.Equal(published, want) {
+	if want := eventNames(op.Publishes); window != nil && index.PublishesRecorded && (src.fsys != nil || !Updating()) && !slices.Equal(published, want) {
 		t.Errorf("contracts: %s in the state %q published %v, the golden master records %v", op.OperationID, state.Name, published, want)
 	}
+	recorded := window != nil
 
 	var frozen any
 	if op.File != nil {
@@ -344,23 +402,24 @@ func replay(t *testing.T, opts GoldenOptions, src goldenSource, index goldenInde
 		}
 	}
 	if op.File == nil {
-		return
+		return published, recorded
 	}
 	file := filepath.ToSlash(*op.File)
 	committed, err := src.read(file)
 	if src.fsys != nil {
 		compareReadOnly(t, op, state, file, committed, err, frozen)
-		return
+		return published, recorded
 	}
 	if err == nil && !Updating() {
 		want, err := parseJSON(committed)
 		if err == nil && equalJSON(want, frozen) {
-			return
+			return published, recorded
 		}
 	}
 	if failure := checkFile(filepath.Join(src.dir, filepath.FromSlash(file)), printJSON(frozen)); failure != "" {
 		t.Error(failure)
 	}
+	return published, recorded
 }
 
 // compareReadOnly holds the frozen answer to a golden master of a module,

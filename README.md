@@ -19,6 +19,7 @@ std-lib-first packages.
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
+| `publishes` | For tests only: which events a piece of a test published, by name. `Recorder` is the event bus's publish observer, with a window (`Start`, `Stop`); the golden-master replay records each request's publishes with it. | qits-eventstream's `PublishObserver`, qits-eventstream-contracts' `PublishedEvents` |
 | `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
@@ -724,6 +725,52 @@ func TestSomething(t *testing.T) {
 - `db` carries a test-only copy (`db/pgtest_test.go`), because no package of
   this module imports another; `pgtestcopy_test.go` holds the two equal.
 
+## publishes
+
+For tests only. A `publishes.Recorder` hears every event the service's bus is
+asked to publish and keeps the distinct names published inside its window,
+between `Start` and `Stop` (sorted; an empty list when none were). It is
+qits-eventstream-javalib's `PublishedEvents`, with the same rules:
+
+- **The name** is the event's `Name` as its author gave it, the name a
+  listener subscribes to, without `NamePrefix`.
+- **The window is the recorder's, not the request's.** Every publish inside it
+  counts, from any goroutine: one the request spawned, or one made with a
+  context that does not descend from the request's (the replay cannot reach
+  the server's request context anyway). A publish after `Stop` is not
+  recorded, so an event a handler publishes asynchronously after it answered
+  is not in the golden master, as in Java. Open one window at a time;
+  `CheckGoldenMasters` opens one per recorded request.
+- **Outside a window it keeps nothing**, so one recorder per test package
+  cannot leak one test's events into the next.
+- **Nothing in production.** Whatever publishes calls the observer only in a
+  test that hands it one; with none, a publish does nothing extra. Call it
+  first, before anything can refuse the event, as the Java bus does before its
+  enabled check.
+
+A provider adopts it in its golden-master test. Its test bus (the `testkit.Bus`
+fake the Go providers record against) tells the recorder every event, and the
+replay gets the recorder:
+
+```go
+// the test bus gains a field Observe publishes.Observer; its Publish, first:
+if b.Observe != nil {
+	b.Observe(ctx, e.Name)
+}
+
+recorder := &publishes.Recorder{}
+bus := &testkit.Bus{Observe: recorder.Observe}
+contracts.CheckGoldenMasters(t, contracts.GoldenOptions{BaseURL: srv.URL, Setup: setUp, Prepare: bearer, Publishes: recorder})
+```
+
+Then it runs `QITS_GOLDEN_UPDATE=true go test ./<its contracts package>/` once
+and commits `golden-masters/index.json`, which now says `"publishesRecorded":
+true` and names each operation's `publishes`. From then on the replay fails
+when a request publishes other events than the index records.
+
+A test that publishes through a real qits-eventstream-golib `Bus` needs the
+same hook on the bus (an observer option, not there yet).
+
 ## health
 
 `Registry.AddLiveness` / `AddReadiness` take `func(ctx) error`. Each probe runs
@@ -913,9 +960,20 @@ the package from one test package; it keeps no contract logic of its own.
   hex counter (in values, member names and params), instants (inside text
   too); the `listFilteredTo` array reduced to the state's entries; an empty
   answer is `null`. A UUID in a member name fails. The frozen params must be
-  the index's, except `VolatileParams`. With `Published` set and
-  `publishesRecorded` in the index, the events each request published must be
-  the recorded ones. The index is the declaration and is not rewritten.
+  the index's, except `VolatileParams`. The index is the declaration and is
+  not rewritten, except for the events each request publishes (below).
+  - `Publishes` (a `publishes.Recorder`, see [publishes](#publishes)) records
+    the events each request publishes, in a window per request: opened after
+    the state is set up and closed once the answer is read, as the Java
+    recorders hold it (`PublishedEvents`). The names, sorted and distinct, must
+    be the operation's `publishes`. Under `QITS_GOLDEN_UPDATE=true` the index
+    in `Dir` is written with them as the Java recorders write it:
+    `"publishesRecorded": true` after `provider`, and `"publishes"` last in
+    each replayed operation, left out when it published nothing; nothing else
+    in the index changes. Without the update, an index that does not record
+    publishes yet is stale. With `FS` they are only compared, and only when
+    the index records them. `Published` is the older drain form (a function
+    returning what was published since its last call); set one of the two.
   - `Setup` returns a state's params; `State` returns them with the state's
     unique tokens (`GoldenState`) and, optionally, the provider started for it.
     Set one.
@@ -929,7 +987,7 @@ the package from one test package; it keeps no contract logic of its own.
 
   ```go
   contracts.CheckGoldenMasters(t, contracts.GoldenOptions{
-  	FS: javagm.FS, State: setUp, Prepare: bearer, Published: bus.Drain,
+  	FS: javagm.FS, State: setUp, Prepare: bearer, Publishes: recorder,
   	Operations: []string{"getWork", "createWork"}, VolatileParams: []string{"mergedSha"},
   })
   ```

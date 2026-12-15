@@ -205,6 +205,20 @@ var failures = map[string]failure{
 			}
 		})
 	}, `contracts: a in the state "s" published [A C], the golden master records [A B]`},
+	"golden: an index that does not record publishes yet": {func(t *testing.T) {
+		publishingRepo(t, publishingIndex)
+		CheckGoldenMasters(t, publishingProvider(t, &testWindow{}))
+	}, "index.json is stale: run with QITS_GOLDEN_UPDATE=true"},
+	"golden: publishes other than the index records": {func(t *testing.T) {
+		publishingRepo(t, strings.Replace(publishingIndexRecorded, `"Spawned"`, `"Other"`, 1))
+		CheckGoldenMasters(t, publishingProvider(t, &testWindow{}))
+	}, `contracts: a in the state "s" published [A B Spawned], the golden master records [A B Other]`},
+	"golden: two recorders": {func(t *testing.T) {
+		publishingRepo(t, publishingIndex)
+		opts := publishingProvider(t, &testWindow{})
+		opts.Published = func() []string { return nil }
+		CheckGoldenMasters(t, opts)
+	}, "contracts: GoldenOptions.Publishes and GoldenOptions.Published both record the publishes; set one"},
 	"golden: a recorded header the state does not return": {func(t *testing.T) {
 		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204,"headers":{"Authorization":"{auth}"}}`), nil, answer(204, ""), nil)
 	}, `contracts: {auth} names {auth}, which the state "s" does not return`},

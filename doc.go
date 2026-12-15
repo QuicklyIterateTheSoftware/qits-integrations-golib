@@ -14,6 +14,7 @@
 //	health     /q/health/live and /q/health/ready
 //	ids        UUIDv7 ids
 //	contracts  pact provider verification with pact-go, and its report
+//	publishes  which events a test published, by name: the bus's observer
 //
 // The module path is qits.<QITS_DOMAIN>/qits-integrations-golib. The go.mod
 // module line is the only place the domain is written: no package imports
