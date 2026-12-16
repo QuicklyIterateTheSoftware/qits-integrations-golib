@@ -370,6 +370,38 @@ func TestNewWithoutDomainOrURLFails(t *testing.T) {
 	}
 }
 
+// qits-3992: without QITS_DOMAIN or a URL, the deployer's files still decide.
+// A pair that does not load names the file; one that loads is served, and
+// nothing is fetched.
+func TestNewWithoutURLStillTakesTheFiles(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("QITS_DOMAIN", "")
+	missing := filepath.Join(t.TempDir(), "none")
+	if _, err := New(Options{CertFile: missing, KeyFile: missing, Tokens: token{}}); err == nil || strings.Contains(err.Error(), "QITS_DOMAIN") {
+		t.Fatalf("err = %v, want the file's error", err)
+	}
+	c := issue(t, 0xf2, time.Now().Add(60*24*time.Hour), "*.qits.example.test")
+	handOver(t, c.chainPEM, c.keyPE, "")
+	crt, key := filepath.Clean(getenv(t, EnvCertFile)), filepath.Clean(getenv(t, EnvKeyFile))
+	clearEnv(t)
+	t.Setenv("QITS_DOMAIN", "")
+	h, err := New(Options{CertFile: crt, KeyFile: key, Tokens: token{}, ServedHosts: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Ready() {
+		t.Fatal("the deployment's certificate is not served")
+	}
+	if err := h.Fetch(context.Background()); err == nil || !strings.Contains(err.Error(), "QITS_DOMAIN") {
+		t.Fatalf("Fetch = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.Run(ctx); close(done) }()
+	cancel()
+	<-done
+}
+
 func TestCovers(t *testing.T) {
 	names := []string{"example.test", "*.qits.example.test"}
 	for host, want := range map[string]bool{

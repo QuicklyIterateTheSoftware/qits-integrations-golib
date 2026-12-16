@@ -208,12 +208,11 @@ func New(opts Options) (*Holder, error) {
 	if u == "" {
 		u = DefaultURL()
 	}
-	if u == "" {
-		return nil, fmt.Errorf("tlscert: neither %s nor QITS_DOMAIN is set: there is no certificates API to fetch from", EnvURL)
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return nil, fmt.Errorf("tlscert: %s is not an https URL; the answer carries the private key", redactURL(u))
+	if u != "" {
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+			return nil, fmt.Errorf("tlscert: %s is not an https URL; the answer carries the private key", redactURL(u))
+		}
 	}
 	if opts.Tokens == nil {
 		return nil, errors.New("tlscert: the certificates API needs the service's bearer (Options.Tokens)")
@@ -246,6 +245,9 @@ func New(opts Options) (*Holder, error) {
 		if !opts.StartWithoutFiles {
 			return nil, fmt.Errorf("tlscert: neither %s nor %s is set, and Options.StartWithoutFiles is not: there is no certificate to serve", EnvCertFile, EnvKeyFile)
 		}
+		if u == "" {
+			return nil, errNoURL()
+		}
 		p, err := placeholder(h.served, h.now())
 		if err != nil {
 			return nil, err
@@ -263,8 +265,18 @@ func New(opts Options) (*Holder, error) {
 		}
 		h.held.Store(got)
 		h.log().Info("public certificate taken from the deployment", "serial", got.serial, "notAfter", got.notAfter)
+		if u == "" {
+			h.log().Error(errNoURL().Error() + "; serving the deployment's certificate, never fetching a newer one")
+		}
 	}
 	return h, nil
+}
+
+// errNoURL: neither the setting nor QITS_DOMAIN names the certificates API.
+// Fatal only without the deployer's files (qits-3992): with them the service
+// serves their certificate and fetches nothing, as the Java client does.
+func errNoURL() error {
+	return fmt.Errorf("tlscert: neither %s nor QITS_DOMAIN is set: there is no certificates API to fetch from", EnvURL)
 }
 
 func (h *Holder) now() time.Time {
@@ -315,6 +327,10 @@ func (h *Holder) Refresh() {
 // Run fetches at start, at the deadline and when asked, until ctx ends.
 // After a swap it asks once more with the new serial, which acknowledges it.
 func (h *Holder) Run(ctx context.Context) {
+	if h.url == "" {
+		<-ctx.Done() // nothing to fetch from; New said so
+		return
+	}
 	backoff := firstBackoff
 	due := true
 	acked := true
@@ -380,6 +396,9 @@ func (h *Holder) report(err error) {
 // Fetch asks API A1 once and takes a newer certificate. A 304 keeps the one
 // held. After a 401 it gets a new bearer and asks once more.
 func (h *Holder) Fetch(ctx context.Context) error {
+	if h.url == "" {
+		return errNoURL()
+	}
 	client, err := h.client()
 	if err != nil {
 		return err
