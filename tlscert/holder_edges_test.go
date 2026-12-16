@@ -47,7 +47,7 @@ func TestNewDefaultsAndRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.url != "https://prod-qits-certificates:8443/certificates/api/public-certificate" {
+	if h.url != "https://certificates.qits.example.test/certificates/api/public-certificate" {
 		t.Fatalf("url %s", h.url)
 	}
 	if strings.Join(h.served, ",") != "ci.qits.example.test,git.qits.example.test" {

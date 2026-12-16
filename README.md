@@ -68,7 +68,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `tlsserve.FileSourceFromEnv` (set by the deployer for `tls: wildcard`) | none: no TLS listener |
 | `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts), `tlscert` (which new certificates to take) | none: no host check; every certificate |
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` (again), `QITS_RESOURCE_CERTIFICATE_SERIAL` | `tlscert.New` (the certificate the deployer handed over) | none: a placeholder until the first fetch |
-| `QITS_ENVIRONMENT` (again) | `tlscert.DefaultURL` | `dev`: `https://dev-qits-certificates:8443/certificates/api/public-certificate` |
+| `QITS_DOMAIN` (again) | `tlscert.DefaultURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/public-certificate`; neither set is an error |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 | `QITS_TOGGLES_URL` | `toggles.New` (an origin, no path) | `https://toggles.qits.$QITS_DOMAIN`; neither set is an error |
 
@@ -222,14 +222,16 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
   set (a service the deployer hands no files). It is self-signed, `Ready()` is
   false, and the first fetch replaces it. With no file named and without the
   option, `New` fails.
-- **Fetch:** API A1, `GET https://<env>-qits-certificates:8443/certificates/api/public-certificate`
-  with the service's bearer (a `qits:system` token of its application
-  principal) and `If-None-Match: "<serial>"`, over TLS checked against the
-  platform anchors. A certificate that ends before the held one is not taken.
+- **Fetch:** API A1, `GET https://certificates.qits.$QITS_DOMAIN/certificates/api/public-certificate`
+  (qits-certificates' one TLS port, by its host name; qits-3607) with the
+  service's bearer (a `qits:system` token of its application principal) and
+  `If-None-Match: "<serial>"`, over TLS checked against the system roots and
+  the platform anchors: the port serves the public certificate once one
+  exists, and a platform-CA one for the same name before. A certificate that ends before the held one is not taken.
 - **Where:** the address is this library's concern, and a service sets none.
   `Options.URL`, else `QITS_CERTIFICATES_CLIENT_URL`, else the default above.
-  The bearer goes only to the default's origin, https under
-  `qits.$QITS_DOMAIN`, `Options.AllowedHosts` and
+  The bearer goes only to https under `qits.$QITS_DOMAIN` (the default's
+  origin among them), `Options.AllowedHosts` and
   `QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS` (comma-separated). A test points the
   holder at a fake with these two variables and `QITS_TRUST_ANCHORS`; a URL
   that is not allowed fails before a bearer is minted.

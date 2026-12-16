@@ -7,7 +7,7 @@
 //
 //  1. the files the deployer hands over for `tls: wildcard`
 //     (QITS_TLS_CERT_FILE, QITS_TLS_KEY_FILE: /run/secrets/qits-tls.crt|key);
-//  2. a fetch from qits-certificates (API A1, port 8443), with backoff from
+//  2. a fetch from qits-certificates (API A1, by its host name on 443), with backoff from
 //     1 s doubling to 30 s;
 //  3. only when no file is named and the service asked for it
 //     (Options.StartWithoutFiles): a self-signed placeholder until the
@@ -128,18 +128,18 @@ const (
 	placeholderName = "placeholder.invalid"
 )
 
-// DefaultURL is the certificates API A1 on the wire alias:
-// https://<QITS_ENVIRONMENT, else dev>-qits-certificates:8443/certificates/api/public-certificate.
+// DefaultURL is the certificates API A1 by the service host name, on the one
+// TLS port qits-certificates serves (qits-3607):
+// https://certificates.qits.<QITS_DOMAIN>/certificates/api/public-certificate,
+// or "" without QITS_DOMAIN. Until a public certificate exists that port
+// serves a platform-CA certificate for the same name, which the holder's
+// client trusts through the platform anchors.
 func DefaultURL() string {
-	return defaultOrigin() + "/certificates/api/public-certificate"
-}
-
-func defaultOrigin() string {
-	env := strings.TrimSpace(os.Getenv("QITS_ENVIRONMENT"))
-	if env == "" || env == "platform" {
-		env = "dev"
+	d := strings.Trim(strings.TrimSpace(os.Getenv("QITS_DOMAIN")), ".")
+	if d == "" {
+		return ""
 	}
-	return "https://" + env + "-qits-certificates:8443"
+	return "https://certificates.qits." + d + "/certificates/api/public-certificate"
 }
 
 // Options configure New.
@@ -164,8 +164,8 @@ type Options struct {
 	// fetches its certificate. Without it, New fails when no file is named.
 	StartWithoutFiles bool
 	// AllowedHosts are further origins that may get the bearer, with those in
-	// QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS. The default URL's origin and
-	// https under qits.$QITS_DOMAIN always may.
+	// QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS. https under qits.$QITS_DOMAIN,
+	// the default URL's origin among them, always may.
 	AllowedHosts []string
 	// Client replaces the HTTP client (tests). Its transport must check the
 	// server: the answer carries the private key.
@@ -208,6 +208,9 @@ func New(opts Options) (*Holder, error) {
 	if u == "" {
 		u = DefaultURL()
 	}
+	if u == "" {
+		return nil, fmt.Errorf("tlscert: neither %s nor QITS_DOMAIN is set: there is no certificates API to fetch from", EnvURL)
+	}
 	parsed, err := url.Parse(u)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
 		return nil, fmt.Errorf("tlscert: %s is not an https URL; the answer carries the private key", redactURL(u))
@@ -220,7 +223,7 @@ func New(opts Options) (*Holder, error) {
 		served = strings.Split(os.Getenv(EnvServedHosts), ",")
 	}
 	h := &Holder{opts: opts, url: u, wake: make(chan struct{}, 1)}
-	h.allowed = append([]string{defaultOrigin()}, opts.AllowedHosts...)
+	h.allowed = append([]string(nil), opts.AllowedHosts...)
 	for _, a := range strings.Split(os.Getenv(EnvAllowedHosts), ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			h.allowed = append(h.allowed, a)

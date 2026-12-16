@@ -154,6 +154,7 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvSerial, "")
 	t.Setenv(EnvURL, "")
 	t.Setenv(EnvAllowedHosts, "")
+	t.Setenv("QITS_DOMAIN", "example.test")
 }
 
 // handOver writes c as the deployer's files and names them in the
@@ -343,19 +344,29 @@ func TestTheBearerGoesOnlyToThePlatform(t *testing.T) {
 	if f.calls.Load() != 0 {
 		t.Fatal("the bearer was sent")
 	}
-	if _, err := New(Options{StartWithoutFiles: true, URL: "http://dev-qits-certificates:8080/x", Tokens: token{}}); err == nil {
+	if _, err := New(Options{StartWithoutFiles: true, URL: "http://certificates.qits.example.test/x", Tokens: token{}}); err == nil {
 		t.Fatal("plain http accepted")
 	}
 }
 
+// qits-3607: the service host name on the one TLS port, never the 8443 alias.
 func TestDefaultURL(t *testing.T) {
-	t.Setenv("QITS_ENVIRONMENT", "")
-	if DefaultURL() != "https://dev-qits-certificates:8443/certificates/api/public-certificate" {
+	t.Setenv("QITS_ENVIRONMENT", "prod")
+	t.Setenv("QITS_DOMAIN", "example.test.")
+	if DefaultURL() != "https://certificates.qits.example.test/certificates/api/public-certificate" {
 		t.Fatal(DefaultURL())
 	}
-	t.Setenv("QITS_ENVIRONMENT", "prod")
-	if DefaultURL() != "https://prod-qits-certificates:8443/certificates/api/public-certificate" {
+	t.Setenv("QITS_DOMAIN", "")
+	if DefaultURL() != "" {
 		t.Fatal(DefaultURL())
+	}
+}
+
+func TestNewWithoutDomainOrURLFails(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("QITS_DOMAIN", "")
+	if _, err := New(Options{StartWithoutFiles: true, Tokens: token{}}); err == nil || !strings.Contains(err.Error(), "QITS_DOMAIN") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
