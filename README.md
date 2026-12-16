@@ -1071,3 +1071,4 @@ contracts:
   entities: docs/entities.json
   database: docs/database/
 ```
+Release path verified 2026-12-16 (qits-3993).
