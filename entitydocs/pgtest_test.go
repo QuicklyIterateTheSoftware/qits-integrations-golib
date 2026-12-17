@@ -7,6 +7,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/jackc/pgx/v5"
 )
 
 // Version is the Postgres the Java services' embedded Postgres uses
@@ -117,8 +119,8 @@ func start(logs io.Writer) (*server, error) {
 		}
 	}
 	var last error
-	for attempt := 0; attempt < 3; attempt++ {
-		port, err := freePort()
+	for attempt := 0; attempt < attempts; attempt++ {
+		port, err := pickPort()
 		if err != nil {
 			return nil, err
 		}
@@ -134,22 +136,68 @@ func start(logs io.Writer) (*server, error) {
 			DataPath(filepath.Join(dir, "data")).
 			BinariesPath(filepath.Join(dir, "binaries")).
 			BinaryRepositoryURL(noDownload).
-			// The data is thrown away with the tests, so nothing waits for the
-			// disk: a package that makes hundreds of schemas runs in about
-			// half the time.
-			StartParameters(map[string]string{"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}).
+			StartParameters(map[string]string{
+				// The data is thrown away with the tests, so nothing waits
+				// for the disk: a package that makes hundreds of schemas
+				// runs in about half the time.
+				"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off",
+				// Only the address of the DSN, and no unix socket. Another
+				// process can take the port between freePort and the start;
+				// with the default addresses Postgres then starts on ::1
+				// alone and the tests are refused on 127.0.0.1 (qits-4070).
+				// With one address, a taken port fails the start, and the
+				// next attempt takes a new port.
+				"listen_addresses": "127.0.0.1", "unix_socket_directories": "",
+			}).
 			StartTimeout(60 * time.Second).
 			Logger(logs))
-		if last = pg.Start(); last == nil {
-			return &server{
-				pg:  pg,
-				dsn: fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable", port),
-				dir: dir,
-			}, nil
+		if last = pg.Start(); last != nil {
+			_ = os.RemoveAll(dir)
+			continue
 		}
-		_ = os.RemoveAll(dir)
+		s := &server{
+			pg:  pg,
+			dsn: fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable", port),
+			dir: dir,
+		}
+		if last = s.reachable(); last == nil {
+			return s, nil
+		}
+		if err := s.stop(); err != nil {
+			last = fmt.Errorf("%w; %v", last, err)
+		}
 	}
 	return nil, last
+}
+
+// attempts is how many ports start tries.
+const attempts = 3
+
+// pickPort is freePort; a test replaces it to hand out a taken port.
+var pickPort = freePort
+
+// reachable connects with the DSN, as the tests will, and checks that the
+// server there is this one: its data directory is s.dir's.
+func (s *server) reachable() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.dsn)
+	if err != nil {
+		return fmt.Errorf("the started Postgres does not answer its DSN: %w", err)
+	}
+	defer conn.Close(ctx)
+	var dataDir string
+	if err := conn.QueryRow(ctx, "SHOW data_directory").Scan(&dataDir); err != nil {
+		return fmt.Errorf("the started Postgres does not answer its DSN: %w", err)
+	}
+	want, err := filepath.EvalSymlinks(filepath.Join(s.dir, "data"))
+	if err != nil {
+		return err
+	}
+	if got, err := filepath.EvalSymlinks(dataDir); err != nil || got != want {
+		return fmt.Errorf("the DSN reaches another Postgres, with data directory %s", dataDir)
+	}
+	return nil
 }
 
 // stop stops the server at once and removes its directory. The library's own
