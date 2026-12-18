@@ -9,8 +9,8 @@
 //	traceparent          W3C trace context (otel spans when telemetry is set up)
 //	X-Qits-Caller        who calls: this service's name (OTEL_SERVICE_NAME)
 //	X-Qits-Environment   the caller's tier (QITS_ENVIRONMENT, else "platform")
-//	X-Qits-Causation-Id  the event or request that caused this one
-//	X-Qits-User, X-Qits-Roles, X-Qits-On-Behalf-Of   who the work is for
+//	X-Qits-Causation-Id      the event or request that caused this one
+//	X-Qits-On-Behalf-Of      who the work is for
 //	X-Qits-Origin-Trace-Id   the trace id of the chain's first call
 //
 // The origin trace id is what qits-toggles freezes an answer for, so every hop
@@ -21,10 +21,6 @@
 // inherited once auth.Validator.Middleware has checked its bearer, and any
 // other caller acts on behalf of its own sub. Transport sends the context's
 // origin, else (outside a request) the current span's trace id.
-//
-// The user headers are information only. They never authorize anything: a
-// service decides on the caller's bearer (qits-543), and the edge drops every
-// X-Qits-* header an outside client sends.
 //
 // Transport also sends the service's own bearer when it is given a
 // TokenSource, and on a 401 it gets a new token and tries once more.
@@ -44,8 +40,6 @@ const (
 	HeaderCaller      = "X-Qits-Caller"
 	HeaderEnvironment = "X-Qits-Environment"
 	HeaderCausation   = "X-Qits-Causation-Id"
-	HeaderUser        = "X-Qits-User"
-	HeaderRoles       = "X-Qits-Roles"
 	HeaderOnBehalfOf  = "X-Qits-On-Behalf-Of"
 	HeaderOrigin      = "X-Qits-Origin-Trace-Id"
 )
@@ -68,8 +62,6 @@ type Incoming struct {
 	Environment string
 	// CausationID is a UUID in canonical form, or "" when absent or malformed.
 	CausationID string
-	User        string
-	Roles       string
 	// OnBehalfOf is the subject the chain acts for: a plain service client's
 	// X-Qits-On-Behalf-Of, another checked caller's own sub, else "".
 	OnBehalfOf string

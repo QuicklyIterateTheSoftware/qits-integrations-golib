@@ -116,8 +116,6 @@ func (t *Transport) decorate(ctx context.Context, req *http.Request) {
 	setIfAbsent(req.Header, HeaderCaller, caller)
 	setIfAbsent(req.Header, HeaderEnvironment, env)
 	setIfAbsent(req.Header, HeaderCausation, in.CausationID)
-	setIfAbsent(req.Header, HeaderUser, in.User)
-	setIfAbsent(req.Header, HeaderRoles, in.Roles)
 	setIfAbsent(req.Header, HeaderOnBehalfOf, in.OnBehalfOf)
 	setIfAbsent(req.Header, HeaderOrigin, outgoingOrigin(ctx, in))
 }

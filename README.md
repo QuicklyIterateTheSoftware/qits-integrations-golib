@@ -12,7 +12,7 @@ std-lib-first packages.
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: the platform's private pages with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
-| `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-User`, `-Roles`, `-On-Behalf-Of`, `X-Qits-Origin-Trace-Id`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
+| `httpx` | `traceparent`, `X-Qits-Caller`, `X-Qits-Environment`, `X-Qits-Causation-Id`, `X-Qits-On-Behalf-Of`, `X-Qits-Origin-Trace-Id`: read by server middleware, sent by a client transport that also sends the service's bearer. | qits-http-core, qits-environment-core, eventstream's causation filters |
 | `telemetry` | OTLP/HTTP export of traces, metrics and logs to qits-observability, with the bearer. | qits-telemetry-core |
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
@@ -95,7 +95,7 @@ http.ListenAndServe(":8080", httpx.Middleware(mux))
 ```
 
 In a handler, call other services with `client` and the request's context;
-the trace, the caller, the causation id and the user headers go with it.
+the trace, the caller, the causation id and the chain headers go with it.
 
 ## auth
 
@@ -588,8 +588,8 @@ Content-Disposition, Link`.
   bearers with `Validate` itself calls `auth.SettleChain(ctx, claims)`. The two packages meet
   through a context key (`chainseam.go`, copied in both), not an import.
 - `Transport` / `NewClient(tokens)` sends `traceparent`, `X-Qits-Caller`
-  (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, `X-Qits-Origin-Trace-Id`, and
-  the causation and user headers from the context. It never overwrites a header the request already
+  (`OTEL_SERVICE_NAME`), `X-Qits-Environment`, `X-Qits-Origin-Trace-Id`,
+  `X-Qits-Causation-Id`, and `X-Qits-On-Behalf-Of` from the context. It never overwrites a header the request already
   has. With a token source it sends the bearer and, after a 401, gets a new
   token and tries once more when the body can be replayed.
 - **The bearer goes only to platform hosts.** It is the service's qits:system
@@ -613,8 +613,6 @@ Content-Disposition, Link`.
   global meter provider, so they export once `telemetry.Setup` has run.
 - `WithCausation(ctx, id)` sets the causation id for calls made outside a
   request, for example while handling an event.
-- The user headers are information only. They never authorize: a service
-  decides on the bearer (qits-543).
 
 ## telemetry
 

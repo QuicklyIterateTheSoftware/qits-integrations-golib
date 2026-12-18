@@ -34,7 +34,8 @@ skips because of its environment: a test runs or fails (owner ruling).
   qits-integrations-quarkus-javalib (auth, http, environment, telemetry, trust,
   db, id cores) and qits-eventstream-javalib's causation header. When a
   contract there changes, change it here too.
-- **The X-Qits-User headers never authorize.** Decide on the bearer.
+- **Identity comes from the bearer, never from request headers.** Never read or
+  propagate `X-Qits-User` or `X-Qits-Roles` (qits-3699).
 - **The bearer goes only to platform hosts** (`BearerAllowed`: https under
   `qits.$QITS_DOMAIN`, plus explicit `AllowedHosts` origins), and never across
   a redirect to another host. Check before fetching a token, also on a retry.

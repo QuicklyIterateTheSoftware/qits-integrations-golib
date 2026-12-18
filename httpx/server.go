@@ -45,8 +45,6 @@ func Middleware(next http.Handler) http.Handler {
 			Caller:      caller,
 			Environment: clean(r.Header.Get(HeaderEnvironment)),
 			CausationID: parseCausation(r.Header.Get(HeaderCausation)),
-			User:        clean(r.Header.Get(HeaderUser)),
-			Roles:       clean(r.Header.Get(HeaderRoles)),
 		}
 		statedOrigin := parseOrigin(r.Header.Get(HeaderOrigin))
 		statedOnBehalfOf := parseOnBehalfOf(r.Header.Get(HeaderOnBehalfOf))

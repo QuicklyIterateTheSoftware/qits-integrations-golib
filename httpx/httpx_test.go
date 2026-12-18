@@ -64,8 +64,8 @@ func TestHeadersPassThrough(t *testing.T) {
 	req.Header.Set(HeaderCaller, "  qits-ci  ")
 	req.Header.Set(HeaderEnvironment, "dev")
 	req.Header.Set(HeaderCausation, strings.ToUpper(cause))
-	req.Header.Set(HeaderUser, "alice")
-	req.Header.Set(HeaderRoles, "qits:admin")
+	req.Header.Set("X-Qits-User", "alice")
+	req.Header.Set("X-Qits-Roles", "qits:admin")
 	req.Header.Set(HeaderOnBehalfOf, "bob")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -73,7 +73,7 @@ func TestHeadersPassThrough(t *testing.T) {
 	}
 	res.Body.Close()
 
-	want := Incoming{Caller: "qits-ci", Environment: "dev", CausationID: cause, User: "alice", Roles: "qits:admin", OnBehalfOf: "bob", OriginTraceID: traceID}
+	want := Incoming{Caller: "qits-ci", Environment: "dev", CausationID: cause, OnBehalfOf: "bob", OriginTraceID: traceID}
 	if seen != want {
 		t.Fatalf("incoming = %+v, want %+v", seen, want)
 	}
@@ -82,8 +82,8 @@ func TestHeadersPassThrough(t *testing.T) {
 		HeaderCaller:      "qits-go-demo",
 		HeaderEnvironment: PlatformEnvironment,
 		HeaderCausation:   cause,
-		HeaderUser:        "alice",
-		HeaderRoles:       "qits:admin",
+		"X-Qits-User":     "",
+		"X-Qits-Roles":    "",
 		HeaderOnBehalfOf:  "bob",
 		HeaderOrigin:      traceID,
 		"Authorization":   "Bearer tok-1",
