@@ -384,7 +384,7 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 				t.Fatalf("contracts: %s %s answered no JSON: %v: %s", op.Method, op.Path, err, answer)
 			}
 			if op.Frozen.ListFilteredTo != nil {
-				filterList(t, v, *op.Frozen.ListFilteredTo, params)
+				v = filterList(t, v, *op.Frozen.ListFilteredTo, params)
 			}
 		}
 		if frozen, err = freeze.value(v); err != nil {
@@ -502,10 +502,37 @@ func expandJSON(v any, params map[string]string) any {
 	return v
 }
 
-// filterList keeps, in the array at a $.a.b path, only the entries whose JSON
-// names one of the state's param values: the rows the state made, not the
+// filterList keeps, in the array at $ or a $.a.b path, only the entries whose
+// JSON names one of the state's param values: the rows the state made, not the
 // ones other tests left behind.
-func filterList(t *testing.T, v any, path string, params map[string]string) {
+func filterList(t *testing.T, v any, path string, params map[string]string) any {
+	values := make([]string, 0, len(params))
+	for _, p := range params {
+		if p != "" {
+			values = append(values, p)
+		}
+	}
+	sort.Strings(values)
+	filter := func(list []any) []any {
+		kept := []any{}
+		for _, e := range list {
+			raw, _ := json.Marshal(toPlain(e))
+			for _, p := range values {
+				if bytes.Contains(raw, []byte(p)) {
+					kept = append(kept, e)
+					break
+				}
+			}
+		}
+		return kept
+	}
+	if path == "$" {
+		list, ok := v.([]any)
+		if !ok {
+			t.Fatalf("contracts: listFilteredTo %s is not an array", path)
+		}
+		return filter(list)
+	}
 	if !strings.HasPrefix(path, "$.") {
 		t.Fatalf("contracts: listFilteredTo %s is not a $.a.b path", path)
 	}
@@ -526,22 +553,6 @@ func filterList(t *testing.T, v any, path string, params map[string]string) {
 	if !ok {
 		t.Fatalf("contracts: listFilteredTo %s is not an array", path)
 	}
-	values := make([]string, 0, len(params))
-	for _, p := range params {
-		if p != "" {
-			values = append(values, p)
-		}
-	}
-	sort.Strings(values)
-	kept := []any{}
-	for _, e := range list {
-		raw, _ := json.Marshal(toPlain(e))
-		for _, p := range values {
-			if bytes.Contains(raw, []byte(p)) {
-				kept = append(kept, e)
-				break
-			}
-		}
-	}
-	o.set(parts[len(parts)-1], kept)
+	o.set(parts[len(parts)-1], filter(list))
+	return v
 }
