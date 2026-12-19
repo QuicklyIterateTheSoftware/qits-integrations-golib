@@ -1,8 +1,6 @@
 package telemetry
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -89,7 +87,8 @@ func findCgroup() string {
 	return ""
 }
 
-// containerMetrics reads the whole cgroup, so a service's child processes
+// containerMetrics reads the whole cgroup (Read, the copy of cgroupmem in
+// cgroupread.go), so a service's child processes
 // count too. Names follow the semantic conventions where they have one
 // (container.memory.usage, container.cpu.time):
 //
@@ -142,66 +141,34 @@ func containerMetrics(m metric.Meter, dir string) error {
 		eventAttrs[e] = metric.WithAttributeSet(attribute.NewSet(attribute.String("event", e)))
 	}
 	_, err = m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		if v, ok := readInt(filepath.Join(dir, "memory.current")); ok {
-			o.ObserveInt64(usage, v)
+		s := Read(dir)
+		if s.Current != nil {
+			o.ObserveInt64(usage, *s.Current)
 		}
-		if v, ok := readInt(filepath.Join(dir, "memory.peak")); ok {
-			o.ObserveInt64(peak, v)
+		if s.Peak != nil {
+			o.ObserveInt64(peak, *s.Peak)
 		}
-		if v, ok := readInt(filepath.Join(dir, "memory.max")); ok {
-			o.ObserveInt64(limit, v)
+		if s.Max != nil {
+			o.ObserveInt64(limit, *s.Max)
 		}
-		stat := readKeyed(filepath.Join(dir, "memory.stat"))
-		if v, ok := stat["anon"]; ok {
-			o.ObserveInt64(anon, v)
+		if s.Anon != nil {
+			o.ObserveInt64(anon, *s.Anon)
 		}
-		if v, ok := stat["file"]; ok {
-			o.ObserveInt64(file, v)
+		if s.File != nil {
+			o.ObserveInt64(file, *s.File)
 		}
-		ev := readKeyed(filepath.Join(dir, "memory.events"))
-		for e, opt := range eventAttrs {
-			if v, ok := ev[e]; ok {
+		for e, v := range s.Events {
+			if opt, ok := eventAttrs[e]; ok {
 				o.ObserveInt64(events, v, opt)
 			}
 		}
-		cs := readKeyed(filepath.Join(dir, "cpu.stat"))
-		if v, ok := cs["user_usec"]; ok {
-			o.ObserveFloat64(cpu, float64(v)/1e6, cpuUser)
+		if s.CPUUser != nil {
+			o.ObserveFloat64(cpu, *s.CPUUser, cpuUser)
 		}
-		if v, ok := cs["system_usec"]; ok {
-			o.ObserveFloat64(cpu, float64(v)/1e6, cpuSystem)
+		if s.CPUSystem != nil {
+			o.ObserveFloat64(cpu, *s.CPUSystem, cpuSystem)
 		}
 		return nil
 	}, usage, peak, limit, anon, file, events, cpu)
 	return err
-}
-
-// readInt reads a one-number cgroup file; "max" and absent files are not a value.
-func readInt(path string) (int64, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	v, err := strconv.ParseInt(string(bytes.TrimSpace(b)), 10, 64)
-	return v, err == nil
-}
-
-// readKeyed reads a "key value" per line cgroup file.
-func readKeyed(path string) map[string]int64 {
-	out := map[string]int64{}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
-	}
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), " ")
-		if !ok {
-			continue
-		}
-		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-			out[k] = n
-		}
-	}
-	return out
 }

@@ -639,6 +639,33 @@ qits-githost-goservice) count; the `go.*` and `process.*` series do not. Use
 `jvm.memory.used`. Without cgroup v2 (or outside Linux) the `container.*` and
 `process.*` series are absent.
 
+## cgroupmem
+
+Reads what a cgroup v2 directory says about memory and CPU: the reading
+service's own, or another container's through the host's cgroup mount bound
+into the reader (qits-3830). Plain file reads only, so a test builds a temp
+tree; every package builds on every OS, and off Linux there is simply nothing
+to read.
+
+- `Read(dir) Sample`: `Current` (`memory.current`), `Peak` (`memory.peak`),
+  `Max` (`memory.max`), `Anon` and `File` (`memory.stat`), all bytes;
+  `Events` (`memory.events` `max`, `oom`, `oom_kill`, each only when present);
+  `CPUUser` and `CPUSystem` (`cpu.stat` `user_usec`, `system_usec`, in
+  seconds). A missing file or a value that is not a number leaves the field
+  nil, and `Max` is nil when `memory.max` is `max`. It never fails: a cgroup
+  that went with its container reads as an empty `Sample`.
+- `Locate(root, containerID, driver) string`: a docker container's cgroup
+  directory under the host cgroup root. `systemd` tries
+  `system.slice/docker-<id>.scope`, `cgroupfs` tries `docker/<id>`, any other
+  driver both; if that directory is absent, the tree is searched breadth first
+  at most three levels deep for a directory named `docker-<id>.scope` or
+  `<id>`. `""` when not found, and for an empty id or one with `/` or `..`.
+  Follows qits-system-runner-daemon's `MemorySampler`.
+
+`telemetry` reads its own cgroup with the same code: `telemetry/cgroupread.go`
+is a copy of `cgroupmem/read.go` (only the package line differs), held equal
+by `cgroupreadcopy_test.go`, because the packages never import each other.
+
 ## trust
 
 - `NewAnchors(url, tokens)`: `Poll` fetches with `Accept: application/x-pem-file`,

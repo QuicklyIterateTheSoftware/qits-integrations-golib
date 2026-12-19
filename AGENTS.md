@@ -45,6 +45,8 @@ skips because of its environment: a test runs or fails (owner ruling).
   (the origin rule) is copied in auth and cors (`origin_test.go`).
   `chainseam.go` (the context key where httpx leaves the chain rule for
   auth, qits-3430) is copied in httpx and auth (`chainseam_test.go`).
+  `cgroupmem/read.go` is copied as `telemetry/cgroupread.go`, the reader
+  behind the `container.*` series (`cgroupreadcopy_test.go`, qits-3830).
 - **`pgtest.Version` follows the Java services' embedded Postgres**
   (`zonky.postgres-binaries.version` in their poms).
 - **No secret in an error or log line**: no token, client secret, key, or
