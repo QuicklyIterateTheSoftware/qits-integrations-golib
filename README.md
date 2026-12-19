@@ -630,14 +630,20 @@ the JVM metrics Quarkus exports. Nothing to call or configure:
 | `go.memory.used`, `go.memory.limit` (only with `GOMEMLIMIT`), `go.memory.allocated`, `go.memory.allocations`, `go.memory.gc.goal`, `go.goroutine.count`, `go.processor.limit`, `go.config.gogc`, `go.schedule.duration` | `contrib/instrumentation/runtime` |
 | `go.gc.cycles`, `go.gc.cpu.time` | `runtime/metrics` |
 | `process.cpu.time` (by `cpu.mode`), `process.memory.usage` (resident), `process.memory.virtual` | getrusage, `/proc/self/statm` |
-| `container.memory.usage` (`memory.current`), `container.memory.peak`, `container.memory.limit` (`memory.max`, unless `max`), `container.memory.anon`, `container.memory.file` (`memory.stat`), `container.memory.events` (by `event`: `max`, `oom`, `oom_kill`), `container.cpu.time` (by `cpu.mode`) | the container's cgroup v2 |
+| `container.cpu.time` (by `cpu.mode`) | the container's cgroup v2 (`cpu.stat`) |
 | `otel.sdk.*` | the SDK's own metrics: `Setup` sets `OTEL_GO_X_OBSERVABILITY=true` unless it or `OTEL_GO_X_SELF_OBSERVABILITY` is set, so `false` turns them off |
 
-The `container.*` series cover the whole cgroup, so child processes (git in
-qits-githost-goservice) count; the `go.*` and `process.*` series do not. Use
-`container.memory.usage` to compare a Go service with a Java service's
-`jvm.memory.used`. Without cgroup v2 (or outside Linux) the `container.*` and
-`process.*` series are absent.
+`container.cpu.time` covers the whole cgroup, so child processes (git in
+qits-githost-goservice) count; the `go.*` and `process.*` series do not.
+Without cgroup v2 (or outside Linux) `container.cpu.time` and the `process.*`
+series are absent.
+
+`container.memory.*` is not exported by a Go service itself (qits-4241):
+qits-system-goservice samples every service container's cgroup with
+`cgroupmem` (qits-3830) and exports `container.memory.usage`, `.peak`,
+`.limit`, `.anon`, `.file` and `.events` under the service's own
+`service.name`, with `container.id`. Use its `container.memory.usage` to
+compare a Go service with a Java service's `jvm.memory.used`.
 
 ## cgroupmem
 
@@ -662,8 +668,8 @@ to read.
   `<id>`. `""` when not found, and for an empty id or one with `/` or `..`.
   Follows qits-system-runner-daemon's `MemorySampler`.
 
-`telemetry` reads its own cgroup with the same code: `telemetry/cgroupread.go`
-is a copy of `cgroupmem/read.go` (only the package line differs), held equal
+`telemetry` reads its own cgroup's CPU (`container.cpu.time`) with the same
+code: `telemetry/cgroupread.go` is a copy of `cgroupmem/read.go` (only the package line differs), held equal
 by `cgroupreadcopy_test.go`, because the packages never import each other.
 
 ## trust

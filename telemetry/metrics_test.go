@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -154,14 +155,6 @@ func TestSetupExportsRuntimeProcessContainerAndSDKMetrics(t *testing.T) {
 		name, key, val string
 		want           float64
 	}{
-		{"container.memory.usage", "", "", 104857600},
-		{"container.memory.peak", "", "", 209715200},
-		{"container.memory.limit", "", "", 536870912},
-		{"container.memory.anon", "", "", 52428800},
-		{"container.memory.file", "", "", 41943040},
-		{"container.memory.events", "event", "max", 3},
-		{"container.memory.events", "event", "oom", 1},
-		{"container.memory.events", "event", "oom_kill", 1},
 		{"container.cpu.time", "cpu.mode", "user", 2},
 		{"container.cpu.time", "cpu.mode", "system", 1},
 		{"process.memory.usage", "", "", 300 * page},
@@ -174,6 +167,15 @@ func TestSetupExportsRuntimeProcessContainerAndSDKMetrics(t *testing.T) {
 		}
 		if v, ok := value(m, c.key, c.val); !ok || v != c.want {
 			t.Errorf("%s{%s=%s} = %v (found %v), want %v", c.name, c.key, c.val, v, ok, c.want)
+		}
+	}
+
+	// container.memory.* belongs to qits-system-goservice, which samples
+	// every container with its container.id (qits-4241); the fake cgroup
+	// has every memory file, so none may show here.
+	for name := range got {
+		if strings.HasPrefix(name, "container.memory.") {
+			t.Errorf("%s exported from inside the service", name)
 		}
 	}
 

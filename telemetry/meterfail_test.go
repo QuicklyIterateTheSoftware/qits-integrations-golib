@@ -76,12 +76,15 @@ func (p failingProvider) Meter(string, ...metric.MeterOption) metric.Meter { ret
 // turn: startMetrics must return the error every time.
 func TestEveryMetricFailureIsReported(t *testing.T) {
 	fakeHost(t)
+	if findCgroup() == "" {
+		t.Fatal("the fake host has no cgroup, so container.cpu.time is not tried")
+	}
 	all := &failingMeter{left: -1}
 	if err := startMetrics(failingProvider{m: all}); err != nil {
 		t.Fatalf("with nothing refused: %v", err)
 	}
 	if all.calls < 10 {
-		t.Fatalf("only %d instruments and callbacks; is the cgroup found?", all.calls)
+		t.Fatalf("only %d instruments and callbacks", all.calls)
 	}
 	for k := 0; k < all.calls; k++ {
 		m := &failingMeter{left: k}

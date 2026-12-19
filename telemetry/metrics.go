@@ -38,9 +38,9 @@ var startServiceMetrics = startMetrics
 // startMetrics registers every metric Setup gives a service: the Go runtime
 // (go.memory.*, go.goroutine.count, go.processor.limit, go.config.gogc), GC
 // cycles and GC CPU, the process (process.cpu.time, process.memory.*), and
-// the container's cgroup (container.memory.*, container.cpu.time) where
-// there is one. go.schedule.duration comes from runtime.NewProducer on the
-// reader.
+// the container's cgroup (container.cpu.time) where there is one;
+// container.memory.* comes from qits-system-goservice (qits-4241).
+// go.schedule.duration comes from runtime.NewProducer on the reader.
 func startMetrics(mp metric.MeterProvider) error {
 	if err := runtime.Start(runtime.WithMeterProvider(mp)); err != nil {
 		return fmt.Errorf("telemetry: runtime metrics: %w", err)
