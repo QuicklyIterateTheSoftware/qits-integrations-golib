@@ -10,12 +10,20 @@
 //     to pacts/ and published by the release as the same maven packages a
 //     Java consumer publishes.
 //   - Guard: fails when an outbound call has no pact (the Java call-guard
-//     tests, the JS lint rule).
+//     tests, the JS lint rule). With GuardOptions.Report set (conventionally
+//     ExcludedCallsFile, docs/excluded-calls.json) it also holds a committed
+//     report of the calls it lets through: each Excluded call site and library
+//     use and each used exempt Library, with its reason, the file:line of its
+//     call expressions and their count (net/http request-building calls in a
+//     call site, references to a library's entry points), an exclusion that
+//     matches nothing marked "stale". A copy goes to
+//     .qits-reports/excluded-calls.json.
 //   - CheckGoldenMasters: replays golden-masters/ against the provider, or,
 //     with GoldenOptions.FS, a golden-masters module read-only.
 //   - CheckOpenAPI: holds docs/openapi.yml to the routes.
 //
-// Golden masters and pacts are rewritten with QITS_GOLDEN_UPDATE=true.
+// Golden masters, pacts and the excluded-calls report are rewritten with
+// QITS_GOLDEN_UPDATE=true.
 //
 // One call in a provider test:
 //

@@ -949,6 +949,44 @@ the package from one test package; it keeps no contract logic of its own.
   `contracts.pacts`. A file importing `testing` is test support and not read.
   Exclusions need a reason. A library that gains a call adds its entry to
   `Libraries` with its kit.
+- **Excluded-calls report (`GuardOptions.Report`).** Opt-in: set it to the
+  repository-relative path of a committed report, conventionally
+  `contracts.ExcludedCallsFile` (`docs/excluded-calls.json`), and `Guard` lists
+  every outbound call no pact holds, for the contracts and pacts UI:
+
+  ```go
+  func TestEveryCallHasAPact(t *testing.T) {
+  	contracts.Guard(t, contracts.GuardOptions{
+  		Pacts:    ownPacts(t),
+  		Excluded: map[string]string{"internal/probe.Ping": "probes an operator-configured URL"},
+  		Report:   contracts.ExcludedCallsFile,
+  	})
+  }
+  ```
+
+  Run `QITS_GOLDEN_UPDATE=true go test ./...` once and commit the file; after
+  that a difference from the code fails the test (as does a missing file), and
+  the update flag rewrites it. Every run also writes a copy to
+  `.qits-reports/excluded-calls.json`. The format (`formatVersion` 1):
+
+  ```json
+  {"formatVersion": 1, "repository": "qits-foo-goservice", "guard": "go",
+   "excluded": [{"kind": "call-site", "name": "internal/probe.Ping",
+                 "reason": "...", "where": ["internal/probe/probe.go:42"],
+                 "count": 3, "stale": false}]}
+  ```
+
+  `kind` is `call-site` (an `Excluded` call site), `library` (an `Excluded`
+  library use) or `library-exempt` (a used `Libraries` entry with `Exempt`, its
+  reason that text). `where` holds the distinct `file:line` positions of the
+  call expressions, repo-relative with slashes, sorted. `count` is how many
+  call expressions there are: for a call site, the `net/http` request-building
+  calls (`NewRequest`, `Get`, ...) in the function; for a library, the
+  references to its entry points. Two on one line count twice and appear once
+  in `where`. An exclusion that matches nothing in the code is reported with
+  `"stale": true`, `where: []` and `count: 0`, and does not fail the test:
+  remove it. Entries sort by kind, then name; the file is indented by two with
+  a trailing newline. With `Report` empty, `Guard` builds no report.
 - **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
   every recorded interaction (state, request and its headers, status, response
   headers, answer file, publishes). Each is replayed with the provider's own

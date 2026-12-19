@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -23,6 +24,14 @@ type GuardOptions struct {
 	// its reason: "<package dir>.<Func>" for a call site, the library use's
 	// name (see Library) for a library. A blank reason is refused.
 	Excluded map[string]string
+	// Report, when set, is the repository-relative path of the committed
+	// excluded-calls report (conventionally ExcludedCallsFile,
+	// "docs/excluded-calls.json"): every exclusion and every used exempt
+	// library, where the code makes it and how often (see ExcludedReport).
+	// Guard compares it with the code, or rewrites it under
+	// QITS_GOLDEN_UPDATE=true, and writes a copy to ExcludedCallsReportCopy.
+	// Empty, no report is built.
+	Report string
 }
 
 // Library is an entry point of a platform Go library that makes calls to a
@@ -108,7 +117,7 @@ func Guard(t *testing.T, opts GuardOptions) {
 			t.Errorf("contracts: the exclusion of %s has no reason", name)
 		}
 	}
-	sites, uses, err := ScanCalls(root)
+	sites, uses, positions, err := scanCalls(root)
 	var listeners []ListenerSite
 	if err == nil {
 		listeners, err = ScanListeners(root)
@@ -171,6 +180,9 @@ func Guard(t *testing.T, opts GuardOptions) {
 			t.Errorf("contracts: %s declares no contracts.pacts.%s, so the release would not publish the pact with it", ReleaseConfig, provider)
 		}
 	}
+	if opts.Report != "" {
+		checkExcludedReport(t, root, opts.Report, buildExcludedReport(d.Repository, opts.Excluded, sites, uses, positions))
+	}
 }
 
 // guardListeners fails on a durable listener in the code with no catch-up
@@ -209,11 +221,18 @@ func guardListeners(t *testing.T, sites []ListenerSite, pacts []ConsumerPact) {
 // ScanCalls reads the repository's non-test Go code and returns its call
 // sites (name → what it calls) and its library uses (library name → where).
 func ScanCalls(root string) (sites map[string]string, uses map[string]string, err error) {
-	sites, uses = map[string]string{}, map[string]string{}
-	err = walkGoFiles(root, func(f *ast.File, dir string, fset *token.FileSet) {
-		scanFile(f, dir, sites, uses, fset)
-	})
+	sites, uses, _, err = scanCalls(root)
 	return sites, uses, err
+}
+
+// scanCalls is ScanCalls with the positions of every call expression.
+func scanCalls(root string) (sites, uses map[string]string, positions callPositions, err error) {
+	sites, uses = map[string]string{}, map[string]string{}
+	positions = callPositions{sites: map[string][]string{}, uses: map[string][]string{}}
+	err = walkGoFiles(root, func(f *ast.File, dir string, fset *token.FileSet) {
+		scanFile(f, dir, sites, uses, positions, fset)
+	})
+	return sites, uses, positions, err
 }
 
 // walkGoFiles parses every non-test Go file of the repository (not testdata,
@@ -250,7 +269,14 @@ func walkGoFiles(root string, fn func(f *ast.File, dir string, fset *token.FileS
 	})
 }
 
-func scanFile(f *ast.File, dir string, sites, uses map[string]string, fset *token.FileSet) {
+// callPositions are where the code makes each call site's and each library
+// use's call expressions: name → "<repo-relative file>:<line>", one per
+// expression.
+type callPositions struct {
+	sites, uses map[string][]string
+}
+
+func scanFile(f *ast.File, dir string, sites, uses map[string]string, positions callPositions, fset *token.FileSet) {
 	imports := map[string]string{} // local name → import path
 	for _, imp := range f.Imports {
 		path, _ := strconv.Unquote(imp.Path.Value)
@@ -262,6 +288,10 @@ func scanFile(f *ast.File, dir string, sites, uses map[string]string, fset *toke
 			name = imp.Name.Name
 		}
 		imports[name] = path
+	}
+	at := func(n ast.Node) string {
+		p := fset.Position(n.Pos())
+		return pathpkg.Join(dir, filepath.Base(p.Filename)) + ":" + strconv.Itoa(p.Line)
 	}
 	visit := func(owner string, node ast.Node) {
 		ast.Inspect(node, func(n ast.Node) bool {
@@ -281,6 +311,7 @@ func scanFile(f *ast.File, dir string, sites, uses map[string]string, fset *toke
 				if prev, seen := sites[owner]; !seen || !strings.Contains(prev, "http."+sel.Sel.Name) {
 					sites[owner] = strings.TrimPrefix(prev+", ", ", ") + "http." + sel.Sel.Name
 				}
+				positions.sites[owner] = append(positions.sites[owner], at(sel))
 			}
 			for _, lib := range Libraries {
 				if !importEndsWith(path, lib.Import) {
@@ -291,6 +322,7 @@ func scanFile(f *ast.File, dir string, sites, uses map[string]string, fset *toke
 						if _, seen := uses[lib.Name]; !seen {
 							uses[lib.Name] = fset.Position(sel.Pos()).String()
 						}
+						positions.uses[lib.Name] = append(positions.uses[lib.Name], at(sel))
 					}
 				}
 			}
