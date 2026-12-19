@@ -85,19 +85,19 @@ func TestFetchDownloadsVerifiesAndCaches(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		auth.Store(r.Header.Get("Authorization"))
-		if r.URL.Path == "/mirror/maven/central/"+a.path() {
+		if r.URL.Path == "/artifacts/maven/central/"+a.path() {
 			w.Write(body)
 			return
 		}
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-	base, _ := url.Parse(srv.URL + "/mirror/maven/central")
+	base, _ := url.Parse(srv.URL + "/artifacts/maven/central")
 	cache := t.TempDir()
 	if err := a.fetch(srv.Client(), base, http.Header{"Authorization": {"Bearer tok"}}, cache); err != nil {
 		t.Fatal(err)
 	}
-	want := "/mirror/maven/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.6.0/embedded-postgres-binaries-linux-amd64-18.6.0.jar"
+	want := "/artifacts/maven/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.6.0/embedded-postgres-binaries-linux-amd64-18.6.0.jar"
 	if strings.Join(paths, " ") != want || auth.Load() != "Bearer tok" {
 		t.Fatalf("%v %v", paths, auth.Load())
 	}
@@ -147,16 +147,18 @@ func TestEveryPlatformJarIsPinned(t *testing.T) {
 func TestTheMirrorMustBeAPlatformHostOrANodeMirror(t *testing.T) {
 	t.Setenv("QITS_DOMAIN", "example.test")
 	t.Setenv("QITS_MAVEN_CENTRAL_URL", "")
-	if u, platform, err := mavenCentral(); err != nil || !platform || u.String() != "https://mirror.qits.example.test/mirror/maven/central" {
+	if u, platform, err := mavenCentral(); err != nil || !platform || u.String() != "https://registry.qits.example.test/artifacts/maven/central" {
 		t.Fatal(u, platform, err)
 	}
 	for raw, want := range map[string]string{
-		"https://mirror.qits.example.test/mirror/maven/central/":         "https://mirror.qits.example.test/mirror/maven/central",
-		"http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central":    "http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central",
-		"http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central/": "http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central",
-		"http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central": "http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central",
-		"http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central":   "http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central",
-		"http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central": "http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central",
+		"https://registry.qits.example.test/artifacts/maven/central/":    "https://registry.qits.example.test/artifacts/maven/central",
+		"http://10.0.3.1:47380/artifacts/registry/artifacts/maven/central":    "http://10.0.3.1:47380/artifacts/registry/artifacts/maven/central",
+		"http://172.17.0.1:47380/artifacts/registry/artifacts/maven/central/": "http://172.17.0.1:47380/artifacts/registry/artifacts/maven/central",
+		"http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central":         "http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central",
+		"http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central/":      "http://172.17.0.1:47380/artifacts/mirror/mirror/maven/central",
+		"http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central":      "http://192.168.1.2:47380/artifacts/mirror/mirror/maven/central",
+		"http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central":        "http://127.0.0.1:47380/artifacts/mirror/mirror/maven/central",
+		"http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central":      "http://169.254.1.1:47380/artifacts/mirror/mirror/maven/central",
 	} {
 		t.Setenv("QITS_MAVEN_CENTRAL_URL", raw)
 		u, platform, err := mavenCentral()
@@ -178,7 +180,8 @@ func TestTheMirrorMustBeAPlatformHostOrANodeMirror(t *testing.T) {
 		"http://[::1]:47380/artifacts/mirror/mirror/maven/central",      // IPv6
 		"http://[::ffff:10.0.3.1]:47380/artifacts/mirror/mirror/maven/central",
 		"https://10.0.3.1:47380/artifacts/mirror/mirror/maven/central",     // https to an address: not the platform
-		"http://10.0.3.1:47380/artifacts/registry/artifacts/maven/maven",   // not the mirror part
+		"http://10.0.3.1:47380/artifacts/registry",                         // no path after it
+		"http://10.0.3.1:47380/artifacts/other/artifacts/maven/maven",      // not an artifacts prefix
 		"http://10.0.3.1:47380/artifacts/mirror",                           // no path after it
 		"http://10.0.3.1:47380/artifacts/mirror/../registry/x",             // not clean
 		"http://10.0.3.1:47380/artifacts/mirror/a%2Fb",                     // encoded
@@ -193,7 +196,7 @@ func TestTheMirrorMustBeAPlatformHostOrANodeMirror(t *testing.T) {
 		_, _, err := mavenCentral()
 		if err == nil {
 			t.Errorf("%s accepted", raw)
-		} else if !strings.Contains(err.Error(), "https address under qits.$QITS_DOMAIN") || !strings.Contains(err.Error(), "http://<IPv4>:<port>/artifacts/mirror/<path>") {
+		} else if !strings.Contains(err.Error(), "https address under qits.$QITS_DOMAIN") || !strings.Contains(err.Error(), "http://<IPv4>:<port>/artifacts/(registry|mirror)/<path>") {
 			t.Errorf("%s: the error does not name both forms: %v", raw, err)
 		}
 	}
@@ -210,9 +213,9 @@ func TestTheNodeMirrorGetsNoCredential(t *testing.T) {
 	t.Setenv("QITS_DOMAIN", "example.test")
 	dir := t.TempDir()
 	script := filepath.Join(dir, "goauth")
-	os.WriteFile(script, []byte("#!/bin/sh\nprintf 'http://10.0.3.1:47380\\nhttps://mirror.qits.example.test\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
+	os.WriteFile(script, []byte("#!/bin/sh\nprintf 'http://10.0.3.1:47380\\nhttps://registry.qits.example.test\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
 	netrc := filepath.Join(dir, "netrc")
-	os.WriteFile(netrc, []byte("machine 10.0.3.1 login oauth2 password secret\nmachine mirror.qits.example.test login oauth2 password secret\n"), 0o600)
+	os.WriteFile(netrc, []byte("machine 10.0.3.1 login oauth2 password secret\nmachine registry.qits.example.test login oauth2 password secret\n"), 0o600)
 	t.Setenv("NETRC", netrc)
 	node := "http://10.0.3.1:47380/artifacts/mirror/mirror/maven/central"
 	for _, goauth := range []string{script, "netrc", script + ";netrc", "netrc;" + script} {
@@ -242,18 +245,18 @@ func TestTheNodeMirrorGetsNoCredential(t *testing.T) {
 	}
 }
 
-const target = "https://mirror.qits.example.test/mirror/maven/central/io/zonky/x.jar"
+const target = "https://registry.qits.example.test/artifacts/maven/central/io/zonky/x.jar"
 
 func TestGOAUTHCommandIsAskedAsGoAsksIt(t *testing.T) {
 	// CI's /tmp/qits-goauth, in shape.
 	script := filepath.Join(t.TempDir(), "goauth")
-	os.WriteFile(script, []byte("#!/bin/sh\nprintf 'https://registry.qits.example.test\\nhttps://mirror.qits.example.test\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
+	os.WriteFile(script, []byte("#!/bin/sh\nprintf 'https://registry.qits.example.test\\nhttps://registry.qits.example.test\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
 	t.Setenv("GOAUTH", script)
 	h, err := credential(target)
 	if err != nil || h.Get("Authorization") != "Bearer tok" {
 		t.Fatalf("%v %v", h, err)
 	}
-	if h, _ := credential("https://mirror.qits.example.test.evil/x"); h.Get("Authorization") != "" {
+	if h, _ := credential("https://registry.qits.example.test.evil/x"); h.Get("Authorization") != "" {
 		t.Fatalf("another host got %v", h)
 	}
 }
@@ -262,7 +265,7 @@ func TestGOAUTHNetrcIsTheDefault(t *testing.T) {
 	t.Setenv("GOAUTH", "") // restored after the test
 	os.Unsetenv("GOAUTH")
 	path := filepath.Join(t.TempDir(), "netrc")
-	os.WriteFile(path, []byte("machine registry.qits.example.test login a password b\nmachine mirror.qits.example.test\n  login oauth2\n  password secret\n"), 0o600)
+	os.WriteFile(path, []byte("machine other.qits.example.test login a password b\nmachine registry.qits.example.test\n  login oauth2\n  password secret\n"), 0o600)
 	t.Setenv("NETRC", path)
 	h, err := credential(target)
 	req := http.Request{Header: h}

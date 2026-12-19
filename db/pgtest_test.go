@@ -402,7 +402,7 @@ func mavenCentral() (u *url.URL, platform bool, err error) {
 	}
 	raw := strings.TrimSpace(os.Getenv("QITS_MAVEN_CENTRAL_URL"))
 	if raw == "" {
-		raw = "https://mirror.qits." + domain + "/mirror/maven/central"
+		raw = "https://registry.qits." + domain + "/artifacts/maven/central"
 	}
 	u, err = url.Parse(strings.TrimRight(raw, "/"))
 	if err == nil && u.User == nil && u.Opaque == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" {
@@ -414,7 +414,7 @@ func mavenCentral() (u *url.URL, platform bool, err error) {
 		}
 	}
 	return nil, false, errors.New("QITS_MAVEN_CENTRAL_URL must be an https address under qits.$QITS_DOMAIN " +
-		"or a node mirror address http://<IPv4>:<port>/artifacts/mirror/<path>")
+		"or a node mirror address http://<IPv4>:<port>/artifacts/(registry|mirror)/<path>")
 }
 
 // nodeMirror: http, a private, loopback or link-local IPv4 literal with a
@@ -434,7 +434,10 @@ func nodeMirror(u *url.URL) bool {
 	if port, err := strconv.Atoi(u.Port()); err != nil || port < 1 || port > 65535 {
 		return false
 	}
-	rest, ok := strings.CutPrefix(u.Path, "/artifacts/mirror/")
+	rest, ok := strings.CutPrefix(u.Path, "/artifacts/registry/")
+	if !ok {
+		rest, ok = strings.CutPrefix(u.Path, "/artifacts/mirror/")
+	}
 	return ok && rest != "" && path.Clean(u.Path) == u.Path
 }
 

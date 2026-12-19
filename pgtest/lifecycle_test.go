@@ -252,7 +252,7 @@ func TestStartFailures(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "answered 404") {
 			t.Fatal(err)
 		}
-		if asked[0] != "mirror.qits.example.test/mirror/maven/central/"+a.path() {
+		if asked[0] != "registry.qits.example.test/artifacts/maven/central/"+a.path() {
 			t.Fatalf("asked %v", asked)
 		}
 	})
@@ -383,7 +383,7 @@ func TestCredentialFallsThrough(t *testing.T) {
 func TestNetrcHeader(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "netrc")
 	t.Setenv("NETRC", path)
-	os.WriteFile(path, []byte("machine mirror.qits.example.test login a password b machine other.example.test login c password d\n"), 0o600)
+	os.WriteFile(path, []byte("machine registry.qits.example.test login a password b machine other.example.test login c password d\n"), 0o600)
 	req := http.Request{Header: netrcHeader(target)}
 	if user, pass, ok := req.BasicAuth(); !ok || user != "a" || pass != "b" {
 		t.Errorf("first entry: %q %q %v", user, pass, ok)
@@ -392,7 +392,7 @@ func TestNetrcHeader(t *testing.T) {
 		t.Errorf("a bad target: %v", h)
 	}
 
-	os.WriteFile(path, []byte("machine mirror.qits.example.test password b\n"), 0o600)
+	os.WriteFile(path, []byte("machine registry.qits.example.test password b\n"), 0o600)
 	if h := netrcHeader(target); h != nil {
 		t.Errorf("an entry without login: %v", h)
 	}
@@ -403,7 +403,7 @@ func TestNetrcHeader(t *testing.T) {
 	}
 
 	home := t.TempDir()
-	os.WriteFile(filepath.Join(home, ".netrc"), []byte("machine mirror.qits.example.test login h password p\n"), 0o600)
+	os.WriteFile(filepath.Join(home, ".netrc"), []byte("machine registry.qits.example.test login h password p\n"), 0o600)
 	t.Setenv("NETRC", "")
 	t.Setenv("HOME", home)
 	req = http.Request{Header: netrcHeader(target)}
@@ -441,7 +441,7 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 	cache := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("QITS_DOMAIN", "example.test")
-	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/mirror/mirror/maven/central")
+	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/registry/artifacts/maven/central")
 	script := filepath.Join(t.TempDir(), "goauth")
 	os.WriteFile(script, []byte("#!/bin/sh\nprintf '"+srv.URL+"\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
 	t.Setenv("GOAUTH", script)
@@ -449,7 +449,7 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 	if _, err := start(io.Discard); err == nil {
 		t.Fatal("garbage binaries started")
 	}
-	want := "/artifacts/mirror/mirror/maven/central/" + a.path()
+	want := "/artifacts/registry/artifacts/maven/central/" + a.path()
 	if len(asked) != 1 || asked[0] != want {
 		t.Fatalf("asked %v", asked)
 	}
@@ -483,7 +483,7 @@ func TestATamperedJarFromANodeMirrorIsRefused(t *testing.T) {
 	cache := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("QITS_DOMAIN", "example.test")
-	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/mirror/mirror/maven/central")
+	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/registry/artifacts/maven/central")
 	t.Setenv("GOAUTH", "off")
 	_, err = start(io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "is not the pinned "+pinnedSHA256[a.name()+"-"+a.version+".jar"]) {
