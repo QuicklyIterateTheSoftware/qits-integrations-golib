@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -38,9 +37,9 @@ func TestDSNIsAWorkingPostgresOfTheJavaMajor(t *testing.T) {
 	if major := strings.SplitN(Version, ".", 2)[0]; !strings.HasPrefix(version, major+".") {
 		t.Fatalf("server %s, want major %s", version, major)
 	}
-	// One server per package: a second call answers the same one.
+	// One database per process: a second call answers the same one.
 	if DSN(t) != DSN(t) {
-		t.Fatal("two servers")
+		t.Fatal("two databases")
 	}
 }
 
@@ -278,14 +277,14 @@ func TestGOAUTHNetrcIsTheDefault(t *testing.T) {
 	}
 }
 
-// takePortOnceInitdbRan takes 127.0.0.1:port, and only that address, once a
-// pgtest data directory under tmp holds a PG_VERSION: after the library's own
+// takePortOnceInitdbRan takes 127.0.0.1:port, and only that address, once the
+// data directory under dir holds a PG_VERSION: after the library's own
 // port check, before Postgres binds. It takes it as qargs-rr-30's thief did
 // (qits-4070): as the local end of an outgoing connection, so nothing listens
 // there. Postgres then started on ::1 alone, the library's health check
 // passed over ::1, and the tests were refused on 127.0.0.1. Closing what it
 // returns frees the port.
-func takePortOnceInitdbRan(t *testing.T, tmp string, port int) <-chan io.Closer {
+func takePortOnceInitdbRan(t *testing.T, dir string, port int) <-chan io.Closer {
 	t.Helper()
 	peer, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -295,7 +294,7 @@ func takePortOnceInitdbRan(t *testing.T, tmp string, port int) <-chan io.Closer 
 	go func() {
 		deadline := time.Now().Add(time.Minute)
 		for time.Now().Before(deadline) {
-			if found, _ := filepath.Glob(filepath.Join(tmp, "pgtest-*", "data", "PG_VERSION")); len(found) > 0 {
+			if _, err := os.Stat(filepath.Join(dir, "data", "PG_VERSION")); err == nil {
 				d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}}
 				conn, err := d.Dial("tcp", peer.Addr().String())
 				if err != nil {
@@ -326,8 +325,7 @@ func (cs closers) Close() error {
 // A port another process takes between the pick and the start is not kept:
 // start takes a new port, and the DSN it returns answers.
 func TestStartLeavesAPortTakenBeforePostgresBinds(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	dir := t.TempDir()
 	stolen, err := freePort()
 	if err != nil {
 		t.Fatal(err)
@@ -341,15 +339,15 @@ func TestStartLeavesAPortTakenBeforePostgresBinds(t *testing.T) {
 		return freePort()
 	}
 	t.Cleanup(func() { pickPort = saved })
-	taken := takePortOnceInitdbRan(t, tmp, stolen)
+	taken := takePortOnceInitdbRan(t, dir, stolen)
 
 	var logs bytes.Buffer
-	s, err := start(&logs)
+	s, err := start(dir, &logs)
 	defer (<-taken).Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.stop()
+	defer stopServer(dir)
 	if picks.Load() != 2 {
 		t.Fatalf("%d ports picked, want 2", picks.Load())
 	}
@@ -358,18 +356,18 @@ func TestStartLeavesAPortTakenBeforePostgresBinds(t *testing.T) {
 	if !strings.Contains(logs.String(), "could not create any TCP/IP sockets") || strings.Contains(logs.String(), "IPv6") {
 		t.Fatalf("the taken port did not fail Postgres's start:\n%s", logs.String())
 	}
-	if strings.Contains(s.dsn, fmt.Sprintf(":%d/", stolen)) {
-		t.Fatalf("the DSN %s names the taken port", s.dsn)
+	if s.port == stolen {
+		t.Fatalf("the server took the taken port %d", stolen)
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, s.dsn)
+	conn, err := pgx.Connect(ctx, s.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close(ctx)
 	// The first attempt left nothing behind.
-	if dirs, _ := filepath.Glob(filepath.Join(tmp, "pgtest-*")); len(dirs) != 1 || dirs[0] != s.dir {
-		t.Fatalf("pgtest directories %v, want only %s", dirs, s.dir)
+	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
+		t.Fatalf("the server directory holds %v, want data, runtime and binaries", entries)
 	}
 }
 
@@ -385,8 +383,9 @@ func TestStartFailsWhenEveryPortIsTaken(t *testing.T) {
 	saved := pickPort
 	pickPort = func() (int, error) { picks.Add(1); return l.Addr().(*net.TCPAddr).Port, nil }
 	t.Cleanup(func() { pickPort = saved })
-	if s, err := start(io.Discard); err == nil {
-		s.stop()
+	dir := t.TempDir()
+	if _, err := start(dir, io.Discard); err == nil {
+		stopServer(dir)
 		t.Fatal("started on a taken port")
 	}
 	if picks.Load() != attempts {
@@ -395,25 +394,34 @@ func TestStartFailsWhenEveryPortIsTaken(t *testing.T) {
 }
 
 // reachable refuses a DSN nothing answers, and a DSN that reaches a
-// Postgres other than the server's own.
+// Postgres other than the server's own: another instance, or another data
+// directory.
 func TestReachableChecksTheServerIsItsOwn(t *testing.T) {
 	refused, err := freePort()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &server{dsn: fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable&connect_timeout=5", refused), dir: t.TempDir()}
+	s := newServer(t.TempDir(), refused, "x")
+	s.admin += "&connect_timeout=5"
 	if err := s.reachable(); err == nil || !strings.Contains(err.Error(), "does not answer its DSN") {
 		t.Fatal(err)
 	}
-	other := &server{dsn: DSN(t), dir: t.TempDir()}
-	os.Mkdir(filepath.Join(other.dir, "data"), 0o700)
-	if err := other.reachable(); err == nil || !strings.Contains(err.Error(), "reaches another Postgres") {
-		t.Fatal(err)
-	}
+	AdminDSN(t)
 	mu.Lock()
-	own := current
+	own := *current
 	mu.Unlock()
 	if err := own.reachable(); err != nil {
+		t.Fatal(err)
+	}
+	other := own
+	other.instance = "another"
+	if err := other.reachable(); err == nil || !strings.Contains(err.Error(), `instance "`+own.instance+`", not "another"`) {
+		t.Fatal(err)
+	}
+	other = own
+	other.dir = t.TempDir()
+	os.Mkdir(filepath.Join(other.dir, "data"), 0o700)
+	if err := other.reachable(); err == nil || !strings.Contains(err.Error(), "reaches another Postgres, with data directory") {
 		t.Fatal(err)
 	}
 }

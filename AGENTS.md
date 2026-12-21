@@ -11,9 +11,12 @@ The `go` directive in `go.mod` follows the platform's ci-slot Go: raise it when
 the ci-slot image moves, never above it. `contracts` links libpact_ffi 0.5.x;
 README.md says how to get it outside the ci-slot image.
 
-The postgres tests in `db/` and `pgtest/` start an embedded Postgres; they need
-`QITS_DOMAIN` and a credential for qits-mirror (README.md, "pgtest"). No test
-skips because of its environment: a test runs or fails (owner ruling).
+The postgres tests in `db/`, `entitydocs/` and `pgtest/` use pgtest's shared
+embedded Postgres (one server for all three package processes); they need
+`QITS_DOMAIN` and a credential for qits-mirror (README.md, "pgtest"), or
+`QITS_PGTEST_DSN` naming a Postgres to use instead (a superuser `postgres://`
+URL; pgtest then starts nothing). No test skips because of its environment: a
+test runs or fails (owner ruling).
 
 ## Rules (the traps are load-bearing)
 
@@ -41,7 +44,8 @@ skips because of its environment: a test runs or fails (owner ruling).
   a redirect to another host. Check before fetching a token, also on a retry.
   `bearerhost.go` is copied in httpx, telemetry, trust, tlscert and toggles; edit all five
   (`bearerhost_test.go` holds them equal). `pgtest/pgtest.go` is copied as
-  `db/pgtest_test.go` (`pgtestcopy_test.go` holds them equal). `origin.go`
+  `db/pgtest_test.go` and `entitydocs/pgtest_test.go` (`pgtestcopy_test.go`
+  holds them equal). `origin.go`
   (the origin rule) is copied in auth and cors (`origin_test.go`).
   `chainseam.go` (the context key where httpx leaves the chain rule for
   auth, qits-3430) is copied in httpx and auth (`chainseam_test.go`).
@@ -51,6 +55,10 @@ skips because of its environment: a test runs or fails (owner ruling).
   `container.id` (qits-4241).
 - **`pgtest.Version` follows the Java services' embedded Postgres**
   (`zonky.postgres-binaries.version` in their poms).
+- **pgtest's server is shared between processes.** A test names every role or
+  database it makes on it uniquely to its process (`pgtestProc`, or
+  `pgtest.Database`), and never assumes `DSN` is the `postgres` database.
+  Changing the server's files or start parameters bumps `protocol`.
 - **No secret in an error or log line**: no token, client secret, key, or
   database URL with its password. Print `Redact`ed or `Redacted()` URLs, and
   never wrap a `url.Error` from parsing a secret-bearing URL.

@@ -1,7 +1,16 @@
-// Package pgtest starts an embedded Postgres for a test package, as the Java
-// services' tests start zonky's: the same binaries (io.zonky.test.postgres,
-// the same major version), fetched from Maven Central through qits-mirror.
-// A test that cannot have its database fails; it never skips.
+//go:build linux || darwin
+
+// Package pgtest gives tests an embedded Postgres, as the Java services'
+// tests start zonky's: the same binaries (io.zonky.test.postgres, the same
+// major version), fetched from Maven Central through qits-mirror. A test that
+// cannot have its database fails; it never skips.
+//
+// One server is shared by every test process of the same user, temporary
+// directory and Version on the machine: every package process of a go test
+// run attaches to it, and the last one to leave stops it. Each process gets
+// databases of its own on it, so nothing one package does is visible to
+// another. With QITS_PGTEST_DSN set, pgtest starts nothing and hands out
+// databases on that server instead.
 //
 // pgtest downloads the one archive it needs itself, verifies it and puts it in
 // the library's cache, so the library never downloads anything. The
@@ -10,7 +19,7 @@
 //	func TestMain(m *testing.M) { os.Exit(pgtest.Run(m)) }
 //
 //	func TestSomething(t *testing.T) {
-//		dsn := pgtest.DSN(t)
+//		dsn := pgtest.Database(t, migrate) // a fresh database of its own
 //		…
 //	}
 package pgtest
@@ -20,8 +29,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +47,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,21 +64,52 @@ const Version = "18.6.0"
 // so a missing cache fails instead of fetching.
 const noDownload = "file:///pgtest-never-downloads"
 
+// protocol names the shared server's files and start parameters. Bump it
+// whenever either changes, so two versions of pgtest never attach to each
+// other's server.
+const protocol = "1"
+
+// envDSN names a server pgtest uses instead of starting one: a superuser (or
+// CREATEDB) connection string, postgres://….
+const envDSN = "QITS_PGTEST_DSN"
+
 var (
 	mu       sync.Mutex
 	inRun    bool
 	current  *server
 	startErr error
+	// members is this process's shared lock on the server's members.lock,
+	// held for as long as the process is attached. The kernel releases it
+	// however the process ends.
+	members *os.File
+	// procDB is the database DSN hands out, once made.
+	procDB string
+	seq    atomic.Int64
 )
 
-type server struct {
-	pg  *embeddedpostgres.EmbeddedPostgres
-	dsn string
-	dir string
+// pgtestProc names this test process in every database (and role) it makes,
+// so the names never meet another process's on the shared server.
+var pgtestProc = randomHex()
+
+func randomHex() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
 }
 
-// Run runs the package's tests and then stops its Postgres, if one was
-// started. Call it from TestMain: os.Exit(pgtest.Run(m)).
+// server is the Postgres the process's databases live on.
+type server struct {
+	admin    string // its postgres database, as the superuser
+	dir      string // the shared server's directory; "" for QITS_PGTEST_DSN's
+	port     int
+	instance string // the random qits_pgtest.instance it was started with
+}
+
+// Run runs the package's tests, then drops the process's database and leaves
+// the shared server, stopping it when no other process is attached. Call it
+// from TestMain: os.Exit(pgtest.Run(m)).
 func Run(m *testing.M) int { return run(m) }
 
 // run is Run for anything that runs tests, so a test can run it.
@@ -76,43 +120,376 @@ func run(m interface{ Run() int }) int {
 	code := m.Run()
 	mu.Lock()
 	defer mu.Unlock()
-	if current != nil {
-		if err := current.stop(); err != nil {
-			fmt.Fprintln(os.Stderr, "pgtest:", err)
-			if code == 0 {
-				code = 1
-			}
+	if err := leave(); err != nil {
+		fmt.Fprintln(os.Stderr, "pgtest:", err)
+		if code == 0 {
+			code = 1
 		}
-		current = nil
 	}
 	return code
 }
 
-// DSN returns the connection string of the package's Postgres (user,
-// password and database postgres), starting it on first use. It fails t when
-// Postgres cannot start, and when Run is not in TestMain, because the server
-// would then outlive the tests.
+// DSN returns a database private to this test process, made on first use and
+// dropped by Run: nothing another package does is visible in it. It fails t
+// when there is no Postgres, and when Run is not in TestMain.
 func DSN(t testing.TB) string {
 	t.Helper()
 	mu.Lock()
 	defer mu.Unlock()
+	s := ensure(t)
+	if procDB == "" {
+		name := "pgtest_" + pgtestProc
+		if err := createDatabase(s.admin, name); err != nil {
+			t.Fatalf("pgtest: %v", err)
+		}
+		procDB = name
+	}
+	return s.dsnFor(procDB)
+}
+
+// Database makes a fresh database with a process-unique name, runs migrate
+// on it (when not nil) and returns its DSN. The database is dropped when t
+// ends, with any connection still open to it; register the cleanup of a pool
+// on it after calling Database, so the pool closes first. A migrate error
+// fails t.
+func Database(t testing.TB, migrate func(ctx context.Context, dsn string) error) string {
+	t.Helper()
+	s := shared(t)
+	name := fmt.Sprintf("pgtest_%s_%d", pgtestProc, seq.Add(1))
+	if err := createDatabase(s.admin, name); err != nil {
+		t.Fatalf("pgtest: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := dropDatabase(s.admin, name); err != nil {
+			t.Logf("pgtest: %v", err)
+		}
+	})
+	dsn := s.dsnFor(name)
+	if migrate != nil {
+		if err := migrate(context.Background(), dsn); err != nil {
+			t.Fatalf("pgtest: migrating database %s: %v", name, err)
+		}
+	}
+	return dsn
+}
+
+// AdminDSN returns the server's postgres database as the superuser, for
+// cluster-level work: roles, other databases, settings. The server is shared
+// with other test processes, so every name made through it must be unique to
+// the process, and nothing it changes may outlive the test.
+func AdminDSN(t testing.TB) string {
+	t.Helper()
+	return shared(t).admin
+}
+
+func shared(t testing.TB) *server {
+	t.Helper()
+	mu.Lock()
+	defer mu.Unlock()
+	return ensure(t)
+}
+
+// ensure is the process's server, attaching on first use. mu is held.
+func ensure(t testing.TB) *server {
+	t.Helper()
 	if !inRun {
 		t.Fatal("pgtest: call os.Exit(pgtest.Run(m)) from TestMain, so the server stops with the tests")
 	}
 	if current == nil && startErr == nil {
-		var logs io.Writer = io.Discard
-		if testing.Verbose() {
-			logs = os.Stderr
-		}
-		current, startErr = start(logs)
+		current, startErr = open()
 	}
 	if startErr != nil {
 		t.Fatalf("pgtest: no Postgres for this test: %v", startErr)
 	}
-	return current.dsn
+	return current
 }
 
-func start(logs io.Writer) (*server, error) {
+func open() (*server, error) {
+	if raw := strings.TrimSpace(os.Getenv(envDSN)); raw != "" {
+		return external(raw)
+	}
+	var logs io.Writer = io.Discard
+	if testing.Verbose() {
+		logs = os.Stderr
+	}
+	return attach(stateDir(), logs)
+}
+
+// external is the server QITS_PGTEST_DSN names. pgtest never starts, stops
+// or tunes it. The value is never printed: it may hold a password.
+func external(raw string) (*server, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		return nil, errors.New(envDSN + " must be a postgres:// URL")
+	}
+	return &server{admin: raw}, nil
+}
+
+// stateDir is the shared server's directory: one per user, temporary
+// directory, Version and protocol. Not the user cache directory, which can be
+// a volume shared between containers, where 127.0.0.1 is not.
+func stateDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("qits-pgtest-%d", os.Getuid()), Version+"-p"+protocol)
+}
+
+// controlWait is how long attach and leave wait for control.lock: three start
+// attempts of 60 seconds, and a margin.
+var controlWait = 4 * time.Minute
+
+// attach joins the shared server in dir, starting it when no process is
+// attached, and takes this process's membership.
+//
+// Membership is a shared flock on members.lock that the process holds for
+// its life; control.lock serialises the decisions. A process that can lock
+// members.lock exclusively knows nobody is attached: any server recorded
+// there lost its last member to a crash, and is replaced.
+func attach(dir string, logs io.Writer) (*server, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	unlock, err := lockControl(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	f, err := os.OpenFile(filepath.Join(dir, "members.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	var s *server
+	switch err := flock(f, syscall.LOCK_EX|syscall.LOCK_NB); {
+	case err == nil:
+		if err := stopServer(dir); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("stopping the orphaned Postgres in %s: %w", dir, err)
+		}
+		if s, err = start(dir, logs); err == nil {
+			if err = s.record(); err != nil {
+				_ = stopServer(dir)
+			}
+		}
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		if s, err = recorded(dir); err == nil {
+			err = s.reachable()
+		}
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("the shared Postgres in %s has members but cannot be joined: %w", dir, err)
+		}
+	default:
+		f.Close()
+		return nil, fmt.Errorf("locking %s: %w", f.Name(), err)
+	}
+	// Exclusive to shared, or none to shared: nobody else decides while
+	// control.lock is held.
+	if err := flock(f, syscall.LOCK_SH); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("locking %s: %w", f.Name(), err)
+	}
+	members = f
+	return s, nil
+}
+
+// leave drops the process's database and gives up its membership; the last
+// member stops the server. mu is held.
+func leave() error {
+	s := current
+	current = nil
+	if s == nil {
+		return nil
+	}
+	var errs []error
+	if procDB != "" {
+		if err := dropDatabase(s.admin, procDB); err != nil {
+			errs = append(errs, err)
+		}
+		procDB = ""
+	}
+	if s.dir != "" {
+		errs = append(errs, detach(s.dir))
+	}
+	return errors.Join(errs...)
+}
+
+// detach releases the membership, and stops the server when no member is
+// left.
+func detach(dir string) error {
+	unlock, err := lockControl(dir)
+	if members != nil {
+		members.Close()
+		members = nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	last, err := tryLock(filepath.Join(dir, "members.lock"), syscall.LOCK_EX)
+	if err != nil || last == nil {
+		return err
+	}
+	defer last.Close()
+	return stopServer(dir)
+}
+
+// lockControl takes dir's control.lock, polling until controlWait. Closing
+// the file, which the returned func does, releases it; so does the kernel
+// when the process dies holding it.
+func lockControl(dir string) (func(), error) {
+	path := filepath.Join(dir, "control.lock")
+	deadline := time.Now().Add(controlWait)
+	for {
+		f, err := tryLock(path, syscall.LOCK_EX)
+		if err != nil {
+			return nil, err
+		}
+		if f != nil {
+			return func() { f.Close() }, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%s stayed locked for %s: another process is starting or stopping the shared Postgres", path, controlWait)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// tryLock opens path and locks it without waiting: nil, nil when another
+// open file holds a conflicting lock.
+func tryLock(path string, how int) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	switch err := flock(f, how|syscall.LOCK_NB); {
+	case err == nil:
+		return f, nil
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		f.Close()
+		return nil, nil
+	default:
+		f.Close()
+		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+}
+
+func flock(f *os.File, how int) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), how); err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
+// state is server.json: what a joining process needs to find the server.
+type state struct {
+	Port     int    `json:"port"`
+	Instance string `json:"instance"`
+	DataDir  string `json:"dataDir"`
+}
+
+func (s *server) record() error {
+	raw, err := json.Marshal(state{Port: s.port, Instance: s.instance, DataDir: filepath.Join(s.dir, "data")})
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.dir, "server.json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(s.dir, "server.json"))
+}
+
+func recorded(dir string) (*server, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "server.json"))
+	if err != nil {
+		return nil, err
+	}
+	var st state
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, "server.json"), err)
+	}
+	return newServer(dir, st.Port, st.Instance), nil
+}
+
+func newServer(dir string, port int, instance string) *server {
+	return &server{
+		admin:    fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable", port),
+		dir:      dir,
+		port:     port,
+		instance: instance,
+	}
+}
+
+// dsnFor is the DSN of database name on s.
+func (s *server) dsnFor(name string) string {
+	u, err := url.Parse(s.admin)
+	if err != nil {
+		panic(err) // checked by external, built by newServer
+	}
+	u.Path, u.RawPath = "/"+name, ""
+	return u.String()
+}
+
+func createDatabase(admin, name string) error {
+	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize(), "making database "+name)
+}
+
+func dropDatabase(admin, name string) error {
+	return onAdmin(admin, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)", "dropping database "+name)
+}
+
+func onAdmin(admin, sql, what string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, admin)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, sql); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return nil
+}
+
+// startParameters are the server's settings, beyond the port. Changing them
+// bumps protocol.
+func startParameters(instance string) map[string]string {
+	return map[string]string{
+		// The data is thrown away with the tests, so nothing waits for the
+		// disk: a package that makes hundreds of schemas runs in about half
+		// the time.
+		"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off",
+		// Only the address of the DSN, and no unix socket. Another process
+		// can take the port between freePort and the start; with the default
+		// addresses Postgres then starts on ::1 alone and the tests are
+		// refused on 127.0.0.1 (qits-4070). With one address, a taken port
+		// fails the start, and the next attempt takes a new port.
+		"listen_addresses": "127.0.0.1", "unix_socket_directories": "",
+		// Dynamic shared memory in files under the data directory, not in
+		// /dev/shm, which a CI container keeps small (SQLSTATE 53100); main
+		// shared memory is anonymous mmap already. Nothing then uses
+		// /dev/shm.
+		"dynamic_shared_memory_type": "mmap",
+		// No parallel workers: tests run many small queries at once, and
+		// parallel plans only multiply processes and shared memory.
+		"max_parallel_workers_per_gather": "0", "max_parallel_maintenance_workers": "0", "max_parallel_workers": "0",
+		// No statistics, so no autovacuum either: the data lives minutes.
+		"track_counts": "off", "autovacuum": "off",
+		// Every package process's pools on one server.
+		"max_connections": "500",
+		// Who this server is: a joining process checks it, never trusting
+		// a port or a pid alone.
+		"qits_pgtest.instance": instance,
+	}
+}
+
+// start starts a server in dir (data, runtime and binaries under it), on a
+// free port, as a new instance.
+func start(dir string, logs io.Writer) (*server, error) {
 	cache, err := cacheDir()
 	if err != nil {
 		return nil, err
@@ -136,10 +513,13 @@ func start(logs io.Writer) (*server, error) {
 		if err != nil {
 			return nil, err
 		}
-		dir, err := os.MkdirTemp("", "pgtest-")
-		if err != nil {
+		if err := removeServerDirs(dir); err != nil {
 			return nil, err
 		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		s := newServer(dir, port, randomHex())
 		pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
 			Version(embeddedpostgres.PostgresVersion(Version)).
 			Port(uint32(port)).
@@ -148,34 +528,17 @@ func start(logs io.Writer) (*server, error) {
 			DataPath(filepath.Join(dir, "data")).
 			BinariesPath(filepath.Join(dir, "binaries")).
 			BinaryRepositoryURL(noDownload).
-			StartParameters(map[string]string{
-				// The data is thrown away with the tests, so nothing waits
-				// for the disk: a package that makes hundreds of schemas
-				// runs in about half the time.
-				"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off",
-				// Only the address of the DSN, and no unix socket. Another
-				// process can take the port between freePort and the start;
-				// with the default addresses Postgres then starts on ::1
-				// alone and the tests are refused on 127.0.0.1 (qits-4070).
-				// With one address, a taken port fails the start, and the
-				// next attempt takes a new port.
-				"listen_addresses": "127.0.0.1", "unix_socket_directories": "",
-			}).
+			StartParameters(startParameters(s.instance)).
 			StartTimeout(60 * time.Second).
 			Logger(logs))
 		if last = pg.Start(); last != nil {
-			_ = os.RemoveAll(dir)
+			_ = removeServerDirs(dir)
 			continue
-		}
-		s := &server{
-			pg:  pg,
-			dsn: fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable", port),
-			dir: dir,
 		}
 		if last = s.reachable(); last == nil {
 			return s, nil
 		}
-		if err := s.stop(); err != nil {
+		if err := stopServer(dir); err != nil {
 			last = fmt.Errorf("%w; %v", last, err)
 		}
 	}
@@ -188,19 +551,22 @@ const attempts = 3
 // pickPort is freePort; a test replaces it to hand out a taken port.
 var pickPort = freePort
 
-// reachable connects with the DSN, as the tests will, and checks that the
-// server there is this one: its data directory is s.dir's.
+// reachable connects with the admin DSN, as the tests will, and checks that
+// the server there is this one: its instance and its data directory.
 func (s *server) reachable() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.dsn)
+	conn, err := pgx.Connect(ctx, s.admin)
 	if err != nil {
-		return fmt.Errorf("the started Postgres does not answer its DSN: %w", err)
+		return fmt.Errorf("the Postgres does not answer its DSN: %w", err)
 	}
 	defer conn.Close(ctx)
-	var dataDir string
-	if err := conn.QueryRow(ctx, "SHOW data_directory").Scan(&dataDir); err != nil {
-		return fmt.Errorf("the started Postgres does not answer its DSN: %w", err)
+	var dataDir, instance string
+	if err := conn.QueryRow(ctx, "SELECT current_setting('data_directory'), current_setting('qits_pgtest.instance', true)").Scan(&dataDir, &instance); err != nil {
+		return fmt.Errorf("the Postgres does not answer its DSN: %w", err)
+	}
+	if instance != s.instance {
+		return fmt.Errorf("the DSN reaches another Postgres, instance %q, not %q", instance, s.instance)
 	}
 	want, err := filepath.EvalSymlinks(filepath.Join(s.dir, "data"))
 	if err != nil {
@@ -212,21 +578,37 @@ func (s *server) reachable() error {
 	return nil
 }
 
-// stop stops the server at once and removes its directory. The library's own
-// Stop is a fast shutdown, which writes a checkpoint first and gives up after
-// pg_ctl's 60 seconds: after a package that made and dropped hundreds of
-// schemas, on a busy CI slot, that failed packages whose tests had all passed
-// (qits-3424). The data is thrown away, so the checkpoint buys nothing.
-func (s *server) stop() error {
-	out, err := exec.Command(filepath.Join(s.dir, "binaries", "bin", "pg_ctl"), "stop", "-w", "-m", "immediate",
-		"-D", filepath.Join(s.dir, "data")).CombinedOutput()
-	if err != nil {
-		err = fmt.Errorf("stopping Postgres: %w: %s", err, bytes.TrimSpace(out))
+// stopServer stops the server in dir at once, if one runs there, and removes
+// its directories and server.json; the lock files stay, because a waiting
+// process may hold them open. The library's own Stop is a fast shutdown,
+// which writes a checkpoint first and gives up after pg_ctl's 60 seconds:
+// after a package that made and dropped hundreds of schemas, on a busy CI
+// slot, that failed packages whose tests had all passed (qits-3424). The data
+// is thrown away, so the checkpoint buys nothing.
+func stopServer(dir string) error {
+	data := filepath.Join(dir, "data")
+	var err error
+	if _, statErr := os.Stat(filepath.Join(data, "postmaster.pid")); statErr == nil {
+		pgCtl := filepath.Join(dir, "binaries", "bin", "pg_ctl")
+		out, stopErr := exec.Command(pgCtl, "stop", "-w", "-m", "immediate", "-D", data).CombinedOutput()
+		// A stale postmaster.pid (the server died with its machine's
+		// processes) needs no stop: only a server still running is a failure.
+		if stopErr != nil && exec.Command(pgCtl, "status", "-D", data).Run() == nil {
+			err = fmt.Errorf("stopping Postgres: %w: %s", stopErr, bytes.TrimSpace(out))
+		}
 	}
-	if rmErr := os.RemoveAll(s.dir); err == nil {
+	if rmErr := removeServerDirs(dir); err == nil {
 		err = rmErr
 	}
 	return err
+}
+
+func removeServerDirs(dir string) error {
+	var errs []error
+	for _, name := range []string{"data", "runtime", "binaries", "server.json"} {
+		errs = append(errs, os.RemoveAll(filepath.Join(dir, name)))
+	}
+	return errors.Join(errs...)
 }
 
 func freePort() (int, error) {

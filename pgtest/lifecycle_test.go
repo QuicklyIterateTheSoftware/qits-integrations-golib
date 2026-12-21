@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -56,27 +55,48 @@ type fakeM struct{ code int }
 
 func (m fakeM) Run() int { return m.code }
 
-// swapServer puts s in place of the package's server for one test.
+// swapServer puts s in place of the package's server for one test, and
+// hands the process's database name to the test.
 func swapServer(t *testing.T, s *server) {
 	t.Helper()
 	mu.Lock()
-	saved, savedErr := current, startErr
-	current, startErr = s, nil
+	saved, savedErr, savedDB, savedMembers := current, startErr, procDB, members
+	current, startErr, procDB, members = s, nil, "", nil
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
-		current, startErr = saved, savedErr
+		current, startErr, procDB, members = saved, savedErr, savedDB, savedMembers
 		mu.Unlock()
 	})
 }
 
+// fakePgCtl puts a pg_ctl in dir's binaries that fails to stop and, with
+// running, says the server still runs; and a postmaster.pid, so stopServer
+// asks it.
+func fakePgCtl(t *testing.T, dir string, running bool) {
+	t.Helper()
+	status := "3"
+	if running {
+		status = "0"
+	}
+	bin := filepath.Join(dir, "binaries", "bin")
+	os.MkdirAll(bin, 0o755)
+	os.MkdirAll(filepath.Join(dir, "data"), 0o700)
+	os.WriteFile(filepath.Join(dir, "data", "postmaster.pid"), []byte("1\n"), 0o600)
+	script := "#!/bin/sh\ncase $1 in stop) echo cannot stop; exit 1;; status) exit " + status + ";; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "pg_ctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A server that cannot stop turns a green run red, keeps a red code, and
-// still loses its directory.
+// still loses its directories; a server that is not running any more needs
+// no stop.
 func TestRunReportsAServerThatCannotStop(t *testing.T) {
 	for _, code := range []int{0, 3} {
 		dir := t.TempDir()
-		// Never started, so Stop fails.
-		swapServer(t, &server{pg: embeddedpostgres.NewDatabase(), dir: dir})
+		fakePgCtl(t, dir, true)
+		swapServer(t, &server{dir: dir})
 		want := code
 		if code == 0 {
 			want = 1
@@ -87,9 +107,17 @@ func TestRunReportsAServerThatCannotStop(t *testing.T) {
 		if current != nil {
 			t.Error("the server is still current")
 		}
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Errorf("the server's directory is still there: %v", err)
+		for _, name := range []string{"data", "binaries"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Errorf("the server's %s is still there: %v", name, err)
+			}
 		}
+	}
+	dir := t.TempDir()
+	fakePgCtl(t, dir, false)
+	swapServer(t, &server{dir: dir})
+	if got := run(fakeM{0}); got != 0 {
+		t.Errorf("run with a stale postmaster.pid = %d", got)
 	}
 	swapServer(t, nil)
 	if got := run(fakeM{5}); got != 5 {
@@ -97,37 +125,43 @@ func TestRunReportsAServerThatCannotStop(t *testing.T) {
 	}
 }
 
-// stop shuts the server down and removes its directory.
+// stopServer shuts the server down and removes its directories.
 func TestStopRemovesTheServer(t *testing.T) {
-	s, err := start(io.Discard)
+	s, err := start(t.TempDir(), io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, s.dsn)
+	conn, err := pgx.Connect(ctx, s.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close(ctx)
-	if err := s.stop(); err != nil {
+	if err := stopServer(s.dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(s.dir); !os.IsNotExist(err) {
-		t.Fatalf("the directory is still there: %v", err)
+	for _, name := range []string{"data", "runtime", "binaries"} {
+		if _, err := os.Stat(filepath.Join(s.dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there: %v", name, err)
+		}
 	}
-	if conn, err := pgx.Connect(ctx, s.dsn); err == nil {
+	if conn, err := pgx.Connect(ctx, s.admin); err == nil {
 		conn.Close(ctx)
 		t.Fatal("the server still answers")
 	}
 }
 
-// fatalTB records the first Fatal and ends the goroutine, as testing.T does.
+// fatalTB records the first Fatal and ends the goroutine, as testing.T does,
+// and keeps the cleanups for cleanup.
 type fatalTB struct {
 	testing.TB
-	msg string
+	msg      string
+	cleanups []func()
 }
 
-func (f *fatalTB) Helper() {}
+func (f *fatalTB) Helper()                {}
+func (f *fatalTB) Logf(string, ...any)    {}
+func (f *fatalTB) Cleanup(cleanup func()) { f.cleanups = append(f.cleanups, cleanup) }
 func (f *fatalTB) Fatal(args ...any) {
 	f.msg = fmt.Sprint(args...)
 	runtime.Goexit()
@@ -137,36 +171,55 @@ func (f *fatalTB) Fatalf(format string, args ...any) {
 	runtime.Goexit()
 }
 
-func dsnFails(t *testing.T) string {
-	t.Helper()
-	tb := &fatalTB{}
+// call runs body as a test would, and returns its Fatal message.
+func (f *fatalTB) call(body func()) string {
 	done := make(chan string)
 	go func() {
-		defer func() { done <- tb.msg }()
-		DSN(tb)
-		tb.msg = "DSN returned"
+		defer func() { done <- f.msg }()
+		body()
+		f.msg = "returned"
 	}()
 	return <-done
 }
 
-func TestDSNFailsWithoutRunOrPostgres(t *testing.T) {
-	mu.Lock()
-	inRun = false
-	mu.Unlock()
-	msg := dsnFails(t)
-	mu.Lock()
-	inRun = true
-	mu.Unlock()
-	if !strings.Contains(msg, "call os.Exit(pgtest.Run(m)) from TestMain") {
-		t.Errorf("without Run: %q", msg)
+func (f *fatalTB) cleanup() {
+	for i := len(f.cleanups) - 1; i >= 0; i-- {
+		f.cleanups[i]()
 	}
+	f.cleanups = nil
+}
 
-	swapServer(t, nil)
-	mu.Lock()
-	startErr = errors.New("no binaries")
-	mu.Unlock()
-	if msg := dsnFails(t); msg != "pgtest: no Postgres for this test: no binaries" {
-		t.Errorf("without Postgres: %q", msg)
+func fails(t *testing.T, call func(testing.TB)) string {
+	t.Helper()
+	tb := &fatalTB{}
+	return tb.call(func() { call(tb) })
+}
+
+func TestCallsFailWithoutRunOrPostgres(t *testing.T) {
+	calls := map[string]func(testing.TB){
+		"DSN":      func(tb testing.TB) { DSN(tb) },
+		"AdminDSN": func(tb testing.TB) { AdminDSN(tb) },
+		"Database": func(tb testing.TB) { Database(tb, nil) },
+	}
+	for name, call := range calls {
+		mu.Lock()
+		inRun = false
+		mu.Unlock()
+		msg := fails(t, call)
+		mu.Lock()
+		inRun = true
+		mu.Unlock()
+		if !strings.Contains(msg, "call os.Exit(pgtest.Run(m)) from TestMain") {
+			t.Errorf("%s without Run: %q", name, msg)
+		}
+
+		swapServer(t, nil)
+		mu.Lock()
+		startErr = errors.New("no binaries")
+		mu.Unlock()
+		if msg := fails(t, call); msg != "pgtest: no Postgres for this test: no binaries" {
+			t.Errorf("%s without Postgres: %q", name, msg)
+		}
 	}
 }
 
@@ -191,7 +244,7 @@ func TestStartFailures(t *testing.T) {
 	t.Run("no cache directory", func(t *testing.T) {
 		t.Setenv("XDG_CACHE_HOME", "")
 		t.Setenv("HOME", "")
-		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "no cache directory") {
+		if _, err := start(t.TempDir(), io.Discard); err == nil || !strings.Contains(err.Error(), "no cache directory") {
 			t.Fatal(err)
 		}
 	})
@@ -203,7 +256,7 @@ func TestStartFailures(t *testing.T) {
 
 	t.Run("no QITS_DOMAIN", func(t *testing.T) {
 		t.Setenv("QITS_DOMAIN", "")
-		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "QITS_DOMAIN is not set") {
+		if _, err := start(t.TempDir(), io.Discard); err == nil || !strings.Contains(err.Error(), "QITS_DOMAIN is not set") {
 			t.Fatal(err)
 		}
 	})
@@ -211,7 +264,7 @@ func TestStartFailures(t *testing.T) {
 	t.Setenv("QITS_DOMAIN", "example.test")
 	t.Run("a failing GOAUTH command", func(t *testing.T) {
 		t.Setenv("GOAUTH", filepath.Join(t.TempDir(), "no-such-command"))
-		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "GOAUTH command") {
+		if _, err := start(t.TempDir(), io.Discard); err == nil || !strings.Contains(err.Error(), "GOAUTH command") {
 			t.Fatal(err)
 		}
 	})
@@ -240,7 +293,7 @@ func TestStartFailures(t *testing.T) {
 
 	t.Run("the mirror redirects", func(t *testing.T) {
 		// The credential never follows a redirect.
-		_, err := start(io.Discard)
+		_, err := start(t.TempDir(), io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "answered 302") || len(asked) != 1 {
 			t.Fatalf("%v, asked %v", err, asked)
 		}
@@ -248,7 +301,7 @@ func TestStartFailures(t *testing.T) {
 	})
 
 	t.Run("the mirror has no jar", func(t *testing.T) {
-		_, err := start(io.Discard)
+		_, err := start(t.TempDir(), io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "answered 404") {
 			t.Fatal(err)
 		}
@@ -260,7 +313,7 @@ func TestStartFailures(t *testing.T) {
 	t.Run("binaries that do not run", func(t *testing.T) {
 		body = jar(t, []byte("not an archive"))
 		pin(t, a, body)
-		if _, err := start(io.Discard); err == nil {
+		if _, err := start(t.TempDir(), io.Discard); err == nil {
 			t.Fatal("garbage binaries started")
 		}
 		if got, err := os.ReadFile(a.cacheFile(filepath.Join(cache, "qits-pgtest"))); err != nil || string(got) != "not an archive" {
@@ -268,9 +321,10 @@ func TestStartFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("no temporary directory", func(t *testing.T) {
-		t.Setenv("TMPDIR", filepath.Join(cache, "no-such-dir"))
-		if _, err := start(io.Discard); err == nil || !strings.Contains(err.Error(), "no-such-dir") {
+	t.Run("a server directory under a file", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "a-file")
+		os.WriteFile(file, nil, 0o644)
+		if _, err := start(filepath.Join(file, "server"), io.Discard); err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatal(err)
 		}
 	})
@@ -446,7 +500,7 @@ func TestStartDownloadsThroughANodeMirrorWithoutACredential(t *testing.T) {
 	os.WriteFile(script, []byte("#!/bin/sh\nprintf '"+srv.URL+"\\n\\nAuthorization: Bearer tok\\n\\n'\n"), 0o700)
 	t.Setenv("GOAUTH", script)
 
-	if _, err := start(io.Discard); err == nil {
+	if _, err := start(t.TempDir(), io.Discard); err == nil {
 		t.Fatal("garbage binaries started")
 	}
 	want := "/artifacts/registry/artifacts/maven/central/" + a.path()
@@ -485,7 +539,7 @@ func TestATamperedJarFromANodeMirrorIsRefused(t *testing.T) {
 	t.Setenv("QITS_DOMAIN", "example.test")
 	t.Setenv("QITS_MAVEN_CENTRAL_URL", srv.URL+"/artifacts/registry/artifacts/maven/central")
 	t.Setenv("GOAUTH", "off")
-	_, err = start(io.Discard)
+	_, err = start(t.TempDir(), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "is not the pinned "+pinnedSHA256[a.name()+"-"+a.version+".jar"]) {
 		t.Fatalf("err %v", err)
 	}

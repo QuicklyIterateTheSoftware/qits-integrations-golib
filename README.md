@@ -20,7 +20,7 @@ std-lib-first packages.
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
 | `publishes` | For tests only: which events a piece of a test published, by name. `Recorder` is the event bus's publish observer, with a window (`Start`, `Stop`); the golden-master replay records each request's publishes with it. | qits-eventstream's `PublishObserver`, qits-eventstream-contracts' `PublishedEvents` |
-| `pgtest` | For tests only: an embedded Postgres per test package, zonky's binaries through qits-mirror. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
+| `pgtest` | For tests only: one embedded Postgres shared by every test process on the machine (or the server `QITS_PGTEST_DSN` names), zonky's binaries through qits-mirror, a database of its own per process and per `Database` call. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON. | SmallRye OpenAPI's `/q/openapi` |
@@ -64,6 +64,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_TRUST_ANCHORS` | `trust` pools (a PEM bundle handed to a container) | none |
 | `QITS_MAVEN_CENTRAL_URL` | `pgtest` (where the Postgres binaries come from) | `https://mirror.qits.$QITS_DOMAIN/mirror/maven/central` |
 | `GOAUTH` (and `NETRC` for its netrc entry) | `pgtest` (the credential for qits-mirror, as go uses it) | `netrc` |
+| `QITS_PGTEST_DSN` | `pgtest` (a Postgres to use instead of starting one: a superuser or `CREATEDB` `postgres://` URL) | none: the shared embedded server |
 | `QITS_DEPLOYED_PACTS_DIR` | `contracts.Verify` (pacts of every deployed consumer version, set by the release gate) | none |
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `tlsserve.FileSourceFromEnv` (set by the deployer for `tls: wildcard`) | none: no TLS listener |
 | `QITS_SERVED_HOSTS` | `tlsserve.Serve` (421 for other hosts), `tlscert` (which new certificates to take) | none: no host check; every certificate |
@@ -722,8 +723,8 @@ The postgres tests use the package's embedded Postgres (a test-only copy of
 
 ## pgtest
 
-For tests only. It starts one embedded Postgres per test package, as the Java
-services' tests do with zonky's embedded-postgres: the same binaries
+For tests only. It gives tests an embedded Postgres, as the Java services'
+tests do with zonky's embedded-postgres: the same binaries
 (`io.zonky.test.postgres`, version `pgtest.Version`, the Java poms'
 `zonky.postgres-binaries.version`), fetched from Maven Central through
 qits-mirror with `github.com/fergusstrange/embedded-postgres`.
@@ -732,16 +733,58 @@ qits-mirror with `github.com/fergusstrange/embedded-postgres`.
 func TestMain(m *testing.M) { os.Exit(pgtest.Run(m)) }
 
 func TestSomething(t *testing.T) {
-	dsn := pgtest.DSN(t) // postgres://postgres:postgres@127.0.0.1:<port>/postgres
+	dsn := pgtest.Database(t, migrate) // a fresh database, migrated, dropped after the test
 	…
 }
 ```
 
-- **A test never skips for its database.** `DSN` fails the test when Postgres
-  cannot start, and also when `Run` is not in `TestMain` (the server would
-  outlive the tests).
-- **One server per package**, started on the first `DSN`, stopped by `Run`.
-  Give each test its own schema or database if tests must not see each other.
+- **`Database(t, migrate)`** makes a fresh database named
+  `pgtest_<process>_<n>`, runs `migrate(ctx, dsn)` on it (nil for none) and
+  returns its DSN. It is dropped `WITH (FORCE)` when the test ends, so an open
+  connection does not keep it; register the pool's cleanup after calling
+  `Database`, and the pool closes first. A migrate error fails the test. It
+  takes a DSN, not a `db.Pool`: a service's testkit wraps it in a few lines
+  (open the pool, apply the migrations).
+- **`DSN(t)`** is a database private to the test process (`pgtest_<process>`),
+  made on first use and dropped by `Run`: nothing another package does is
+  visible in it. It is not the server's `postgres` database, and its name is
+  not fixed: swap the database of a DSN through `url.URL.Path`, never by
+  replacing `/postgres` in the string. Tests of one package share it; give each
+  its own schema, or use `Database`.
+- **`AdminDSN(t)`** is the server's `postgres` database as the superuser, for
+  cluster-level work: roles, other databases, `ALTER SYSTEM`. The server is
+  shared with other processes, so every role or database made through it must
+  have a process-unique name, and nothing changed through it may outlive the
+  test.
+- **A test never skips for its database.** All three fail the test when
+  Postgres cannot start, and also when `Run` is not in `TestMain`.
+- **One server for every test process.** The server is shared by every
+  process of the same user, temporary directory (`TMPDIR`) and `Version` on
+  the machine: every package process of a `go test ./...`, and a concurrent
+  run of another repository too. It lives in
+  `$TMPDIR/qits-pgtest-<uid>/<Version>-p<protocol>/`, beside `server.json`
+  (port and instance) and two lock files. Each attached process holds a shared
+  `flock` on `members.lock` for its whole life; `control.lock` serialises
+  starting, attaching and leaving. The first process starts the server, the
+  others attach (checking the random `qits_pgtest.instance` it was started
+  with, never a port or pid alone), and the last to leave in `Run` stops it
+  (`pg_ctl stop -m immediate`) and removes its directories. Membership is a
+  kernel lock, so a killed process leaves no stale count: the others keep the
+  server, and when the last one was killed, the next process to attach finds
+  no members, stops the orphaned server and starts a fresh one. A serial run
+  (`-p 1`) starts one server per package, as before. Unix only.
+- **The server is frugal.** `fsync`, `synchronous_commit` and
+  `full_page_writes` off; `dynamic_shared_memory_type=mmap` (no `/dev/shm` at
+  all, main shared memory being anonymous mmap); no parallel workers;
+  `track_counts` and `autovacuum` off; `max_connections=500`, for every
+  package's pools on one server; `127.0.0.1` only, no unix socket. A testkit
+  needs no `ALTER SYSTEM` tuning of its own.
+- **`QITS_PGTEST_DSN`** names a Postgres to use instead: a superuser (or
+  `CREATEDB`) `postgres://` URL. pgtest then starts, locks, tunes and stops
+  nothing; `DSN`, `Database` and `AdminDSN` hand out databases on that server
+  exactly as on the shared one (`AdminDSN` is the URL itself), and `Run` drops
+  the process's database. A killed process leaves its databases there. The
+  value is never printed.
 - **The binaries come through qits-mirror** (`QITS_MAVEN_CENTRAL_URL`, which
   must be https under `qits.$QITS_DOMAIN`, else built from `QITS_DOMAIN`).
   `pgtest` downloads the one jar it needs and its `.sha256` itself, checks the
@@ -755,8 +798,12 @@ func TestSomething(t *testing.T) {
   followed.
 - **The process runs as a normal user.** initdb refuses root, as with zonky;
   the ci-slot image runs steps as uid 1001.
-- `db` carries a test-only copy (`db/pgtest_test.go`), because no package of
-  this module imports another; `pgtestcopy_test.go` holds the two equal.
+- `db` and `entitydocs` carry a test-only copy (`db/pgtest_test.go`,
+  `entitydocs/pgtest_test.go`), because no package of this module imports
+  another; `pgtestcopy_test.go` holds them equal. The whole mechanism stays in
+  `pgtest/pgtest.go` for that reason. A change to the server's files or start
+  parameters bumps `protocol`, so two versions never attach to each other's
+  server.
 
 ## publishes
 
@@ -1100,7 +1147,7 @@ publishes in `@contracts/<application>`, from the Go service's own schema:
   in update mode.
 
 Each check applies the unit's `V<NNNN>__<name>.sql` migrations to an empty
-schema of the test package's Postgres (`pgtest.DSN(t)`) and reads the tables
+schema of the test process's database (`pgtest.DSN(t)`) and reads the tables
 back. The sqlc config entry whose `schema` is the same directory gives the
 models: a table's model type (`<import path>.<Type>`) names the entity. A
 committed file that differs fails the test; `QITS_GOLDEN_UPDATE=true` rewrites

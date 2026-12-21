@@ -388,9 +388,12 @@ func TestUnitTablesFailures(t *testing.T) {
 	wantErr(t, err, "entitydocs: unit u: V0001__bad.sql failed")
 }
 
-// roleDSN is dsn for a new role, made with the given options.
+// roleDSN is dsn for a new role, made with the given options; grant lets it
+// create schemas in dsn's database. Roles are cluster-wide and the server is
+// shared with other test processes, so the name carries this process's.
 func roleDSN(t *testing.T, dsn, role, options string, grant bool) string {
 	t.Helper()
+	role += "_" + pgtestProc
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -400,8 +403,9 @@ func roleDSN(t *testing.T, dsn, role, options string, grant bool) string {
 	if _, err := conn.Exec(ctx, "create role "+role+" login password 'pw' "+options); err != nil {
 		t.Fatal(err)
 	}
+	database := pgx.Identifier{conn.Config().Database}.Sanitize()
 	if grant {
-		if _, err := conn.Exec(ctx, "grant create on database postgres to "+role); err != nil {
+		if _, err := conn.Exec(ctx, "grant create on database "+database+" to "+role); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -411,7 +415,7 @@ func roleDSN(t *testing.T, dsn, role, options string, grant bool) string {
 			return
 		}
 		defer c.Close(context.Background())
-		_, _ = c.Exec(context.Background(), "revoke create on database postgres from "+role)
+		_, _ = c.Exec(context.Background(), "revoke create on database "+database+" from "+role)
 		_, _ = c.Exec(context.Background(), "drop role "+role)
 	})
 	u, err := url.Parse(dsn)
