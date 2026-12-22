@@ -24,6 +24,7 @@ std-lib-first packages.
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON. | SmallRye OpenAPI's `/q/openapi` |
+| `docker` | The docker CLI as the system runner drives it: argv builders asserted element for element against the Java driver, their belts, the container spec, a process shell-out with a mandatory deadline and a bounded capture, the GC reads and image keep rules, and the driver calls the runner makes. | qits-containers-javalib (the runner's subset) |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
 repository alone must build. `contracts` links libpact_ffi 0.5.x (see
@@ -1119,6 +1120,37 @@ the package from one test package; it keeps no contract logic of its own.
   `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of
   [pact_ffi-v0.5.12](https://github.com/pact-foundation/pact-reference/releases/tag/pact_ffi-v0.5.12)
   and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`.
+
+## docker
+
+The Go port of the docker driver in qits-containers-javalib, for the system
+runner (qits-4294). It holds what the runner and its toolkit use, no more:
+`VolumeClassifier`, `InteractiveArgv`, `ComposeArgv` and the builders only
+qits-bootstrap-cli or qits-platform-access call come with their own ports.
+`docker/doc.go` maps every Java name to its Go one.
+
+- **Argv** (`Argv{Binary: "docker"}`) renders command lines as pure
+  functions, element for element as the Java builders do, so the Go runner
+  issues the same commands. A value that reaches an element is belted: a
+  refusal is a `*RefusedError` (`errors.Is(err, docker.ErrRefused)`) with the
+  Java message, and no argv. `Run`/`Create` take a `ContainerSpec`, a
+  `LabelNamespace`, a `LifecyclePolicy` and `CreateOptions` (socket group,
+  volume views, user namespaces); `HostRun` renders a `HostRunSpec`; `Exec` is
+  the runner's exec relay. The tests assert every argv whole.
+- **Processes**: `Run` (merged output, bounded tail), `Stream` (each line to a
+  callback, nothing kept) and `RunSeparate` (stdout from its head up to a cap,
+  stderr's bounded tail) use `os/exec`, never a shell. Every call takes a
+  deadline; on it the child's process group is killed and reaped. A cancelled
+  context is Java's interrupt. `timeouts.go` holds the deadlines and bounds.
+- **Driver**: `NewDriver(binary, ns, socketGroup, opts...)` is the
+  `ContainersDriver` subset the runner calls (start, stop, remove, logs tail,
+  ensure and remove a volume). `WithRunner` injects the process seam for tests;
+  `WithDockerConfigDir` hands `DOCKER_CONFIG` to the child when the directory
+  holds a `config.json`. `DockerSocketGroup` reads the gid of the host socket
+  once.
+- **Reads**: `ReadDiskUsage`, `ReadVolumeUsage`, `ReadImages`,
+  `ReadVolumeDetail` and the build-cache readers parse docker's answers;
+  `WhyKeep`/`RemovalOf` are the image keep rules.
 
 ## Release
 
