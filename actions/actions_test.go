@@ -403,3 +403,25 @@ func TestSchemasThatFanOutEnd(t *testing.T) {
 		t.Errorf("%d parts, want 22", got)
 	}
 }
+
+// A command may take --version for itself, and then it is no client option.
+func TestAVersionOfItsOwn(t *testing.T) {
+	doc := []byte(`openapi: 3.1.0
+paths:
+  /shop/api/rollbacks:
+    post:
+      operationId: rollback
+      summary: Go back
+      parameters: [{ name: version, in: query, required: true, description: To this one., schema: { type: string } }]
+      responses: { 204: { description: done } }
+      x-qits-action: { command: rollback, args: { version: {} } }
+`)
+	all, err := ReadActions(doc)
+	if err != nil || len(all) != 1 || len(all[0].Problems) != 0 {
+		t.Fatalf("%v %+v", err, all)
+	}
+	values, err := all[0].Parse([]string{"rollback", "--version", "2026.1204.1", "-V"})
+	if err != nil || !slices.Equal(values["version"], []string{"2026.1204.1"}) || values["-V"] == nil {
+		t.Errorf("%v %v", values, err)
+	}
+}

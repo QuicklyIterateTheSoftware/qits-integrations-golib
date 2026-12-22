@@ -274,7 +274,7 @@ func (a *Action) resolve(doc, item, operation map[string]any) {
 			arg.Required = false
 		}
 		for _, option := range arg.Options() {
-			if _, ok := clientOptions[option]; ok {
+			if _, ok := clientOptions[option]; ok && option != "--version" { // -V is left for the client's
 				problem("%s: every command has its own %s", key, option)
 			}
 			if other, ok := options[option]; ok {

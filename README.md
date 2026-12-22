@@ -1266,7 +1266,9 @@ What a client takes from the rest of the document, so the format does not say it
 - `-o json` prints the answer as it is.
 
 `--help`, `--version`, `--output` and `--yes` belong to the client. So do `-h`,
-`-V` and `-o`.
+`-V` and `-o`. A command may have a
+`--version` of its own (`deployments rollback --version 2026.1204.1`): then only
+`-V` prints the client's version there.
 
 `Action.Parse` reads the words of a command line by these rules, and
 `Action.Missing` says what they do not give.
