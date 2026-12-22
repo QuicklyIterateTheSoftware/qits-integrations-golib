@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -33,7 +34,7 @@ func checkActions(t *testing.T, doc openAPIDocument) {
 	if err != nil {
 		t.Fatalf("contracts: %s is not YAML: %v", doc.file, err)
 	}
-	findings := actionFindings(tree, actions, doc.operations)
+	findings := append(actionFindings(tree, actions, doc.operations), groupFindings(tree, actions)...)
 	for _, f := range findings {
 		t.Errorf("contracts: %s: %s", doc.file, f)
 	}
@@ -112,6 +113,13 @@ func actionFindings(tree map[string]any, actions []Action, operations []operatio
 		for _, f := range a.outputFindings() {
 			find("%s", f)
 		}
+		if len(a.Problems) == 0 {
+			for _, example := range a.Examples {
+				if why := a.exampleFinding(example); why != "" {
+					find("the example %q: %s", example, why)
+				}
+			}
+		}
 		for _, op := range operations {
 			if op.method == a.Method && op.path == a.Path {
 				if gap := op.gap(); gap != "" {
@@ -133,19 +141,192 @@ func unknownActionFields(tree map[string]any) []string {
 		item := deref(tree, paths[path])
 		for _, verb := range actionVerbs {
 			for _, stated := range statedActions(asMap(item[verb])) {
-				why := ""
-				if raw, err := json.Marshal(stated); err == nil {
-					strict := json.NewDecoder(bytes.NewReader(raw))
-					strict.DisallowUnknownFields()
-					if err := strict.Decode(&Action{}); err != nil && strings.Contains(err.Error(), "unknown field") {
-						why = strings.TrimPrefix(err.Error(), "json: ")
-					}
-				}
-				out = append(out, why)
+				out = append(out, unknownField(stated, &Action{}))
 			}
 		}
 	}
 	return out
+}
+
+// unknownField names a field of stated that into does not have, or "".
+func unknownField(stated, into any) string {
+	raw, err := json.Marshal(stated)
+	if err != nil {
+		return ""
+	}
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(into); err != nil && strings.Contains(err.Error(), "unknown field") {
+		return strings.TrimPrefix(err.Error(), "json: ")
+	}
+	return ""
+}
+
+// groupFindings is what is wrong with the document's x-qits-action-groups. A
+// group without an entry is none: another service may state it.
+func groupFindings(tree map[string]any, actions []Action) []string {
+	const field = "x-qits-action-groups"
+	stated := asMap(tree[field])
+	if tree[field] != nil && stated == nil {
+		return []string{field + " is no map"}
+	}
+	var out []string
+	for _, words := range mapKeys(stated) {
+		find := func(why string) { out = append(out, fmt.Sprintf("%s: %q: %s", field, words, why)) }
+		if !slices.ContainsFunc(actions, func(a Action) bool { return strings.HasPrefix(a.Command, words+" ") }) {
+			find("no command of this document belongs to it")
+		}
+		var g ActionGroup
+		if why := unknownField(stated[words], &ActionGroup{}); why != "" {
+			find(why)
+		} else if err := remarshal(stated[words], &g); err != nil {
+			find("it cannot be read: " + err.Error())
+		} else if strings.TrimSpace(g.Summary) == "" && len(g.Notes) == 0 {
+			find("it has neither a summary nor notes")
+		}
+	}
+	return out
+}
+
+// exampleFinding is why line does not show a call of the command that works,
+// or "". In a line with several calls of qits, one must be this command's.
+func (a *Action) exampleFinding(line string) string {
+	calls, err := shellCalls(line)
+	if err != nil {
+		return err.Error()
+	}
+	first := ""
+	for _, call := range calls {
+		if call.words[0] != "qits" {
+			continue
+		}
+		why := a.callFinding(call)
+		if why == "" {
+			return ""
+		}
+		if first == "" {
+			first = why
+		}
+	}
+	if first == "" {
+		return "it does not call qits"
+	}
+	return first
+}
+
+func (a *Action) callFinding(call shellCall) string {
+	values, err := a.Parse(call.words[1:])
+	if err != nil {
+		return err.Error()
+	}
+	for _, key := range mapKeys(a.Args) {
+		enum := a.Args[key].Value().Enum()
+		for _, v := range values[key] {
+			if enum != nil && !slices.ContainsFunc(enum, func(e any) bool { return strings.EqualFold(fmt.Sprint(e), v) }) {
+				return fmt.Sprintf("%s: %q is none of its values", a.Args[key].shownAs(), v)
+			}
+		}
+	}
+	empty := call.stdin == "" || call.stdin == "/dev/null"
+	switch {
+	case a.Stdin == "body" && call.stdin == "/dev/null": // it prints the schema
+		return ""
+	case a.Stdin != "" && a.Stdin != "body" && empty:
+		return "it gives no text on stdin"
+	}
+	return a.Missing(values)
+}
+
+// shellCall is one command of a shell line. stdin is the file it reads, "|"
+// for a pipe, or "".
+type shellCall struct {
+	words []string
+	stdin string
+}
+
+// placeholder is a value to fill in, <repo>, and not a redirection.
+var placeholder = regexp.MustCompile(`^<[A-Za-z][^\s<>]*>`)
+
+// shellCalls splits a line as a shell does, as far as examples need it: quotes,
+// backslashes, comments, redirections, and the commands between | ; & and line
+// breaks. It expands nothing.
+func shellCalls(line string) ([]shellCall, error) {
+	var out []shellCall
+	var call shellCall
+	var word strings.Builder
+	inWord, redirect := false, byte(0)
+	endWord := func() {
+		switch {
+		case !inWord:
+			return
+		case redirect == 0:
+			call.words = append(call.words, word.String())
+		case redirect == '<':
+			call.stdin = word.String()
+		}
+		word.Reset()
+		inWord, redirect = false, 0
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && i+1 < len(line):
+			i++
+			if line[i] != '\n' {
+				word.WriteByte(line[i])
+				inWord = true
+			}
+		case c == '\'' || c == '"':
+			inWord = true
+			for i++; i < len(line) && line[i] != c; i++ {
+				if c == '"' && line[i] == '\\' && i+1 < len(line) && strings.IndexByte("\"\\$`", line[i+1]) >= 0 {
+					i++
+				}
+				word.WriteByte(line[i])
+			}
+			if i == len(line) {
+				return nil, fmt.Errorf("a quote is not closed")
+			}
+		case c == '#' && !inWord:
+			for i+1 < len(line) && line[i+1] != '\n' {
+				i++
+			}
+		case c == '<' && placeholder.MatchString(line[i:]):
+			text := placeholder.FindString(line[i:])
+			word.WriteString(text)
+			inWord = true
+			i += len(text) - 1
+		case c == '<' || c == '>':
+			if strings.Trim(word.String(), "0123456789") == "" { // the 2 of 2>
+				word.Reset()
+				inWord = false
+			}
+			endWord()
+			redirect = c
+			for i+1 < len(line) && strings.IndexByte("<>& ", line[i+1]) >= 0 {
+				i++
+			}
+		case strings.IndexByte("|;&\n", c) >= 0:
+			endWord()
+			if len(call.words) > 0 {
+				out = append(out, call)
+			}
+			call = shellCall{}
+			if c == '|' {
+				call.stdin = "|"
+			}
+		case c == ' ' || c == '\t':
+			endWord()
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	endWord()
+	if len(call.words) > 0 {
+		out = append(out, call)
+	}
+	return out, nil
 }
 
 // cannotComplete is why the command arg.Completes offers no values for arg, or

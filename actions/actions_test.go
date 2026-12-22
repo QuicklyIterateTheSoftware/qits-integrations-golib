@@ -237,6 +237,137 @@ func TestExactlyOneAndStdin(t *testing.T) {
 	}
 }
 
+func TestReadActionGroups(t *testing.T) {
+	got, err := ReadActionGroups([]byte(`x-qits-action-groups:
+  things: { summary: What the shop sells., notes: [A note.], aFieldOfLater: 1 }
+  things parts:
+  shelves: [no map]
+`))
+	if err != nil || len(got) != 3 {
+		t.Fatalf("read %+v, %v", got, err)
+	}
+	if g := got["things"]; g.Summary != "What the shop sells." || !slices.Equal(g.Notes, []string{"A note."}) || g.Problems != nil {
+		t.Errorf("things is %+v", g)
+	}
+	if got["things parts"].Problems != nil || len(got["shelves"].Problems) != 1 {
+		t.Errorf("read %+v", got)
+	}
+	if got, err := ReadActionGroups([]byte("paths: {}")); err != nil || len(got) != 0 {
+		t.Errorf("read %+v, %v", got, err)
+	}
+	if _, err := ReadActionGroups([]byte("paths: [")); err == nil {
+		t.Error("read a document that is no YAML")
+	}
+}
+
+func TestRange(t *testing.T) {
+	for _, raw := range []string{
+		`x: { type: integer, minimum: 1, maximum: 9.5 }`,
+		`{"x": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 9.5}, {"type": "null"}]}}`,
+	} {
+		doc, err := openAPITree([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := Schema{asMap(doc["x"]), doc}
+		if low, high := x.Range(); low == nil || *low != 1 || high == nil || *high != 9.5 {
+			t.Errorf("%s: the range is %v to %v", raw, low, high)
+		}
+		if x.accepts(0.0) || !x.accepts(9.0) || x.accepts(10.0) {
+			t.Errorf("%s: a default outside the range is accepted", raw)
+		}
+	}
+	if low, high := (Schema{}).Range(); low != nil || high != nil {
+		t.Error("nothing has a range")
+	}
+}
+
+const parsed = `paths:
+  /shop/api/things/{thing}:
+    post:
+      parameters:
+        - { name: thing, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+        - { name: share, in: query, schema: { type: number } }
+        - { name: day, in: query, schema: { type: array, items: { type: integer, maximum: 31 } } }
+        - { name: above, in: query, schema: { type: string } }
+        - { name: below, in: query, schema: { type: string } }
+        - { name: all, in: query, schema: { type: boolean } }
+        - { name: dryRun, in: query, schema: { type: boolean } }
+        - { name: note, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [BIG] } }
+        - { name: repo, in: query, schema: { type: string } }
+      x-qits-action:
+        command: things hold
+        args:
+          thing: { position: 1, option: --thing }
+          note: { position: 2, words: true }
+          dryRun: { negate: true, default: true }
+          repo: { fixed: parts }
+          limit:
+          share:
+          day:
+          above:
+          below:
+          all:
+          kind:
+        exactlyOne: [above, below]
+`
+
+func TestParse(t *testing.T) {
+	a := read(t, parsed)[0]
+	if len(a.Problems) > 0 {
+		t.Fatal(a.Problems)
+	}
+	for line, want := range map[string]string{
+		"things hold lab --above x":                                   `{"above":["x"],"thing":["lab"]}`,
+		"things --thing lab --below=x=y hold":                         `{"below":["x=y"],"thing":["lab"]}`,
+		"--all things hold --above x lab two more --day 1,2 words":    `{"above":["x"],"all":["true"],"day":["1","2"],"note":["two more words"],"thing":["lab"]}`,
+		"things hold --day 1 --day 31 lab --above x":                  `{"above":["x"],"day":["1","31"],"thing":["lab"]}`,
+		"things hold lab --above x --no-dry-run":                      `{"above":["x"],"dryRun":["false"],"thing":["lab"]}`,
+		"things hold lab --above x --dry-run -o json --yes":           `{"--yes":["true"],"-o":["json"],"above":["x"],"dryRun":["true"],"thing":["lab"]}`,
+		"things hold --above x -- lab --all -- -x":                    `{"above":["x"],"note":["--all -- -x"],"thing":["lab"]}`,
+		"things hold lab --above x --limit 100 --share -0.5 --kind b": `{"above":["x"],"kind":["b"],"limit":["100"],"share":["-0.5"],"thing":["lab"]}`,
+		"things hold --above x":                                       "--thing is required",
+		"things hold lab":                                             "exactly one of --above, --below is required",
+		"things hold lab --above x --below y":                         "exactly one of --above, --below is required",
+		"":                                                            `it is not the command "things hold"`,
+		"things --thing lab":                                          `it is not the command "things hold"`,
+		"things release --id 1":                                       `"release" is not the command "things hold"`,
+		"things hold --repo x":                                        "it has no option --repo",
+		"things hold -x":                                              "it has no option -x",
+		"things hold --all=true":                                      "--all is a switch and takes no value",
+		"things hold --yes=true":                                      "--yes is a switch and takes no value",
+		"things hold --above":                                         "--above needs a value",
+		"things hold --above --all":                                   "--above needs a value",
+		"things hold --above x --above y":                             "--above is given twice",
+		"things hold lab --thing lab":                                 "--thing is given twice",
+		"things hold --limit 0":                                       `--limit: "0" is below the smallest value, 1`,
+		"things hold --limit 101":                                     `--limit: "101" is above the largest value, 100`,
+		"things hold --limit 1.5":                                     `--limit: "1.5" is no whole number`,
+		"things hold --share NaN":                                     `--share: "NaN" is no number`,
+		"things hold --day 1,32":                                      `--day: "32" is above the largest value, 31`,
+	} {
+		t.Run(line, func(t *testing.T) {
+			values, err := a.Parse(strings.Fields(line))
+			got := ""
+			if err != nil {
+				got = err.Error()
+			} else if got = a.Missing(values); got == "" {
+				raw, _ := json.Marshal(values)
+				got = string(raw)
+			}
+			if got != want {
+				t.Errorf("got  %s\nwant %s", got, want)
+			}
+		})
+	}
+	a = read(t, things)[0]
+	if _, err := a.Parse(strings.Fields("things parts lab more")); err == nil || err.Error() != `"more" is one word too many` {
+		t.Error(err)
+	}
+}
+
 func TestOptionNames(t *testing.T) {
 	for name, want := range map[string]string{"dryRun": "dry-run", "repository_id": "repository-id", "a.minAge": "min-age", "sha256Sum": "sha256-sum", "targetID": "target-id"} {
 		if got := optionOf(name); got != want {

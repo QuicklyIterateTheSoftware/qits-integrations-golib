@@ -1222,7 +1222,7 @@ required.
 | `command` | string | The command's words without `qits`: lower-case letters, digits and hyphens. |
 | `summary` | string | One line for the help. Left out, the operation's `summary`. |
 | `notes` | list of strings | More lines for the help. |
-| `examples` | list of strings | Whole command lines. |
+| `examples` | list of strings | Whole command lines that call this command. Show another command in `notes`. |
 | `args` | map | The parameters and body fields the command sends; see below. |
 | `stdin` | string | `body`: stdin is the JSON body, and empty stdin prints its schema. `body.<field>`: stdin is the text of that field, one trailing line break cut; empty stdin is refused. |
 | `exactlyOne` | list of keys of `args` | The caller must give exactly one of these. |
@@ -1255,13 +1255,42 @@ What a client takes from the rest of the document, so the format does not say it
 - A boolean is a switch. A list repeats, and its value is split at commas. An
   `enum` completes, but the client does not refuse other values.
 - The help of an option is the description of the parameter or field.
+- The client refuses a number below the schema's `minimum` or above its
+  `maximum` (`arg.Value().Range()`).
+- Options may stand before, between and after the words of the command. After
+  `--`, everything is a word.
 - The media type of the body is the one the document names. An optional body is
   sent only when one of its fields is.
 - In a table, a list of texts is joined, and a list of objects is its length. A
   text shows its first line.
 - `-o json` prints the answer as it is.
 
-`--help`, `--version`, `--output` and `--yes` belong to the client.
+`--help`, `--version`, `--output` and `--yes` belong to the client. So do `-h`,
+`-V` and `-o`.
+
+`Action.Parse` reads the words of a command line by these rules, and
+`Action.Missing` says what they do not give.
+
+### Help of a group
+
+The words before a command's last one are its groups: `targets docker ps` is in
+`targets` and in `targets docker`. State their help at the top level of the
+document. `actions.ReadActionGroups(doc)` reads it:
+
+```yaml
+x-qits-action-groups:
+  targets: { summary: The machines that run containers }
+  targets docker:
+    summary: Docker on one target
+    notes: ["Every command here needs qits:admin."]
+```
+
+Both fields may be left out, but not together. A group needs no entry.
+
+Several services may share a group, for example `artifacts`. The client goes
+through the services in the order of their names. The first summary wins, and
+the notes of all are shown, each text once. A service that only adds commands to
+the group of another one states no summary.
 
 **A command that does not fit stays hand-written.** A field is added only when
 several commands need it. An older client skips a field it does not know, so a
@@ -1278,11 +1307,21 @@ it cannot build (`Action.Problems`).
 - something the operation requires is not sent;
 - an argument has no description, a command no summary, or its operation no roles
   (also while the other role findings are only warnings);
+- an entry of `x-qits-action-groups` has an unknown field, neither summary nor
+  notes, or no command of this document in it;
+- an example does not work, see below;
 - no golden master records a success (a status below 400) of the operation;
 - `completes` names a command of this document that cannot list the values. A command of another service is checked by the CLI, which reads all documents;
 - `docs/actions.lock.json` is out of date, or a change breaks callers.
 
 A document without `x-qits-action` needs none of this.
+
+**Examples.** An example calls `qits <command>` with options and positions the
+command has, gives what is required, and each value fits: a switch takes none, a
+number is in its range, and an `enum` has the value (in any case). Pipes,
+redirections and other commands may stand around it. `</dev/null` shows the
+schema of a JSON body, so nothing else is required then. A text for stdin must
+come from a pipe or a file. `<repo>` stands for any text.
 
 ### docs/actions.lock.json
 

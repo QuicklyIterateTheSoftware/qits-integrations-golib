@@ -6,10 +6,13 @@ package actions
 // copies equal.
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -100,10 +103,9 @@ func (d *ActionTimeout) UnmarshalJSON(raw []byte) error {
 }
 
 var (
-	commandName  = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*( [a-z][a-z0-9]*(-[a-z0-9]+)*)*$`)
-	optionName   = regexp.MustCompile(`^--[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
-	actionVerbs  = []string{"get", "put", "post", "delete", "patch", "head", "options"}
-	usedByClient = []string{"--help", "--version", "--output", "--yes"}
+	commandName = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*( [a-z][a-z0-9]*(-[a-z0-9]+)*)*$`)
+	optionName  = regexp.MustCompile(`^--[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
+	actionVerbs = []string{"get", "put", "post", "delete", "patch", "head", "options"}
 )
 
 // ReadActions reads the commands of an OpenAPI document, YAML or JSON, sorted
@@ -131,6 +133,35 @@ func ReadActions(raw []byte) ([]Action, error) {
 				out = append(out, a)
 			}
 		}
+	}
+	return out, nil
+}
+
+// ActionGroup is the help of a group of commands, as x-qits-action-groups
+// states it at the top level of the document. Several documents may state the
+// same group; the README says how a client joins them.
+type ActionGroup struct {
+	Summary string   `json:"summary"`
+	Notes   []string `json:"notes"`
+
+	// Problems say why the entry cannot be read. A client leaves it out.
+	Problems []string `json:"-"`
+}
+
+// ReadActionGroups reads the groups of an OpenAPI document by their words,
+// "targets docker".
+func ReadActionGroups(raw []byte) (map[string]ActionGroup, error) {
+	doc, err := openAPITree(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]ActionGroup{}
+	for words, stated := range asMap(doc["x-qits-action-groups"]) {
+		var g ActionGroup
+		if err := remarshal(stated, &g); err != nil {
+			g.Problems = []string{"it cannot be read: " + err.Error()}
+		}
+		out[words] = g
 	}
 	return out, nil
 }
@@ -243,7 +274,7 @@ func (a *Action) resolve(doc, item, operation map[string]any) {
 			arg.Required = false
 		}
 		for _, option := range arg.Options() {
-			if slices.Contains(usedByClient, option) {
+			if _, ok := clientOptions[option]; ok {
 				problem("%s: every command has its own %s", key, option)
 			}
 			if other, ok := options[option]; ok {
@@ -414,6 +445,148 @@ func (arg *Arg) Options() []string {
 	return out
 }
 
+// Value is the schema of one value: of an item when the argument repeats.
+func (arg *Arg) Value() Schema {
+	if arg.Type == "array" {
+		return arg.Schema.Items()
+	}
+	return arg.Schema
+}
+
+// clientOptions are what every command has besides its own, and whether the
+// option takes a value.
+var clientOptions = map[string]bool{"--output": true, "-o": true, "--yes": false, "--help": false, "-h": false, "--version": false, "-V": false}
+
+// Parse reads the words after "qits": the command, its positions, and its
+// options anywhere between them. The values are by the key of the argument, a
+// switch as true or false, and a client option under the name it was given.
+// Defaults and fixed values are not among them. Missing says what is not given.
+// Both are for a command without Problems.
+func (a *Action) Parse(words []string) (map[string][]string, error) {
+	options, positions := map[string]*Arg{}, map[int]*Arg{}
+	for _, arg := range a.Args {
+		for _, option := range arg.Options() {
+			options[option] = arg
+		}
+		if arg.Position > 0 {
+			positions[arg.Position] = arg
+		}
+	}
+	values := map[string][]string{}
+	set := func(arg *Arg, name, value string) error {
+		given := []string{value}
+		if arg.Type == "array" {
+			given = strings.Split(value, ",")
+		} else if values[arg.Key] != nil {
+			return fmt.Errorf("%s is given twice", name)
+		}
+		for _, v := range given {
+			if why := arg.Value().refuses(v); why != "" {
+				return fmt.Errorf("%s: %q %s", name, v, why)
+			}
+		}
+		values[arg.Key] = append(values[arg.Key], given...)
+		return nil
+	}
+
+	command := strings.Split(a.Command, " ")
+	seen, onlyWords := 0, false
+	var last *Arg // the position that takes all remaining words, rest
+	var rest []string
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+		if word == "--" && !onlyWords {
+			onlyWords = true
+			continue
+		}
+		if onlyWords || len(word) < 2 || word[0] != '-' {
+			seen++
+			at := seen - len(command)
+			if at <= 0 {
+				if word != command[seen-1] {
+					return nil, fmt.Errorf("%q is not the command %q", word, a.Command)
+				}
+				continue
+			}
+			arg := positions[at]
+			if arg != nil && arg.Words {
+				last = arg
+			}
+			if last != nil {
+				rest = append(rest, word)
+			} else if arg == nil {
+				return nil, fmt.Errorf("%q is one word too many", word)
+			} else if err := set(arg, fmt.Sprintf("position %d", at), word); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		name, value, hasValue := strings.Cut(word, "=")
+		arg := options[name]
+		takesValue, ofClient := clientOptions[name]
+		if arg != nil {
+			takesValue = arg.Type != "boolean"
+		} else if !ofClient {
+			return nil, fmt.Errorf("it has no option %s", name)
+		}
+		switch {
+		case hasValue && !takesValue:
+			return nil, fmt.Errorf("%s is a switch and takes no value", name)
+		case takesValue && !hasValue:
+			i++
+			if i == len(words) || strings.HasPrefix(words[i], "--") {
+				return nil, fmt.Errorf("%s needs a value", name)
+			}
+			value = words[i]
+		case !takesValue:
+			value = strconv.FormatBool(arg == nil || !arg.Negate || name != arg.Option)
+		}
+		if arg == nil {
+			values[name] = []string{value}
+		} else if err := set(arg, name, value); err != nil {
+			return nil, err
+		}
+	}
+	if seen < len(command) {
+		return nil, fmt.Errorf("it is not the command %q", a.Command)
+	}
+	if last != nil {
+		if err := set(last, fmt.Sprintf("position %d", last.Position), strings.Join(rest, " ")); err != nil {
+			return nil, err
+		}
+	}
+	return values, nil
+}
+
+// Missing says what the command requires and the values of Parse do not hold,
+// or "". Whether a text came on stdin is for the caller to know.
+func (a *Action) Missing(values map[string][]string) string {
+	for _, key := range mapKeys(a.Args) {
+		if arg := a.Args[key]; arg.Required && values[key] == nil {
+			return arg.shownAs() + " is required"
+		}
+	}
+	var given, names []string
+	for _, key := range a.ExactlyOne {
+		names = append(names, a.Args[key].shownAs())
+		if values[key] != nil {
+			given = append(given, key)
+		}
+	}
+	if len(a.ExactlyOne) > 0 && len(given) != 1 {
+		return "exactly one of " + strings.Join(names, ", ") + " is required"
+	}
+	return ""
+}
+
+func (arg *Arg) shownAs() string {
+	if arg.Option != "" {
+		return arg.Option
+	}
+	return fmt.Sprintf("position %d (%s)", arg.Position, arg.Key)
+}
+
 // Row is what one row of the table shows: an item of the answer, or of its
 // list at Output.Rows, or the answer itself when it is one object.
 func (a *Action) Row() (Schema, bool) {
@@ -556,6 +729,53 @@ func (s Schema) Enum() []any {
 	return nil
 }
 
+// Range is the smallest and the largest value the schema allows, nil without one.
+func (s Schema) Range() (smallest, largest *float64) {
+	for _, part := range s.parts(true) {
+		smallest, largest = cmp.Or(smallest, number(part["minimum"])), cmp.Or(largest, number(part["maximum"]))
+	}
+	return smallest, largest
+}
+
+func number(v any) *float64 {
+	n, err := strconv.ParseFloat(fmt.Sprint(v), 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+// refuses is why a client does not send text as a value of the schema, or "".
+// A value the enum does not name is sent: some services take any case.
+func (s Schema) refuses(text string) string {
+	n, err := strconv.ParseFloat(text, 64)
+	switch s.Type() {
+	case "integer":
+		if _, err := strconv.ParseInt(text, 10, 64); err != nil {
+			return "is no whole number"
+		}
+	case "number":
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return "is no number"
+		}
+	default:
+		return ""
+	}
+	return s.outside(n)
+}
+
+// outside is why n is not in the schema's range, or "".
+func (s Schema) outside(n float64) string {
+	smallest, largest := s.Range()
+	if smallest != nil && n < *smallest {
+		return fmt.Sprintf("is below the smallest value, %v", *smallest)
+	}
+	if largest != nil && n > *largest {
+		return fmt.Sprintf("is above the largest value, %v", *largest)
+	}
+	return ""
+}
+
 // RequiredFields are the fields an object must have.
 func (s Schema) RequiredFields() []string {
 	var out []string
@@ -580,7 +800,7 @@ func (s Schema) accepts(v any) bool {
 	case bool:
 		return s.Type() == "boolean"
 	case float64:
-		return s.Type() == "number" || s.Type() == "integer" && v == float64(int64(v))
+		return (s.Type() == "number" || s.Type() == "integer" && v == float64(int64(v))) && s.outside(v) == ""
 	}
 	return false
 }

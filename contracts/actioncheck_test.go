@@ -184,6 +184,7 @@ func TestActionFindings(t *testing.T) {
 		"no such warning":             {"warn: { truncated:", "warn: { hint:", `output.warn names "hint", which is no boolean field of the answer`},
 		"a warning without a text":    {"There are more.", `""`, `output.warn has no text for "truncated"`},
 		"an output without an answer": {"stdin: body }", "stdin: body, output: { columns: [title] } }", "it has an output, and the operation's 2xx answer has no schema"},
+		"a wrong example":             {"summary: The books of a shelf", "examples: [qits books list --shelf lab --limit few]", `the example "qits books list --shelf lab --limit few": --limit: "few" is no whole number`},
 		"completes nothing":           {"completes: shelves list", "completes: shelves", `shelf completes "shelves", which is no command of this document`},
 		"completes a write":           {"completes: shelves list", "completes: books add", "which is no read"},
 		"completes without a column":  {"output: { columns: [name, books] }", "notes: []", "which has no first column to take the values from"},
@@ -258,6 +259,67 @@ func TestBreaks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGroupFindings(t *testing.T) {
+	for stated, want := range map[string]string{
+		"{ books: { summary: Books. }, shelves: { notes: [A note.] } }": "",
+		"[books]":                         "x-qits-action-groups is no map",
+		"{ book: { summary: Books. } }":   `"book": no command of this document belongs to it`,
+		"{ books list: { summary: B. } }": `"books list": no command of this document belongs to it`,
+		"{ books: { title: Books. } }":    `"books": unknown field "title"`,
+		"{ books: { summary: [Books] } }": `"books": it cannot be read`,
+		"{ books: }":                      `"books": it has neither a summary nor notes`,
+	} {
+		raw := []byte(actionsDoc + "x-qits-action-groups: " + stated + "\n")
+		tree, err := openAPITree(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actions, err := ReadActions(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(groupFindings(tree, actions), "\n")
+		if want == "" && got != "" || !strings.Contains(got, want) {
+			t.Errorf("%s: found %q, want %q", stated, got, want)
+		}
+	}
+}
+
+func TestExamples(t *testing.T) {
+	doc := replaced(t, actionsDoc, "schema: { type: string } }\n        - { name: limit", "schema: { type: string, enum: [LAB, HALL] } }\n        - { name: limit")
+	actions, err := ReadActions([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := map[string]*Action{}
+	for i := range actions {
+		command[actions[i].Command] = &actions[i]
+	}
+	for _, c := range []struct{ command, line, want string }{
+		{"books list", "qits books list --shelf lab 'Jane Doe' --tag a,b", ""},
+		{"books list", "qits books --shelf LAB list -o json | jq '.books[] | .title' > out.json 2>&1 # all of them", ""},
+		{"books list", "qits books list \\\n  --shelf lab", ""},
+		{"books list", "qits books list --shelf attic", `--shelf: "attic" is none of its values`},
+		{"books list", "qits books list --shelf lab Jane Doe", `"Doe" is one word too many`},
+		{"books list", "qits books list", "--shelf is required"},
+		{"books list", "qits shelves list", `"shelves" is not the command "books list"`},
+		{"books list", "books list --shelf lab", "it does not call qits"},
+		{"books list", "qits books list --shelf 'lab", "a quote is not closed"},
+		{"books add", `echo "{\"title\": \"a|b\"}" | qits books add --shelf <shelf>`, ""},
+		{"books add", "qits books add </dev/null", ""},
+		{"books add", "qits books add --shelves </dev/null", "it has no option --shelves"},
+		{"books add", "qits books add < book.json", "--shelf is required"},
+		{"books name", "qits books name --shelf lab < title.txt", ""},
+		{"books name", "qits books name --shelf lab <title.txt && qits books list --shelf lab", ""},
+		{"books name", "qits books name --shelf lab", "it gives no text on stdin"},
+		{"books name", "qits books name --shelf lab </dev/null", "it gives no text on stdin"},
+	} {
+		if got := command[c.command].exampleFinding(c.line); got != c.want {
+			t.Errorf("%s: %q, want %q", c.line, got, c.want)
+		}
 	}
 }
 
