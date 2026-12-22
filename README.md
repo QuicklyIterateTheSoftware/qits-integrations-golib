@@ -983,6 +983,18 @@ the package from one test package; it keeps no contract logic of its own.
   the interactions whose `qits-call` reference names one are verified and
   reported, the others are counted in the log, and an interaction that names
   no operation fails.
+- **The verifier's limit (`DefaultRequestTimeout`).** pact-go waits
+  `Options.Request.RequestTimeout` for every request the verifier sends, the
+  `/__setup` call that runs a `StateHandlers` entry included: pact_ffi takes
+  one timeout, so a set-up cannot get a longer one alone. pact-go's default
+  is 10 s; `Verify` sets 60 s (`DefaultRequestTimeout`) when it is zero. A
+  set-up past the limit makes pact-go fail with "the verifier failed to
+  execute (this is most likely a defect in the framework)"; `Verify` times
+  each set-up call (not the teardown) and fails the interaction with
+  `setting up the provider state "<state>" took <d>, past the verifier's limit
+  of <limit> ...`, or says it was still running when the verifier gave up,
+  and logs a set-up past half the limit. Raise `RequestTimeout`, or make the
+  set-up cheaper.
 - **Consumer pacts (`ConsumerPact`, `Row`).** One row per call: the trigger,
   the provider state and its params (as the provider's golden masters record
   them), the operationId, the request and answer (pact-go's V4 builder), and

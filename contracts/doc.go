@@ -45,6 +45,13 @@
 // consumers pact against) and fetches the published pacts with the qits CLI
 // (FetchDeployedPacts) unless QITS_DEPLOYED_PACTS_DIR names them.
 //
+// The verifier waits Options.Request.RequestTimeout for every request it
+// sends, the state set-up (StateHandlers) included, since pact_ffi takes one
+// limit; Verify sets DefaultRequestTimeout (60 s, pact-go's own is 10 s) when
+// it is zero. A set-up past the limit fails its interaction with a line naming
+// the state, the time it took and the limit, instead of only pact-go's "the
+// verifier failed to execute"; one past half the limit is logged.
+//
 // # Which pacts
 //
 // Pact files are named by repository name, <consumer>_<provider>.json. Verify

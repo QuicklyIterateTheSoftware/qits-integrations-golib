@@ -23,7 +23,10 @@ type Options struct {
 	// Request is the pact-go request every interaction is verified with:
 	// ProviderBaseURL, StateHandlers, BeforeEach, RequestFilter and so on.
 	// Verify sets Provider, PactFiles and FilterDescription itself and clears
-	// the other pact sources and filters.
+	// the other pact sources and filters. A zero RequestTimeout becomes
+	// DefaultRequestTimeout; it is the limit for every request the verifier
+	// sends, the state set-up included. Verify hands the verifier its own copy
+	// of StateHandlers, each handler wrapped to time its set-up call.
 	Request provider.VerifyRequest
 
 	// PactDirs are the directories whose <consumer>_<provider>.json files are
@@ -59,6 +62,12 @@ type VerifyFunc func(t *testing.T, request provider.VerifyRequest) error
 // own subtest, and writes the report. It returns what it wrote. With
 // opts.Operations set, only the interactions of those operations are verified
 // and reported.
+//
+// A provider-state set-up (a StateHandlers call with setup true) that takes
+// longer than the request limit (Options.Request.RequestTimeout, by default
+// DefaultRequestTimeout) fails the interaction's subtest with a line naming
+// the state, the time it took and the limit, beside pact-go's own error; one
+// past half the limit is logged. Teardown calls are not timed.
 func Verify(t *testing.T, opts Options) []Execution {
 	t.Helper()
 	return VerifyWith(t, opts, func(t *testing.T, request provider.VerifyRequest) error {
@@ -147,13 +156,21 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 				request.FilterState = ""
 				request.FilterNoState = false
 				request.FilterDescription = DescriptionFilter(interaction.Description)
-				err = verify(t, request)
-				if err == nil && !t.Failed() {
-					result = ResultOK
-					return
+				if request.RequestTimeout == 0 {
+					request.RequestTimeout = DefaultRequestTimeout
 				}
+				// State handlers are shared by every interaction; each gets
+				// its own wrapped copy, so a set-up is reported in the subtest
+				// it belongs to.
+				var setUps *setUpWatch
+				request.StateHandlers, setUps = watchSetUps(request.StateHandlers, request.RequestTimeout)
+				err = verify(t, request)
 				if err != nil && !t.Failed() {
 					t.Error(err)
+				}
+				setUps.report(t)
+				if err == nil && !t.Failed() {
+					result = ResultOK
 				}
 			})
 			executions = append(executions, Execution{
