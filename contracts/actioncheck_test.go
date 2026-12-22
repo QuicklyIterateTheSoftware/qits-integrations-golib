@@ -140,6 +140,31 @@ func TestAServiceWithoutActionsNeedsNothing(t *testing.T) {
 	}
 }
 
+func TestCompletes(t *testing.T) {
+	for name, c := range map[string]struct{ old, new string }{
+		"another service's command": {"completes: shelves list", "completes: projects list"},
+		"an option both have":       {"author: { position: 1 }", "author: { position: 1, option: --author, completes: books list }"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := []byte(replaced(t, actionsDoc, c.old, c.new))
+			tree, err := openAPITree(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actions, err := ReadActions(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeRepo(t, map[string]string{OpenAPIFile: string(raw)})
+			for _, f := range actionFindings(tree, actions, readOpenAPI(t, "").operations) {
+				if strings.Contains(f, "completes") {
+					t.Error(f)
+				}
+			}
+		})
+	}
+}
+
 // Each case replaces a text of the document and names a finding.
 func TestActionFindings(t *testing.T) {
 	for name, c := range map[string]struct{ old, new, want string }{

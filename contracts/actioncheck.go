@@ -99,7 +99,7 @@ func actionFindings(tree map[string]any, actions []Action, operations []operatio
 				find("%s has no description", key)
 			}
 			if arg.Completes != "" {
-				if why := cannotComplete(claimed[arg.Completes]); why != "" {
+				if why := cannotComplete(claimed, a, arg); why != "" {
 					find("%s completes %q, %s", key, arg.Completes, why)
 				}
 			}
@@ -148,11 +148,19 @@ func unknownActionFields(tree map[string]any) []string {
 	return out
 }
 
-// cannotComplete is why a command offers no values to complete, or "".
-func cannotComplete(a *Action) string {
-	switch {
-	case a == nil:
+// cannotComplete is why the command arg.Completes offers no values for arg, or
+// "". A command of another service cannot be checked here: it is one whose
+// first word no command of this document has.
+func cannotComplete(claimed map[string]*Action, by *Action, arg *Arg) string {
+	a := claimed[arg.Completes]
+	if a == nil {
+		group := firstWord(arg.Completes)
+		if commandName.MatchString(arg.Completes) && !slices.ContainsFunc(mapKeys(claimed), func(c string) bool { return firstWord(c) == group }) {
+			return ""
+		}
 		return "which is no command of this document"
+	}
+	switch {
 	case a.Method != "GET":
 		return "which is no read"
 	case len(a.Output.Columns) == 0:
@@ -161,11 +169,27 @@ func cannotComplete(a *Action) string {
 		return "which needs input"
 	}
 	for _, key := range mapKeys(a.Args) {
-		if a.Args[key].Required {
+		if needs := a.Args[key]; needs.Required && !by.sharesOption(needs, arg) {
 			return "which requires " + key
 		}
 	}
 	return ""
+}
+
+// sharesOption is whether the command has the option of needs besides arg, so
+// that its value can be passed on.
+func (a *Action) sharesOption(needs, arg *Arg) bool {
+	for _, own := range a.Args {
+		if own != arg && own.Option != "" && own.Option == needs.Option {
+			return true
+		}
+	}
+	return false
+}
+
+func firstWord(command string) string {
+	word, _, _ := strings.Cut(command, " ")
+	return word
 }
 
 // outputFindings holds the output's fields to the answer's schema.

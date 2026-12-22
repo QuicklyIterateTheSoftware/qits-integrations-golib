@@ -1247,7 +1247,7 @@ sent, and everything the operation requires must be there.
 | `fixed` | text, number or boolean | Always sent. The argument is no option. |
 | `negate` | boolean | The switch sends `false`. Its default name is `--no-<name>`, and then `--<name>` sends `true`. |
 | `words` | boolean | The last position takes all remaining words, joined by spaces. |
-| `completes` | string | A command of the same document that lists the values, in its first column. It needs no arguments. |
+| `completes` | string | A command that lists the values, in its first column. It may belong to another service (`projects list`). An option both commands have, such as `--project`, is passed on; it needs no other argument. |
 
 What a client takes from the rest of the document, so the format does not say it:
 
@@ -1279,7 +1279,7 @@ it cannot build (`Action.Problems`).
 - an argument has no description, a command no summary, or its operation no roles
   (also while the other role findings are only warnings);
 - no golden master records a success (a status below 400) of the operation;
-- `completes` names no command of the document that lists without arguments;
+- `completes` names a command of this document that cannot list the values. A command of another service is checked by the CLI, which reads all documents;
 - `docs/actions.lock.json` is out of date, or a change breaks callers.
 
 A document without `x-qits-action` needs none of this.

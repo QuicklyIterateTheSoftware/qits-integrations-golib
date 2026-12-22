@@ -261,3 +261,14 @@ func TestASchemaMadeOfItselfEnds(t *testing.T) {
 		t.Error("an integer accepts integers only")
 	}
 }
+
+// Schemas that name each other several times would double the work at each step.
+func TestSchemasThatFanOutEnd(t *testing.T) {
+	doc := map[string]any{"a": map[string]any{"allOf": []any{}}}
+	for range 20 {
+		doc["a"].(map[string]any)["allOf"] = append(doc["a"].(map[string]any)["allOf"].([]any), map[string]any{"$ref": "#/a"})
+	}
+	if got := len((Schema{node: map[string]any{"$ref": "#/a"}, doc: doc}).parts(true)); got != 22 {
+		t.Errorf("%d parts, want 22", got)
+	}
+}

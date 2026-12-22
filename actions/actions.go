@@ -463,15 +463,18 @@ func (s Schema) Node() map[string]any { return deref(s.doc, s.node) }
 // and anyOf are left out on request, as none of them always holds.
 func (s Schema) parts(alternatives bool) []map[string]any {
 	var out []map[string]any
-	var add func(v any, depth int)
-	add = func(v any, depth int) {
+	// Each $ref is followed once: a schema may be made of itself.
+	followed := map[string]bool{}
+	var add func(v any)
+	add = func(v any) {
 		node := asMap(v)
-		if node == nil || depth > 20 { // a schema made of itself
+		if node == nil {
 			return
 		}
 		out = append(out, node)
-		if ref, ok := node["$ref"].(string); ok {
-			add(pointer(s.doc, ref), depth+1)
+		if ref, ok := node["$ref"].(string); ok && !followed[ref] {
+			followed[ref] = true
+			add(pointer(s.doc, ref))
 		}
 		for _, of := range []string{"allOf", "oneOf", "anyOf"} {
 			if of != "allOf" && !alternatives {
@@ -479,11 +482,11 @@ func (s Schema) parts(alternatives bool) []map[string]any {
 			}
 			list, _ := node[of].([]any)
 			for _, part := range list {
-				add(part, depth+1)
+				add(part)
 			}
 		}
 	}
-	add(s.node, 0)
+	add(s.node)
 	return out
 }
 
