@@ -125,6 +125,12 @@ func readOpenAPI(t *testing.T, file string) openAPIDocument {
 	if err != nil {
 		t.Fatalf("contracts: reading the OpenAPI document: %v", err)
 	}
+	var tree yaml.Node
+	if err := yaml.Unmarshal(raw, &tree); err == nil {
+		for _, line := range shallowLines(&tree) {
+			t.Errorf("contracts: %s line %d: a list or map in brackets goes on here, and must be indented deeper than its key; other YAML readers refuse it", file, line)
+		}
+	}
 	var doc struct {
 		Security yaml.Node                       `yaml:"security"`
 		Paths    map[string]map[string]yaml.Node `yaml:"paths"`
@@ -166,6 +172,36 @@ func readOpenAPI(t *testing.T, file string) openAPIDocument {
 		out.subtrees[path] = true
 	}
 	return out
+}
+
+// shallowLines are the lines on which a value in brackets goes on without
+// being indented deeper than its key. yaml.v3 reads that, YAML forbids it, and
+// the landing app's client generator refuses the document.
+func shallowLines(node *yaml.Node) []int {
+	var out []int
+	if node.Kind == yaml.MappingNode && node.Style&yaml.FlowStyle == 0 {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if key, value := node.Content[i], node.Content[i+1]; value.Style&yaml.FlowStyle != 0 && value.Alias == nil {
+				out = append(out, goesOnShallow(value, value.Line, key.Column)...)
+			}
+		}
+	}
+	for _, child := range node.Content {
+		out = append(out, shallowLines(child)...)
+	}
+	return out
+}
+
+func goesOnShallow(node *yaml.Node, line, column int) []int {
+	for _, child := range node.Content {
+		if child.Line > line && child.Column <= column {
+			return []int{child.Line}
+		}
+		if found := goesOnShallow(child, line, column); found != nil {
+			return found
+		}
+	}
+	return nil
 }
 
 // securityRoles are the scopes of every scheme of a security requirement.

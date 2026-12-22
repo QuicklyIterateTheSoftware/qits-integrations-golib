@@ -65,6 +65,7 @@ type Arg struct {
 	Fixed     any    `json:"fixed"`
 	Negate    bool   `json:"negate"`
 	Words     bool   `json:"words"`
+	Label     string `json:"label"`
 	Completes string `json:"completes"`
 
 	Key string `json:"-"`
@@ -104,6 +105,7 @@ func (d *ActionTimeout) UnmarshalJSON(raw []byte) error {
 
 var (
 	commandName = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*( [a-z][a-z0-9]*(-[a-z0-9]+)*)*$`)
+	labelName   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*([ -][A-Za-z0-9]+)*$`)
 	optionName  = regexp.MustCompile(`^--[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 	actionVerbs = []string{"get", "put", "post", "delete", "patch", "head", "options"}
 )
@@ -404,7 +406,7 @@ func (arg *Arg) find(parameters map[string]map[string]any, body Schema, doc map[
 func (arg *Arg) wrong() string {
 	isSwitch := arg.Type == "boolean"
 	switch {
-	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Completes != ""):
+	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Label != "" || arg.Completes != ""):
 		return "a fixed value is always sent, so it has no other field"
 	case arg.Fixed != nil && !arg.Schema.accepts(arg.Fixed):
 		return fmt.Sprintf("the document does not allow the fixed value %v", arg.Fixed)
@@ -426,6 +428,8 @@ func (arg *Arg) wrong() string {
 		return "a switch may be left out, so it needs a default"
 	case arg.Negate && !isSwitch:
 		return "only a boolean can be negated"
+	case arg.Label != "" && (arg.Position == 0 || !labelName.MatchString(arg.Label)):
+		return "label is the name of a position, words of letters and digits"
 	case arg.Words && (arg.Type != "string" || arg.Position == 0):
 		return "words needs a text field and a position"
 	}

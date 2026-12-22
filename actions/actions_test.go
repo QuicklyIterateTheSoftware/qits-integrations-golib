@@ -425,3 +425,26 @@ paths:
 		t.Errorf("%v %v", values, err)
 	}
 }
+
+func TestLabels(t *testing.T) {
+	for label, fine := range map[string]bool{"lease id": true, "workKey": true, "<id>": false, "a  b": false} {
+		arg := "{ position: 1, label: '" + label + "' }"
+		all, err := ReadActions([]byte(strings.Replace(labelled, "ARG", arg, 1)))
+		if err != nil || len(all) != 1 || (len(all[0].Problems) == 0) != fine || all[0].Args["id"].Label != label {
+			t.Errorf("%q: %v %+v", label, err, all)
+		}
+	}
+	if all, _ := ReadActions([]byte(strings.Replace(labelled, "ARG", "{ label: id }", 1))); len(all[0].Problems) == 0 {
+		t.Error("a label without a position has no problem")
+	}
+}
+
+const labelled = `openapi: 3.1.0
+paths:
+  /x/{id}:
+    get:
+      summary: One
+      parameters: [{ name: id, in: path, required: true, description: It., schema: { type: string } }]
+      responses: { 200: { description: ok } }
+      x-qits-action: { command: x show, args: { id: ARG } }
+`

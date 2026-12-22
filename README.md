@@ -1247,6 +1247,7 @@ sent, and everything the operation requires must be there.
 | `fixed` | text, number or boolean | Always sent. The argument is no option. |
 | `negate` | boolean | The switch sends `false`. Its default name is `--no-<name>`, and then `--<name>` sends `true`. |
 | `words` | boolean | The last position takes all remaining words, joined by spaces. |
+| `label` | string | The name of the position in the help (`<lease id>`) and, with hyphens for spaces, as an argument of the MCP tool. Left out, it is made from the key. Set it where the Java CLI has another name. |
 | `completes` | string | A command that lists the values, in its first column. It may belong to another service (`projects list`). An option both commands have, such as `--project`, is passed on; it needs no other argument. |
 
 What a client takes from the rest of the document, so the format does not say it:
