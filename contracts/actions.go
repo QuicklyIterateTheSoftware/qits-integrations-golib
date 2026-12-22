@@ -24,6 +24,8 @@ import (
 // that an older client may skip does not raise it.
 const ActionVersion = 1
 
+const mergePatch = "application/merge-patch+json"
+
 // Action is one CLI command, as x-qits-action states it on an operation of an
 // OpenAPI document. The README describes each field. The fields without a JSON
 // name are what the document says of the operation.
@@ -235,6 +237,10 @@ func (a *Action) resolve(doc, item, operation map[string]any) {
 	body := deref(doc, operation["requestBody"])
 	a.BodyRequired, _ = body["required"].(bool)
 	a.BodyType, a.Body = content(doc, body)
+	// A PATCH that takes both is a merge patch: null clears a field.
+	if patch, ok := asMap(body["content"])[mergePatch]; ok && a.Method == "PATCH" {
+		a.BodyType, a.Body = mergePatch, Schema{asMap(asMap(patch)["schema"]), doc}
+	}
 	responses := asMap(operation["responses"])
 	for _, code := range mapKeys(responses) {
 		if strings.HasPrefix(code, "2") {
@@ -733,10 +739,16 @@ func (s Schema) Enum() []any {
 	return nil
 }
 
-// Range is the smallest and the largest value the schema allows, nil without one.
+// Range is the smallest and the largest value the schema allows, nil without
+// one. An int32 has both.
 func (s Schema) Range() (smallest, largest *float64) {
 	for _, part := range s.parts(true) {
 		smallest, largest = cmp.Or(smallest, number(part["minimum"])), cmp.Or(largest, number(part["maximum"]))
+	}
+	for _, part := range s.parts(true) {
+		if part["format"] == "int32" {
+			return cmp.Or(smallest, number(math.MinInt32)), cmp.Or(largest, number(math.MaxInt32))
+		}
 	}
 	return smallest, largest
 }
@@ -750,7 +762,7 @@ func number(v any) *float64 {
 }
 
 // refuses is why a client does not send text as a value of the schema, or "".
-// A value the enum does not name is sent: some services take any case.
+// The enum is not judged here: the client takes its values in any case.
 func (s Schema) refuses(text string) string {
 	n, err := strconv.ParseFloat(text, 64)
 	switch s.Type() {
@@ -772,10 +784,10 @@ func (s Schema) refuses(text string) string {
 func (s Schema) outside(n float64) string {
 	smallest, largest := s.Range()
 	if smallest != nil && n < *smallest {
-		return fmt.Sprintf("is below the smallest value, %v", *smallest)
+		return "is below the smallest value, " + strconv.FormatFloat(*smallest, 'f', -1, 64)
 	}
 	if largest != nil && n > *largest {
-		return fmt.Sprintf("is above the largest value, %v", *largest)
+		return "is above the largest value, " + strconv.FormatFloat(*largest, 'f', -1, 64)
 	}
 	return ""
 }

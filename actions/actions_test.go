@@ -448,3 +448,27 @@ paths:
       responses: { 200: { description: ok } }
       x-qits-action: { command: x show, args: { id: ARG } }
 `
+
+func TestAPatchIsAMergePatch(t *testing.T) {
+	doc := `openapi: 3.1.0
+paths:
+  /x:
+    METHOD:
+      summary: Change it
+      requestBody:
+        content:
+          application/json: { schema: { properties: { n: { type: integer, format: int32, description: N. } } } }
+          application/merge-patch+json: { schema: { properties: { n: { type: integer, format: int32, minimum: 0, description: N. } } } }
+      responses: { 204: { description: done } }
+      x-qits-action: { command: x change, args: { body.n: {} } }
+`
+	for method, want := range map[string]string{"patch": "application/merge-patch+json", "put": "application/json"} {
+		all, err := ReadActions([]byte(strings.Replace(doc, "METHOD", method, 1)))
+		if err != nil || len(all) != 1 || len(all[0].Problems) != 0 || all[0].BodyType != want {
+			t.Fatalf("%s: %v %+v", method, err, all)
+		}
+		if _, err := all[0].Parse([]string{"x", "change", "--n", "99999999999"}); err == nil || !strings.Contains(err.Error(), "2147483647") {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
+}

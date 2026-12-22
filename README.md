@@ -1254,13 +1254,15 @@ What a client takes from the rest of the document, so the format does not say it
 
 - A `GET` reads, every other method writes.
 - A boolean is a switch. A list repeats, and its value is split at commas. An
-  `enum` completes, but the client does not refuse other values.
+  `enum` completes. The client takes its values in any case, sends them as the
+  document spells them, and refuses others: list all the service takes.
 - The help of an option is the description of the parameter or field.
 - The client refuses a number below the schema's `minimum` or above its
-  `maximum` (`arg.Value().Range()`).
+  `maximum` (`arg.Value().Range()`), and one that an `int32` cannot hold.
 - Options may stand before, between and after the words of the command. After
   `--`, everything is a word.
-- The media type of the body is the one the document names. An optional body is
+- The media type of the body is the one the document names: a merge patch for a
+  `PATCH` that has one, else JSON. An optional body is
   sent only when one of its fields is.
 - In a table, a list of texts is joined, and a list of objects is its length. A
   text shows its first line.
