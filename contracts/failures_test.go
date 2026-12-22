@@ -350,6 +350,16 @@ var failures = map[string]failure{
 		fakeRepo(t, map[string]string{OpenAPIFile: "paths:\n  /x:\n    get: {}\n"})
 		CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { m.Handle("GET /x", http.NotFoundHandler()) }})
 	}, "GET /x in docs/openapi.yml has no operationId"},
+
+	// CheckRoles
+	"roles: no options": {func(t *testing.T) {
+		CheckRoles(t, RolesOptions{})
+	}, "RolesOptions needs Golden.BaseURL and Authorization"},
+	"roles: the switch is on": {func(t *testing.T) {
+		RoleFindingsFail = true
+		fakeRepo(t, map[string]string{OpenAPIFile: "paths:\n  /x:\n    get: { operationId: x }\n"})
+		CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { m.Handle("GET /x", http.NotFoundHandler()) }})
+	}, "x (GET /x): names no roles"},
 }
 
 func TestFailuresSayWhatIsWrong(t *testing.T) {
