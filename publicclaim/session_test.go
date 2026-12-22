@@ -174,13 +174,17 @@ func TestAnEndBeforeTheAnswerStillReleases(t *testing.T) {
 
 func TestARevocationIsLoggedAndALostSessionEndsTheClaim(t *testing.T) {
 	p := newPKI(t)
+	logged := &lockedBuffer{}
 	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
 		_, _ = io.WriteString(ctl, `{"op":"claimed","prefixes":["/svc/api/public"],"task":"t1"}`+"\n")
 		_, _ = io.WriteString(ctl, `{"op":"revoked","prefixes":["/svc/api/public"]}`+"\n")
 		_, _ = io.WriteString(ctl, `{"op":"something-new"}`+"\n")
+		// A session closed at once may be gone before the claimer read the lines.
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !strings.Contains(logged.String(), "revoked public prefixes"); {
+			time.Sleep(time.Millisecond)
+		}
 		_ = ys.Close()
 	})
-	logged := &lockedBuffer{}
 	c := scriptedClaimer(t, p, port, nil, logged)
 	claimed, err := c.session(context.Background(), c.log, noGoaway(t))
 	if !claimed || err == nil || !strings.Contains(err.Error(), "the session ended") {
