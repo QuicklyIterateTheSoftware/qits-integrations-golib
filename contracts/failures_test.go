@@ -387,11 +387,21 @@ var failures = map[string]failure{
 	"roles: no options": {func(t *testing.T) {
 		CheckRoles(t, RolesOptions{})
 	}, "RolesOptions needs Golden.BaseURL and Authorization"},
-	"roles: the switch is on": {func(t *testing.T) {
-		RoleFindingsFail = true
+	"roles: an operation names none": {func(t *testing.T) {
 		fakeRepo(t, map[string]string{OpenAPIFile: "paths:\n  /x:\n    get: { operationId: x }\n"})
 		CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { m.Handle("GET /x", http.NotFoundHandler()) }})
 	}, "x (GET /x): names no roles"},
+	"roles: the service admits another role": {func(t *testing.T) {
+		fakeRepo(t, map[string]string{OpenAPIFile: rolesDoc})
+		mux := http.NewServeMux()
+		registerRoles(mux, []roleRoute{{"GET /things", []string{"qits:admin", "qits:agent", "qits:desk"}}}, func(http.ResponseWriter, *http.Request) {})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		CheckRoles(t, RolesOptions{
+			Golden:        GoldenOptions{BaseURL: srv.URL},
+			Authorization: func(_ *testing.T, roles ...string) string { return "Bearer " + strings.Join(roles, ",") },
+		})
+	}, "listThings (GET /things) [qits:desk]: not named in the document, and answered 200, want 403"},
 }
 
 func TestFailuresSayWhatIsWrong(t *testing.T) {

@@ -1185,10 +1185,11 @@ the package from one test package; it keeps no contract logic of its own.
     One that excuses nothing is a finding.
   - `Authorization` returns the whole header, so a service that judges its own
     credentials can return `Basic ...`.
-- **Role findings are warnings.** Both checks log them and write them to
-  `.qits-reports/roles/` (`openapi.txt`, `calls.txt`), because `go test` hides
-  the log of a test that passes. `contracts.RoleFindingsFail = true` makes them
-  errors.
+- **Role findings fail the test**, of both checks. They are also in
+  `.qits-reports/roles/` (`openapi.txt`, `calls.txt`), with the notes, because
+  `go test` hides the log of a test that passes.
+  `contracts.RoleFindingsFail = false` makes them warnings, while a service is
+  brought in line.
 - **pact-go v2.9.1** and the ci-slot image both pin libpact_ffi 0.5.12.
 - **libpact_ffi.** The package links it, so its tests need it: the ci-slot
   image has it in `/usr/local/lib`. Elsewhere download
@@ -1322,8 +1323,7 @@ it cannot build (`Action.Problems`).
 - a field, argument, column, `rows`, `text` or `warn` does not exist, or has a
   type that does not fit;
 - something the operation requires is not sent;
-- an argument has no description, a command no summary, or its operation no roles
-  (also while the other role findings are only warnings);
+- an argument has no description, a command no summary, or its operation no roles;
 - an entry of `x-qits-action-groups` has an unknown field, neither summary nor
   notes, or no command of this document in it;
 - an example does not work, see below;

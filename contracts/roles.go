@@ -14,15 +14,15 @@ import (
 	"time"
 )
 
-// RoleFindingsFail is the one switch of the role checks (CheckOpenAPI's
-// declarations and CheckRoles): false logs their findings as warnings, true
-// fails the test. qits-4596 turns it on for every service; a service without
-// findings may set it earlier, in its TestMain.
-var RoleFindingsFail = false
+// RoleFindingsFail makes the findings of the role checks (CheckOpenAPI's
+// declarations and CheckRoles) fail the test. A finding is an operation that
+// does not say who may call it, or a role the service does not enforce. The
+// default holds for every service; false logs the findings as warnings.
+var RoleFindingsFail = true
 
 // RoleReportsDir is where the role checks write their findings, relative to
 // the repository root: openapi.txt and calls.txt. `go test` hides the log of
-// a test that passes, so read them there.
+// a test that passes, so the notes are read there.
 const RoleReportsDir = ".qits-reports/roles"
 
 const (
@@ -313,7 +313,7 @@ func (r *roleReport) list(what string, names []string) {
 	}
 }
 
-// finish logs the findings, or fails with them (RoleFindingsFail), and writes
+// finish fails with the findings, or logs them (RoleFindingsFail), and writes
 // them to RoleReportsDir.
 func (r *roleReport) finish(t *testing.T, file string) {
 	t.Helper()

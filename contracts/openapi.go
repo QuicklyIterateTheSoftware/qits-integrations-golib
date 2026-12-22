@@ -229,10 +229,10 @@ func securityRoles(node yaml.Node) ([]string, error) {
 // with a method ("GET /x/api/things/{id}") is an operation of the document,
 // and every operation has an operationId.
 //
-// It also reports, as a warning until RoleFindingsFail, an operation that does
-// not say who may call it, and a pattern without a method ("/git/") that the
-// document declares neither under x-qits-subtrees nor, for a single path,
-// under paths. CheckRoles then holds the named roles to the running service.
+// It also fails (RoleFindingsFail) on an operation that does not say who may
+// call it, and on a pattern without a method ("/git/") that the document
+// declares neither under x-qits-subtrees nor, for a single path, under paths.
+// CheckRoles then holds the named roles to the running service.
 //
 // An operation with x-qits-action is a command of the qits CLI. Its names,
 // columns, descriptions, roles and golden master are checked, and its command

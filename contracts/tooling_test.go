@@ -381,6 +381,11 @@ func TestAChangedAnswerFailsTheGoldenMaster(t *testing.T) {
 }
 
 const openAPIDoc = `openapi: 3.1.0
+security: [{ SecurityScheme: ["qits:admin"] }]
+x-qits-subtrees:
+  /git/:
+    get:
+      operationId: gitRead
 paths:
   /demo/api/things:
     get:

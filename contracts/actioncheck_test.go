@@ -132,7 +132,7 @@ func TestActionsHold(t *testing.T) {
 }
 
 func TestAServiceWithoutActionsNeedsNothing(t *testing.T) {
-	fakeRepo(t, map[string]string{OpenAPIFile: "paths: { /x: { get: { operationId: x } } }"})
+	fakeRepo(t, map[string]string{OpenAPIFile: "paths: { /x: { get: { operationId: x, x-qits-open: a greeting } } }"})
 	t.Setenv(UpdateEnv, "true")
 	CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { m.Handle("GET /x", http.NotFoundHandler()) }})
 	if _, err := os.Stat(ActionsLockFile); !os.IsNotExist(err) {

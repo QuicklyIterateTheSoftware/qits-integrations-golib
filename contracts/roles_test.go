@@ -72,10 +72,17 @@ func registerRoles(m Mux, routes []roleRoute, handler http.HandlerFunc) {
 	}
 }
 
+// findingsWarn has the role checks log their findings, so a test can read them.
+func findingsWarn(t *testing.T) {
+	RoleFindingsFail = false
+	t.Cleanup(func() { RoleFindingsFail = true })
+}
+
 // checkRoles runs both role checks on doc against routes and returns their
 // reports.
 func checkRoles(t *testing.T, doc string, routes []roleRoute, change func(*RolesOptions)) (openapi, calls string) {
 	t.Helper()
+	findingsWarn(t)
 	fakeRepo(t, map[string]string{OpenAPIFile: doc})
 	ok := func(http.ResponseWriter, *http.Request) {}
 	CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { registerRoles(m, routes, ok) }})
@@ -201,6 +208,7 @@ func TestRoleExceptions(t *testing.T) {
 }
 
 func TestWhatTheDocumentMustSay(t *testing.T) {
+	findingsWarn(t)
 	doc := `security: [{ bearer: [] }]
 paths:
   /a:
@@ -253,6 +261,7 @@ x-qits-subtrees:
 // A handler that answers nothing is a finding, not a hang, and a stream
 // without an end is not read.
 func TestAnOperationThatDoesNotAnswer(t *testing.T) {
+	findingsWarn(t)
 	defer func(d time.Duration) { roleCallTimeout = d }(roleCallTimeout)
 	roleCallTimeout = 200 * time.Millisecond
 	fakeRepo(t, map[string]string{OpenAPIFile: rolesDoc})

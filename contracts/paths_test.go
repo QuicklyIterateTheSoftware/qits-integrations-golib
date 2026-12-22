@@ -122,7 +122,7 @@ func TestGoldenMastersReplayQueriesAndBodies(t *testing.T) {
 }
 
 func TestOpenAPIReadsARouteWithAHost(t *testing.T) {
-	fakeRepo(t, map[string]string{OpenAPIFile: "paths:\n  /x/{id}:\n    get:\n      operationId: getX\n"})
+	fakeRepo(t, map[string]string{OpenAPIFile: "paths:\n  /x/{id}:\n    get:\n      operationId: getX\n      x-qits-open: a greeting\n"})
 	CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) {
 		m.Handle("GET example.com/x/{id}", http.NotFoundHandler())
 	}})
