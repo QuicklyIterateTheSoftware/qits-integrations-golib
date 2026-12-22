@@ -146,31 +146,9 @@ func (s goldenSource) read(name string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(s.dir, filepath.FromSlash(name)))
 }
 
-// CheckGoldenMasters keeps the provider's golden masters current. The index
-// (golden-masters/index.json) declares every recorded interaction: a provider
-// state, the request, the status, the response headers consumers read, the
-// file holding the answer and the events it published. For each one this sets
-// the state up, sends the request (with the headers the index records), and
-// checks the status, the publishes, the frozen headers and the frozen answer
-// against the committed file, which it rewrites under QITS_GOLDEN_UPDATE=true.
-// The answer is frozen as the Java recorders freeze it (ids, shas, unique
-// tokens, instants), its listFilteredTo array reduced to the entries naming a
-// param of the state; an empty answer is null. A committed answer file that
-// no interaction names fails as stale.
-//
-// With GoldenOptions.FS the masters are a module's, read-only: a Go provider
-// that takes a Java one over replays the Java recordings, of the operations it
-// serves (GoldenOptions.Operations), and never rewrites them.
-//
-// With GoldenOptions.Publishes, each request's window of published events is
-// recorded and compared with the operation's "publishes"; under the update the
-// index in Dir is written with them and "publishesRecorded": true, as the Java
-// recorders write it (writeIndexPublishes).
-//
-// The index is otherwise the declaration and is never rewritten here. A Go
-// provider that takes over a Java one starts from the Java index and files, so
-// its consumers keep reading the same golden masters.
-func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
+// readGoldenIndex reads the golden-masters index opts name, with where it was
+// read and its bytes.
+func readGoldenIndex(t *testing.T, opts GoldenOptions) (goldenIndex, goldenSource, []byte) {
 	t.Helper()
 	if opts.FS != nil && opts.Dir != "" {
 		t.Fatal("contracts: GoldenOptions.FS and GoldenOptions.Dir both name the golden masters; set one")
@@ -199,6 +177,36 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	if err := json.Unmarshal(raw, &index); err != nil {
 		t.Fatalf("contracts: the golden-masters index is not JSON: %v", err)
 	}
+	return index, src, raw
+}
+
+// CheckGoldenMasters keeps the provider's golden masters current. The index
+// (golden-masters/index.json) declares every recorded interaction: a provider
+// state, the request, the status, the response headers consumers read, the
+// file holding the answer and the events it published. For each one this sets
+// the state up, sends the request (with the headers the index records), and
+// checks the status, the publishes, the frozen headers and the frozen answer
+// against the committed file, which it rewrites under QITS_GOLDEN_UPDATE=true.
+// The answer is frozen as the Java recorders freeze it (ids, shas, unique
+// tokens, instants), its listFilteredTo array reduced to the entries naming a
+// param of the state; an empty answer is null. A committed answer file that
+// no interaction names fails as stale.
+//
+// With GoldenOptions.FS the masters are a module's, read-only: a Go provider
+// that takes a Java one over replays the Java recordings, of the operations it
+// serves (GoldenOptions.Operations), and never rewrites them.
+//
+// With GoldenOptions.Publishes, each request's window of published events is
+// recorded and compared with the operation's "publishes"; under the update the
+// index in Dir is written with them and "publishesRecorded": true, as the Java
+// recorders write it (writeIndexPublishes).
+//
+// The index is otherwise the declaration and is never rewritten here. A Go
+// provider that takes over a Java one starts from the Java index and files, so
+// its consumers keep reading the same golden masters.
+func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
+	t.Helper()
+	index, src, raw := readGoldenIndex(t, opts)
 	if (opts.Setup == nil) == (opts.State == nil) {
 		t.Fatal("contracts: GoldenOptions needs exactly one of Setup and State")
 	}
@@ -268,9 +276,9 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 
 var templateParam = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
 
-// replay replays one recorded interaction. With a window, it returns the
-// events the request published and true once they are recorded.
-func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) ([]string, bool) {
+// setUpState sets a provider state up and returns where its requests go, its
+// params and its unique tokens.
+func setUpState(t *testing.T, opts GoldenOptions, state goldenState) (string, map[string]string, []string) {
 	base := opts.BaseURL
 	var params map[string]string
 	var tokens []string
@@ -288,6 +296,11 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 			t.Fatalf("contracts: the state %q hands over an empty unique token, which would match everywhere", state.Name)
 		}
 	}
+	return base, params, tokens
+}
+
+// goldenRequest is the request op records, with the params of its state.
+func goldenRequest(t *testing.T, opts GoldenOptions, base string, params map[string]string, state goldenState, op goldenOperation) *http.Request {
 	expand := func(s string) string {
 		return templateParam.ReplaceAllStringFunc(s, func(m string) string {
 			v, ok := params[m[1:len(m)-1]]
@@ -296,16 +309,6 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 			}
 			return v
 		})
-	}
-
-	freeze := newFreezer(tokens...)
-	freeze.seed(params, state.Params)
-	frozenParams := map[string]string{}
-	for _, k := range sortedKeys(params) {
-		frozenParams[k] = freeze.param(params[k])
-	}
-	if !equalParams(withoutKeys(frozenParams, opts.VolatileParams), withoutKeys(state.Params, opts.VolatileParams)) {
-		t.Errorf("contracts: the state %q returns the params %v, frozen %v; the index records %v", state.Name, params, frozenParams, state.Params)
 	}
 
 	target := strings.TrimRight(base, "/") + expand(op.Path)
@@ -350,6 +353,24 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 	for _, name := range sortedKeys(op.Headers) {
 		req.Header.Set(name, expand(op.Headers[name]))
 	}
+	return req
+}
+
+// replay replays one recorded interaction. With a window, it returns the
+// events the request published and true once they are recorded.
+func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) ([]string, bool) {
+	base, params, tokens := setUpState(t, opts, state)
+	freeze := newFreezer(tokens...)
+	freeze.seed(params, state.Params)
+	frozenParams := map[string]string{}
+	for _, k := range sortedKeys(params) {
+		frozenParams[k] = freeze.param(params[k])
+	}
+	if !equalParams(withoutKeys(frozenParams, opts.VolatileParams), withoutKeys(state.Params, opts.VolatileParams)) {
+		t.Errorf("contracts: the state %q returns the params %v, frozen %v; the index records %v", state.Name, params, frozenParams, state.Params)
+	}
+
+	req := goldenRequest(t, opts, base, params, state, op)
 	// The window is this one request: opened after the state is set up and
 	// closed once the answer is read, as the Java recorders hold it.
 	if window != nil {

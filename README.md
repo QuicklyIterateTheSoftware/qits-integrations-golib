@@ -927,6 +927,12 @@ the package from one test package; it keeps no contract logic of its own.
    func TestOpenAPI(t *testing.T) {
    	contracts.CheckOpenAPI(t, contracts.OpenAPIOptions{Register: registerRoutes})
    }
+   func TestRoles(t *testing.T) {
+   	contracts.CheckRoles(t, contracts.RolesOptions{
+   		Golden:        contracts.GoldenOptions{BaseURL: srv.URL, Setup: setUp}, // no golden masters: BaseURL alone
+   		Authorization: func(t *testing.T, roles ...string) string { return "Bearer " + idp.Mint(t, roles...) },
+   	})
+   }
    // idpgm "qits.<QITS_DOMAIN>/qits-idp-golden-masters", eventsgm "qits.<QITS_DOMAIN>/qits-events-golden-masters"
    func ownPacts(t *testing.T) []contracts.ConsumerPact {
    	return contracts.Merge(t, // joins pacts that write one file
@@ -1112,8 +1118,62 @@ the package from one test package; it keeps no contract logic of its own.
   ```
 - **OpenAPI (`CheckOpenAPI`, `apidocs`).** Every documented operation is routed,
   every route with a method is documented, and every operation has an
-  operationId. A pattern without a method is a subtree the service serves
-  itself.
+  operationId.
+- **Who may call an operation.** Every operation of `docs/openapi.yml` says it in
+  one of three ways:
+
+  ```yaml
+  security:                       # one of these roles
+    - SecurityScheme: [qits:admin, qits:agent]
+  x-qits-open: The login page reads it.          # no sign-in; the reason
+  x-qits-any-caller: It answers the caller's own data.   # any valid token; the reason
+  ```
+
+  The scopes of every scheme count, whatever its name, and a `security` at the
+  top of the document counts for the operations without their own. Roles in a
+  description do not count. `qits:system` need not be named: `auth.Validator`
+  admits it to every API.
+
+  A route without a method (`mux.Handle("/git/", ...)`) is declared at the top
+  level of the document, under its exact pattern, with each method it serves:
+
+  ```yaml
+  x-qits-subtrees:
+    /git/:
+      get:
+        operationId: gitRead
+        security: [{ SecurityScheme: [qits:admin, qits:agent] }]
+    /foo/q/:
+      get: { operationId: probes, x-qits-open: Health and the API document. }
+  ```
+
+  A single path (`/system/targets/socket`) may stand under `paths` instead.
+  `CheckOpenAPI` reports what is not declared.
+- **Roles (`CheckRoles`).** Holds these roles to the running service. Give it an
+  environment of its own, as for the golden masters.
+  - Refusals, for every operation: no token answers `401`. A valid token
+    without its roles answers `403`, also when it holds every other role the
+    platform or the document names, so a role the document misses is found. That
+    role's call does run the handler, with the path params `x` and no body.
+  - Allowed roles: each named role alone sends the operation's recorded
+    golden-master request, and must not be refused. An operation without a
+    recording is listed as not tried.
+  - `Exceptions` states finer rules, with a reason, by operation and caller:
+
+    ```go
+    Exceptions: map[string]string{
+    	"archiveRepository qits:desk": "a desk acts only in its own project",
+    	"createRepository":            "only the client of qits-projects may call it", // every caller
+    },
+    ```
+
+    One that excuses nothing is a finding.
+  - `Authorization` returns the whole header, so a service that judges its own
+    credentials can return `Basic ...`.
+- **Role findings are warnings.** Both checks log them and write them to
+  `.qits-reports/roles/` (`openapi.txt`, `calls.txt`), because `go test` hides
+  the log of a test that passes. `contracts.RoleFindingsFail = true` makes them
+  errors.
 - **pact-go v2.9.1** and the ci-slot image both pin libpact_ffi 0.5.12.
 - **libpact_ffi.** The package links it, so its tests need it: the ci-slot
   image has it in `/usr/local/lib`. Elsewhere download
