@@ -110,6 +110,7 @@ func (o operation) gap() string {
 // subtrees' methods too.
 type openAPIDocument struct {
 	file       string
+	raw        []byte
 	operations []operation
 	subtrees   map[string]bool
 }
@@ -132,7 +133,7 @@ func readOpenAPI(t *testing.T, file string) openAPIDocument {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("contracts: %s is not YAML: %v", file, err)
 	}
-	out := openAPIDocument{file: file, subtrees: map[string]bool{}}
+	out := openAPIDocument{file: file, raw: raw, subtrees: map[string]bool{}}
 	read := func(paths map[string]map[string]yaml.Node) {
 		for _, path := range sortedKeys(paths) {
 			for _, verb := range openAPIVerbs {
@@ -196,6 +197,10 @@ func securityRoles(node yaml.Node) ([]string, error) {
 // not say who may call it, and a pattern without a method ("/git/") that the
 // document declares neither under x-qits-subtrees nor, for a single path,
 // under paths. CheckRoles then holds the named roles to the running service.
+//
+// An operation with x-qits-action is a command of the qits CLI. Its names,
+// columns, descriptions, roles and golden master are checked, and its command
+// line is held to ActionsLockFile (see the README).
 func CheckOpenAPI(t *testing.T, opts OpenAPIOptions) {
 	t.Helper()
 	doc := readOpenAPI(t, opts.File)
@@ -251,4 +256,5 @@ func CheckOpenAPI(t *testing.T, opts OpenAPIOptions) {
 		}
 	}
 	roles.finish(t, "openapi.txt")
+	checkActions(t, doc)
 }

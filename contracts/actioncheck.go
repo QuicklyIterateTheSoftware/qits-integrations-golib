@@ -1,0 +1,356 @@
+package contracts
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// ActionsLockFile records the commands of the document, their arguments and
+// what each requires, relative to the repository root. QITS_GOLDEN_UPDATE=true
+// writes it.
+const ActionsLockFile = "docs/actions.lock.json"
+
+// actionBreaks is where a document states a command it breaks on purpose, at
+// its top level: "<command>" or "<command> <option>" and the reason.
+const actionBreaks = "x-qits-action-breaks"
+
+// checkActions holds the commands of the document (x-qits-action) to the rest
+// of it, to the golden masters and to ActionsLockFile. A document without
+// commands and without a lock file has nothing to check.
+func checkActions(t *testing.T, doc openAPIDocument) {
+	t.Helper()
+	tree, err := openAPITree(doc.raw)
+	if err != nil {
+		t.Fatalf("contracts: %s is not YAML: %v", doc.file, err)
+	}
+	actions, err := ReadActions(doc.raw)
+	if err != nil {
+		t.Fatalf("contracts: %s is not YAML: %v", doc.file, err)
+	}
+	findings := actionFindings(tree, actions, doc.operations)
+	for _, f := range findings {
+		t.Errorf("contracts: %s: %s", doc.file, f)
+	}
+	if len(findings) == 0 { // the lock file never records a broken command
+		for _, f := range checkActionsLock(filepath.Join(RepositoryRoot("."), ActionsLockFile), actions, asMap(tree[actionBreaks])) {
+			t.Errorf("contracts: %s", f)
+		}
+	}
+	if len(actions) == 0 {
+		return
+	}
+	recorded := map[string]bool{}
+	index, _, _ := readGoldenIndex(t, GoldenOptions{})
+	for _, state := range index.States {
+		for _, op := range state.Operations {
+			if op.Status < 400 {
+				recorded[op.OperationID] = true
+			}
+		}
+	}
+	for _, a := range actions {
+		if !recorded[a.OperationID] {
+			t.Errorf("contracts: %s: %s: no golden master records a success of %s", doc.file, a.name(), a.OperationID)
+		}
+	}
+}
+
+func (a *Action) name() string {
+	return fmt.Sprintf("the command %q of %s %s", a.Command, a.Method, a.Path)
+}
+
+// actionFindings is what is wrong with the commands, apart from the lock file
+// and the golden masters.
+func actionFindings(tree map[string]any, actions []Action, operations []operation) []string {
+	var out []string
+	unknown := unknownActionFields(tree)
+	claimed := map[string]*Action{}
+	for i := range actions {
+		a := &actions[i]
+		if other, ok := claimed[a.Command]; ok {
+			out = append(out, fmt.Sprintf("%s is also claimed by %s %s", a.name(), other.Method, other.Path))
+		} else {
+			claimed[a.Command] = a
+		}
+	}
+	for i := range actions {
+		a := &actions[i]
+		find := func(format string, args ...any) {
+			out = append(out, a.name()+": "+fmt.Sprintf(format, args...))
+		}
+		if unknown[i] != "" {
+			find("%s", unknown[i])
+		}
+		for _, p := range a.Problems {
+			find("%s", p)
+		}
+		if strings.TrimSpace(a.Summary) == "" {
+			find("neither it nor the operation has a summary")
+		}
+		for _, key := range mapKeys(a.Args) {
+			arg := a.Args[key]
+			if arg.In != "" && arg.Fixed == nil && strings.TrimSpace(arg.Description) == "" {
+				find("%s has no description", key)
+			}
+			if arg.Completes != "" {
+				if why := cannotComplete(claimed[arg.Completes]); why != "" {
+					find("%s completes %q, %s", key, arg.Completes, why)
+				}
+			}
+		}
+		if name, ok := strings.CutPrefix(a.Stdin, "body."); ok {
+			if s, ok := a.Body.Field(name); ok && strings.TrimSpace(s.Description()) == "" {
+				find("%s has no description", a.Stdin)
+			}
+		}
+		for _, f := range a.outputFindings() {
+			find("%s", f)
+		}
+		for _, op := range operations {
+			if op.method == a.Method && op.path == a.Path {
+				if gap := op.gap(); gap != "" {
+					find("the operation %s", gap)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// unknownActionFields says, per action in ReadActions' order, which field the
+// format does not have. A client skips it; in a service's own document it is a
+// typing error.
+func unknownActionFields(tree map[string]any) []string {
+	var out []string
+	paths := asMap(tree["paths"])
+	for _, path := range mapKeys(paths) {
+		item := deref(tree, paths[path])
+		for _, verb := range actionVerbs {
+			for _, stated := range statedActions(asMap(item[verb])) {
+				why := ""
+				if raw, err := json.Marshal(stated); err == nil {
+					strict := json.NewDecoder(bytes.NewReader(raw))
+					strict.DisallowUnknownFields()
+					if err := strict.Decode(&Action{}); err != nil && strings.Contains(err.Error(), "unknown field") {
+						why = strings.TrimPrefix(err.Error(), "json: ")
+					}
+				}
+				out = append(out, why)
+			}
+		}
+	}
+	return out
+}
+
+// cannotComplete is why a command offers no values to complete, or "".
+func cannotComplete(a *Action) string {
+	switch {
+	case a == nil:
+		return "which is no command of this document"
+	case a.Method != "GET":
+		return "which is no read"
+	case len(a.Output.Columns) == 0:
+		return "which has no first column to take the values from"
+	case a.Stdin != "" || len(a.ExactlyOne) > 0:
+		return "which needs input"
+	}
+	for _, key := range mapKeys(a.Args) {
+		if a.Args[key].Required {
+			return "which requires " + key
+		}
+	}
+	return ""
+}
+
+// outputFindings holds the output's fields to the answer's schema.
+func (a *Action) outputFindings() []string {
+	o := a.Output
+	if o.Rows == "" && len(o.Columns) == 0 && o.Text == "" && len(o.Warn) == 0 {
+		return nil
+	}
+	if a.Answer.IsZero() {
+		return []string{"it has an output, and the operation's 2xx answer has no schema"}
+	}
+	var out []string
+	row, ok := a.Row()
+	if !ok {
+		out = append(out, fmt.Sprintf("output.rows %q is no list of the answer", o.Rows))
+	}
+	if o.Rows != "" && len(o.Columns) == 0 {
+		out = append(out, "output.rows needs output.columns")
+	}
+	for _, column := range o.Columns {
+		if _, found := row.Field(column); ok && !found {
+			out = append(out, fmt.Sprintf("output.columns names %q, which is no field of a row", column))
+		}
+	}
+	if o.Text != "" {
+		if s, ok := a.Answer.Field(o.Text); !ok || s.Type() != "string" {
+			out = append(out, fmt.Sprintf("output.text %q is no text field of the answer", o.Text))
+		}
+	}
+	for _, field := range mapKeys(o.Warn) {
+		if s, ok := a.Answer.Field(field); !ok || s.Type() != "boolean" {
+			out = append(out, fmt.Sprintf("output.warn names %q, which is no boolean field of the answer", field))
+		}
+		if strings.TrimSpace(o.Warn[field]) == "" {
+			out = append(out, fmt.Sprintf("output.warn has no text for %q", field))
+		}
+	}
+	return out
+}
+
+type actionsLock struct {
+	Version  int                      `json:"version"`
+	Commands map[string]lockedCommand `json:"commands"`
+}
+
+type lockedCommand struct {
+	Args       []lockedArg `json:"args,omitempty"`
+	Stdin      string      `json:"stdin,omitempty"`
+	ExactlyOne []string    `json:"exactlyOne,omitempty"`
+}
+
+// lockedArg is one argument under every name a caller may use: its options,
+// and "<n>" for position n.
+type lockedArg struct {
+	Names    []string `json:"names"`
+	Type     string   `json:"type"`
+	Required bool     `json:"required,omitempty"`
+}
+
+func lockOf(actions []Action) actionsLock {
+	lock := actionsLock{Version: 1, Commands: map[string]lockedCommand{}}
+	for i := range actions {
+		a := &actions[i]
+		command := lockedCommand{}
+		switch {
+		case a.Stdin == "body":
+			command.Stdin = "json"
+		case a.Stdin != "":
+			command.Stdin = "text"
+		}
+		for _, key := range mapKeys(a.Args) {
+			arg := a.Args[key]
+			names := arg.Options()
+			if arg.Position > 0 {
+				names = append(names, fmt.Sprintf("<%d>", arg.Position))
+			}
+			if len(names) == 0 { // a fixed value
+				continue
+			}
+			slices.Sort(names)
+			command.Args = append(command.Args, lockedArg{Names: names, Type: arg.Type, Required: arg.Required})
+			if slices.Contains(a.ExactlyOne, key) {
+				command.ExactlyOne = append(command.ExactlyOne, names[0])
+			}
+		}
+		slices.SortFunc(command.Args, func(x, y lockedArg) int { return strings.Compare(x.Names[0], y.Names[0]) })
+		slices.Sort(command.ExactlyOne)
+		lock.Commands[a.Command] = command
+	}
+	return lock
+}
+
+// checkActionsLock compares the commands with the committed lock file, which
+// is the earlier state: a break is refused also under QITS_GOLDEN_UPDATE=true,
+// so the file never loses a command, an option or an optional argument without
+// a reason in the document. No git history is needed.
+func checkActionsLock(path string, actions []Action, stated map[string]any) []string {
+	var out []string
+	for _, key := range mapKeys(stated) {
+		if reason, _ := stated[key].(string); strings.TrimSpace(reason) == "" {
+			out = append(out, fmt.Sprintf("%s: %q has no reason", actionBreaks, key))
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		if len(actions) == 0 {
+			return out
+		}
+		raw, err = []byte("{}"), nil
+	}
+	if err != nil {
+		return append(out, err.Error())
+	}
+	var before actionsLock
+	if err := json.Unmarshal(raw, &before); err != nil {
+		return append(out, fmt.Sprintf("%s cannot be read; restore the last commit's: %v", ActionsLockFile, err))
+	}
+	now := lockOf(actions)
+	for _, b := range breaksBetween(before, now) {
+		_, command := stated[b.command]
+		_, option := stated[b.command+" "+b.name]
+		if !command && !option {
+			out = append(out, fmt.Sprintf("%s breaks its callers: %s. Undo it, or state %q with a reason under %s in the document",
+				strings.TrimSpace(b.command+" "+b.name), b.why, strings.TrimSpace(b.command+" "+b.name), actionBreaks))
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	text, err := json.MarshalIndent(now, "", "  ")
+	if err != nil {
+		return []string{err.Error()}
+	}
+	if failure := checkFile(path, string(text)+"\n"); failure != "" {
+		out = append(out, failure)
+	}
+	return out
+}
+
+// actionBreak is a change that fails a call which worked before. name is the
+// option or position, or "" for the command as a whole.
+type actionBreak struct{ command, name, why string }
+
+func breaksBetween(before, now actionsLock) []actionBreak {
+	var out []actionBreak
+	for _, command := range mapKeys(before.Commands) {
+		old := before.Commands[command]
+		current, ok := now.Commands[command]
+		if !ok {
+			out = append(out, actionBreak{command, "", "the command is gone or renamed"})
+			continue
+		}
+		find := func(name, why string) { out = append(out, actionBreak{command, name, why}) }
+		named := map[string]lockedArg{}
+		for _, arg := range current.Args {
+			for _, name := range arg.Names {
+				named[name] = arg
+			}
+		}
+		wasRequired := map[string]bool{}
+		for _, arg := range old.Args {
+			for _, name := range arg.Names {
+				wasRequired[name] = arg.Required
+				found, ok := named[name]
+				switch {
+				case !ok:
+					find(name, "it is gone or renamed")
+				case (arg.Type == "boolean") != (found.Type == "boolean"):
+					find(name, "it changed between a switch and an option with a value")
+				case arg.Type == "array" && found.Type != "array":
+					find(name, "it no longer repeats")
+				}
+			}
+		}
+		for _, arg := range current.Args {
+			if arg.Required && !slices.ContainsFunc(arg.Names, func(name string) bool { return wasRequired[name] }) {
+				find(arg.Names[0], "it is newly required")
+			}
+		}
+		if old.Stdin != current.Stdin {
+			find("", fmt.Sprintf("its stdin was %q and is %q", old.Stdin, current.Stdin))
+		}
+		if fits := func(name string) bool { return slices.Contains(old.ExactlyOne, name) || wasRequired[name] }; len(current.ExactlyOne) > 0 && !slices.ContainsFunc(current.ExactlyOne, fits) {
+			find("", "it newly requires exactly one of "+strings.Join(current.ExactlyOne, ", "))
+		}
+	}
+	return out
+}

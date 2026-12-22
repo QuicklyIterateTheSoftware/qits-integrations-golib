@@ -53,6 +53,8 @@ test runs or fails (owner ruling).
   behind `container.cpu.time` (`cgroupreadcopy_test.go`, qits-3830). Telemetry
   exports no `container.memory.*`: qits-system-goservice does, with
   `container.id` (qits-4241).
+  `actions/actions.go` is copied as `contracts/actions.go`
+  (`actionscopy_test.go`, qits-4466).
 - **`pgtest.Version` follows the Java services' embedded Postgres**
   (`zonky.postgres-binaries.version` in their poms).
 - **pgtest's server is shared between processes.** A test names every role or
@@ -78,6 +80,9 @@ test runs or fails (owner ruling).
   `comments.references`, normalisation, the freeze rules, `QITS_GOLDEN_UPDATE`.
   A library call gets a kit here (`kits.go`), a probe in the library that
   runs its real request code, and an entry in `Libraries` (`guard.go`).
+- **`x-qits-action` stays small.** A field needs several commands that use it;
+  a single odd command stays hand-written in the CLI. Change the reader, the
+  check, the lock file and the README section "actions" together.
 - **`entitydocs` writes the Java formats.** `docs/database/*.md` follows
   MermaidEntityDiagramFormat (qits-platform-access-monorepo) and keeps its
   header prefix, which contract-docs and qits-maintenance look for;

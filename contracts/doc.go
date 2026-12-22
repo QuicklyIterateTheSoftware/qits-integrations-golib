@@ -21,12 +21,14 @@
 //   - CheckGoldenMasters: replays golden-masters/ against the provider, or,
 //     with GoldenOptions.FS, a golden-masters module read-only.
 //   - CheckOpenAPI: holds docs/openapi.yml to the routes, and reports each
-//     operation that does not say who may call it.
+//     operation that does not say who may call it. It also checks the
+//     operations that are commands of the qits CLI (x-qits-action) and holds
+//     them to docs/actions.lock.json.
 //   - CheckRoles: holds the roles docs/openapi.yml names to the running
 //     provider.
 //
-// Golden masters, pacts and the excluded-calls report are rewritten with
-// QITS_GOLDEN_UPDATE=true.
+// Golden masters, pacts, the excluded-calls report and the actions lock file are
+// rewritten with QITS_GOLDEN_UPDATE=true.
 //
 // One call in a provider test:
 //

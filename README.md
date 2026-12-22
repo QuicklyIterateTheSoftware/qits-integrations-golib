@@ -23,6 +23,7 @@ std-lib-first packages.
 | `pgtest` | For tests only: one embedded Postgres shared by every test process on the machine (or the server `QITS_PGTEST_DSN` names), zonky's binaries through qits-mirror, a database of its own per process and per `Database` call. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
+| `actions` | Reads `x-qits-action`, the extension of a service's OpenAPI document that makes an operation a command of the qits CLI. The CLI builds its commands from it; `contracts.CheckOpenAPI` checks it. | none (qits-4466) |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON, each with its own ETag: a repeated read answers 304. | SmallRye OpenAPI's `/q/openapi` |
 | `docker` | The docker CLI as the system runner drives it: argv builders asserted element for element against the Java driver, their belts, the container spec, a process shell-out with a mandatory deadline and a bounded capture, the GC reads and image keep rules, and the driver calls the runner makes. | qits-containers-javalib (the runner's subset) |
 
@@ -1119,6 +1120,8 @@ the package from one test package; it keeps no contract logic of its own.
 - **OpenAPI (`CheckOpenAPI`, `apidocs`).** Every documented operation is routed,
   every route with a method is documented, and every operation has an
   operationId.
+- **CLI commands (`CheckOpenAPI`).** Checks the operations with `x-qits-action`
+  and holds them to `docs/actions.lock.json`: see [actions](#actions).
 - **Who may call an operation.** Every operation of `docs/openapi.yml` says it in
   one of three ways:
 
@@ -1180,6 +1183,134 @@ the package from one test package; it keeps no contract logic of its own.
   `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of
   [pact_ffi-v0.5.12](https://github.com/pact-foundation/pact-reference/releases/tag/pact_ffi-v0.5.12)
   and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`.
+
+## actions
+
+`x-qits-action` on an operation of `docs/openapi.yml` makes the operation a
+command of the qits CLI, and so an entry of its TUI and a tool of its MCP
+server. An operation without it is in none of them. `actions.ReadActions(doc)`
+reads the commands from the document (YAML or JSON), with everything a client
+needs to build them.
+
+### The format, version 1
+
+```yaml
+x-qits-action:
+  version: 1
+  command: parts list
+  summary: List the parts of a shelf
+  notes: ["A shelf nobody knows is HTTP 404."]
+  examples: [qits parts list lab --limit 5]
+  args:
+    shelfId: { option: --shelf, position: 1, completes: shelves list }
+    limit: {}
+    bodies: { default: false }
+    repo: { fixed: parts }
+  timeout: 150s
+  output:
+    rows: items
+    columns: [id, owner.name, tags]
+    warn: { truncated: There are more parts. }
+```
+
+An operation that is several commands holds a list of these. Only `command` is
+required.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | integer | The version of the format; 1 when left out. |
+| `command` | string | The command's words without `qits`: lower-case letters, digits and hyphens. |
+| `summary` | string | One line for the help. Left out, the operation's `summary`. |
+| `notes` | list of strings | More lines for the help. |
+| `examples` | list of strings | Whole command lines. |
+| `args` | map | The parameters and body fields the command sends; see below. |
+| `stdin` | string | `body`: stdin is the JSON body, and empty stdin prints its schema. `body.<field>`: stdin is the text of that field, one trailing line break cut; empty stdin is refused. |
+| `exactlyOne` | list of keys of `args` | The caller must give exactly one of these. |
+| `confirm` | string | A question to answer before the call. `--yes` skips it. Such a command is no MCP tool. |
+| `timeout` | duration, `620s` | How long to wait for the answer, when the client's default is too short. |
+| `output.rows` | path | The list in the answer that holds the table's rows. Left out, the answer itself: a list, or one object. |
+| `output.columns` | list of paths | The table's columns, as paths in a row. Left out (and no `output.text`), the command always prints JSON. |
+| `output.text` | path | A text field of the answer, printed as it is, after the columns. |
+| `output.warn` | map of path to string | A text for stderr when that boolean field of the answer is true. |
+
+A key of `args` is a parameter's name, or `body.` and the path of a body field
+(`body.owner.name`). An argument with no fields (`limit: {}`) is the option
+`--limit`; `dryRun` is `--dry-run`. Only what `args` or `stdin` names can be
+sent, and everything the operation requires must be there.
+
+| Field of an argument | Type | Meaning |
+| --- | --- | --- |
+| `option` | string | The option's name, with `--`. Left out, it is made from the last part of the key, unless `position` is given. |
+| `position` | integer | The place among the words after the command, from 1. With `option` as well, the caller may use either. |
+| `required` | boolean | Required here, although optional in the document. |
+| `default` | text, number or boolean | Sent when the option is not given. For a default that is not the service's own. |
+| `fixed` | text, number or boolean | Always sent. The argument is no option. |
+| `negate` | boolean | The switch sends `false`. Its default name is `--no-<name>`, and then `--<name>` sends `true`. |
+| `words` | boolean | The last position takes all remaining words, joined by spaces. |
+| `completes` | string | A command of the same document that lists the values, in its first column. It needs no arguments. |
+
+What a client takes from the rest of the document, so the format does not say it:
+
+- A `GET` reads, every other method writes.
+- A boolean is a switch. A list repeats, and its value is split at commas. An
+  `enum` completes, but the client does not refuse other values.
+- The help of an option is the description of the parameter or field.
+- The media type of the body is the one the document names. An optional body is
+  sent only when one of its fields is.
+- In a table, a list of texts is joined, and a list of objects is its length. A
+  text shows its first line.
+- `-o json` prints the answer as it is.
+
+`--help`, `--version`, `--output` and `--yes` belong to the client.
+
+**A command that does not fit stays hand-written.** A field is added only when
+several commands need it. An older client skips a field it does not know, so a
+field that must not be skipped raises `version`. A client leaves out a command
+it cannot build (`Action.Problems`).
+
+### The check
+
+`contracts.CheckOpenAPI` fails when
+
+- two operations claim one command, or two arguments one option or position;
+- a field, argument, column, `rows`, `text` or `warn` does not exist, or has a
+  type that does not fit;
+- something the operation requires is not sent;
+- an argument has no description, a command no summary, or its operation no roles
+  (also while the other role findings are only warnings);
+- no golden master records a success (a status below 400) of the operation;
+- `completes` names no command of the document that lists without arguments;
+- `docs/actions.lock.json` is out of date, or a change breaks callers.
+
+A document without `x-qits-action` needs none of this.
+
+### docs/actions.lock.json
+
+It records each command with its options, their types and what is required.
+`QITS_GOLDEN_UPDATE=true` writes it; commit it with the change.
+
+The committed file is the earlier state. The check compares it with the
+document and refuses a break, also under `QITS_GOLDEN_UPDATE=true`. So it needs
+no token and no Git history. A break is: a command, option or position that is
+gone or renamed, an option that is newly required, a switch that now takes a
+value or the reverse, a list that no longer repeats, a changed `stdin`, or a new
+`exactlyOne`.
+
+State an intended break at the top level of the document, for a whole command or
+for one option, then write the file again:
+
+```yaml
+x-qits-action-breaks:
+  parts list --limit: The service answers every part now (owner, 2026-12-22).
+  parts show: Replaced by parts details.
+```
+
+Remove the statement after the release that carries it: while it stands, it
+allows the same break again. To rename a command that was never released, restore
+the file from `main` and write it again.
+
+The check cannot see a lock file that somebody deleted or edited by hand. That
+shows in the review of its diff only.
 
 ## docker
 

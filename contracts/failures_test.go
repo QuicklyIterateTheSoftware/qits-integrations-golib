@@ -351,6 +351,38 @@ var failures = map[string]failure{
 		CheckOpenAPI(t, OpenAPIOptions{Register: func(m Mux) { m.Handle("GET /x", http.NotFoundHandler()) }})
 	}, "GET /x in docs/openapi.yml has no operationId"},
 
+	"actions: a finding": {func(t *testing.T) {
+		actionsRepo(t, strings.Replace(actionsDoc, "columns: [title]", "columns: [titel]", 1), "")
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, `docs/openapi.yml: the command "books list" of GET /shop/api/shelves/{shelf}/books: output.columns names "titel"`},
+	"actions: no lock file": {func(t *testing.T) {
+		actionsRepo(t, actionsDoc, "")
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, "docs/actions.lock.json is not committed yet: run once with QITS_GOLDEN_UPDATE=true"},
+	"actions: a lock file of another version": {func(t *testing.T) {
+		actionsRepo(t, strings.Replace(actionsDoc, "args: { shelf: }", "args: { shelf: { position: 1, option: --shelf } }", 1), actionsDoc)
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, "docs/actions.lock.json is stale: run with QITS_GOLDEN_UPDATE=true"},
+	"actions: a broken lock file": {func(t *testing.T) {
+		actionsRepo(t, actionsDoc, "")
+		write(t, filepath.FromSlash(ActionsLockFile), "<<<<<<<")
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, "docs/actions.lock.json cannot be read"},
+	"actions: an unreadable lock file": {func(t *testing.T) {
+		actionsRepo(t, actionsDoc, "")
+		write(t, filepath.FromSlash(ActionsLockFile+"/x"), "")
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, "is a directory"},
+	"actions: a break without a reason": {func(t *testing.T) {
+		actionsRepo(t, actionsDoc+actionBreaks+": { books show: }\n", actionsDoc)
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, `x-qits-action-breaks: "books show" has no reason`},
+	"actions: no golden master": {func(t *testing.T) {
+		actionsRepo(t, actionsDoc, actionsDoc)
+		write(t, "golden-masters/index.json", oneOperation(`{"operationId":"listShelves","status":200},{"operationId":"listBooks","status":200},{"operationId":"addBook","status":400}`))
+		CheckOpenAPI(t, OpenAPIOptions{Register: registerActions})
+	}, `the command "books add" of POST /shop/api/shelves/{shelf}/books: no golden master records a success of addBook`},
+
 	// CheckRoles
 	"roles: no options": {func(t *testing.T) {
 		CheckRoles(t, RolesOptions{})
