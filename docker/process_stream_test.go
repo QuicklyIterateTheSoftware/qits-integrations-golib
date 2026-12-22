@@ -70,10 +70,12 @@ func TestStreamStdinTextReachesTheChildAndIsClosedAfter(t *testing.T) {
 
 // Java: ContainerProcessStreamTest.stdinLargerThanThePipeBufferDoesNotDeadlock
 func TestStreamStdinLargerThanThePipeBufferDoesNotDeadlock(t *testing.T) {
-	big := strings.Repeat("x", 1024*1024)
+	// 1 MiB in lines, since one line is capped at procMaxLine.
+	line := strings.Repeat("x", 1023)
+	big := strings.Repeat(line+"\n", 1024)
 	var got lineSink
 	result := Stream(context.Background(), "", []string{"cat"}, nil, &big, streamDeadline, got.add)
-	if result.ExitCode != 0 || strings.Join(got.get(), "") != big {
+	if result.ExitCode != 0 || strings.Join(got.get(), "\n")+"\n" != big {
 		t.Fatalf("%+v", result)
 	}
 }

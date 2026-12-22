@@ -126,7 +126,9 @@ func Run(ctx context.Context, cwd string, argv []string, env map[string]string, 
 //
 // Lines are split as Java's BufferedReader.readLine splits them (\n, \r or
 // \r\n), decoded as UTF-8 and handed over raw: no trimming, no ANSI cleaning,
-// no masking, which are the caller's. They arrive on one goroutine, in order,
+// no masking, which are the caller's. A line longer than 64 KiB is cut there,
+// marked " [line cut at 64 KiB]", and the rest of it dropped (Java had no cap).
+// They arrive on one goroutine, in order,
 // and all have been delivered when Stream returns, unless a descendant keeps
 // the pipe open past 5 s after the child exited (the rest then arrive late). A
 // read failure is delivered as "output stream ended: <reason>".
@@ -400,12 +402,24 @@ func procJoin(read <-chan struct{}) {
 	}
 }
 
-// readLines splits like Java's BufferedReader.readLine: a line ends at \n, at
-// \r, or at \r\n (one terminator), and a last line with no terminator counts.
+// procMaxLine caps one streamed line. Output without a line end (a build step
+// drawing a progress bar, or code the runner does not control) would otherwise
+// grow the process's memory without a limit. A longer line is passed on at the
+// cap, marked with procLineCut, and the rest of it is dropped until the next
+// line end. Java's BufferedReader had no such cap.
+const procMaxLine = 64 << 10
+
+// procLineCut marks a line procReadLines cut at procMaxLine.
+const procLineCut = " [line cut at 64 KiB]"
+
+// procReadLines splits like Java's BufferedReader.readLine: a line ends at \n,
+// at \r, or at \r\n (one terminator), and a last line with no terminator
+// counts. Each line goes to sink, at most procMaxLine bytes of it.
 func procReadLines(r io.Reader, sink func(string)) {
 	br := bufio.NewReaderSize(r, 8192)
-	var line []byte
+	line := make([]byte, 0, 256)
 	skipLF := false
+	dropping := false
 	for {
 		b, err := br.ReadByte()
 		if err != nil {
@@ -424,17 +438,40 @@ func procReadLines(r io.Reader, sink func(string)) {
 			}
 		}
 		switch b {
-		case '\n':
-			sink(procDecode(line))
+		case '\n', '\r':
+			if !dropping {
+				sink(procDecode(line))
+			}
 			line = line[:0]
-		case '\r':
-			sink(procDecode(line))
-			line = line[:0]
-			skipLF = true
+			dropping = false
+			skipLF = b == '\r'
 		default:
+			if dropping {
+				continue
+			}
+			if len(line) == procMaxLine {
+				sink(procDecode(procTrimPartialRune(line)) + procLineCut)
+				line = line[:0]
+				dropping = true
+				continue
+			}
 			line = append(line, b)
 		}
 	}
+}
+
+// procTrimPartialRune drops a UTF-8 sequence the cap cut in two, so a cut line
+// does not end in a replacement character that was never in the output.
+func procTrimPartialRune(b []byte) []byte {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return b[:i]
+			}
+			break
+		}
+	}
+	return b
 }
 
 // decode reads bytes as UTF-8, an invalid sequence as U+FFFD, as Java decodes.
