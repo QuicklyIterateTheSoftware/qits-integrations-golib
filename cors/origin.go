@@ -10,8 +10,9 @@ import (
 	"strings"
 )
 
-// publicHostLabel is qits-public's label: it serves the public internet at
-// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// publicHostLabel is the label of the hosts that serve the public internet:
+// public.<domain> and every name under it (qits-5005), and qits-public's
+// public.qits.<domain> (qits-3523). They may be hostile. The same line is in
 // every file that decides whether a host is the platform's (publicHostRule in
 // the root test holds them equal).
 const publicHostLabel = "public"
@@ -19,9 +20,9 @@ const publicHostLabel = "public"
 // admitsOrigin reports whether origin is a private page of the platform, one
 // that may call with the session cookie: https, no port, and a host that is
 // the platform's door (qits.domain) or one application of it
-// (<app>.qits.domain, one label). qits-public's host is never admitted, nor
-// the apex or node.domain (both resolve to the public address), a deeper
-// name, another project's host or "null". domain is QITS_DOMAIN when empty.
+// (<app>.qits.domain, one label). A public host (isPublicHost) is never
+// admitted, nor the apex or node.domain (both resolve to the public address),
+// a deeper name, another project's host or "null". domain is QITS_DOMAIN when empty.
 func admitsOrigin(origin, domain string) bool {
 	if domain == "" {
 		domain = os.Getenv("QITS_DOMAIN")
@@ -38,7 +39,7 @@ func admitsOrigin(origin, domain string) bool {
 		return false
 	}
 	host := origin[len(scheme):]
-	if strings.ContainsAny(host, ":/?#@[]\\%") {
+	if strings.ContainsAny(host, ":/?#@[]\\%") || isPublicHost(host, domain) {
 		return false
 	}
 	return privateHost(strings.ToLower(host), domain)
@@ -55,16 +56,33 @@ func privateHost(host, domain string) bool {
 	return ok && app != publicHostLabel && hostLabel(app)
 }
 
-// isPublicHost reports whether host (no port) is qits-public's,
-// public.qits.domain, or a name under it. domain is QITS_DOMAIN when empty.
+// isPublicHost reports whether host (no port) serves the public internet:
+// public.<domain> (the hosts of approved public endpoints, qits-5005),
+// public.qits.<domain> (qits-public, qits-3523), or a name under either. Such
+// a host may be hostile. domain is QITS_DOMAIN when empty. The function is the
+// same in every file that has it (publichost_test.go in the root).
+//
+// A name with a byte outside ASCII counts as public: the resolver maps it to
+// ASCII first (a fullwidth p, an ideographic full stop), so it may be one of them.
+// Write such a name in its xn-- form.
 func isPublicHost(host, domain string) bool {
 	if domain == "" {
 		domain = os.Getenv("QITS_DOMAIN")
 	}
 	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	public := publicHostLabel + ".qits." + domain
-	return domain != "" && (host == public || strings.HasSuffix(host, "."+public))
+	if domain == "" {
+		return false
+	}
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= 0x80 }) {
+		return true
+	}
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	for _, public := range []string{publicHostLabel + "." + domain, publicHostLabel + ".qits." + domain} {
+		if host == public || strings.HasSuffix(host, "."+public) {
+			return true
+		}
+	}
+	return false
 }
 
 // hostLabel: one DNS label, [a-z0-9] with inner '-'.

@@ -47,11 +47,17 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	if client.CheckRedirect == nil {
-		c := *client
-		c.CheckRedirect = keepBearerOnRedirect("", allowedHosts)
-		client = &c
+	c := *client
+	own, keep := c.CheckRedirect, keepBearerOnRedirect("", allowedHosts)
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if own != nil {
+			if err := own(req, via); err != nil {
+				return err
+			}
+		}
+		return keep(req, via)
 	}
+	client = &c
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err

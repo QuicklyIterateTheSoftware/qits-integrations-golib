@@ -13,8 +13,9 @@ import (
 	"strings"
 )
 
-// publicHostLabel is qits-public's label: it serves the public internet at
-// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// publicHostLabel is the label of the hosts that serve the public internet:
+// public.<domain> and every name under it (qits-5005), and qits-public's
+// public.qits.<domain> (qits-3523). They may be hostile. The same line is in
 // every file that decides whether a host is the platform's (publicHostRule in
 // the root test holds them equal).
 const publicHostLabel = "public"
@@ -23,8 +24,9 @@ const publicHostLabel = "public"
 //
 // Allowed are https URLs on the default port whose host is qits.<domain> or
 // <app>.qits.<domain> with one label (domain is QITS_DOMAIN when empty), and the origins
-// listed in allowedHosts. qits-public's host, public.qits.<domain>, and every
-// name under it never get the bearer, not even when listed. An allowedHosts entry is an origin,
+// listed in allowedHosts. A public host (isPublicHost: public.<domain>,
+// public.qits.<domain> and every name under them) never gets the bearer, not
+// even when listed. An allowedHosts entry is an origin,
 // "scheme://host[:port]", or a bare host, which means https on the default
 // port; it matches exactly. Everything else gets no bearer: another host, a
 // look-alike such as qits.<domain>.evil.com, plain http, another port.
@@ -37,8 +39,7 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	}
 	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	public := publicHostLabel + ".qits." + domain
-	if domain != "" && (host == public || strings.HasSuffix(host, "."+public)) {
+	if isPublicHost(u.Hostname(), domain) {
 		return false
 	}
 	origin := normaliseOrigin(u.Scheme, u.Host)
@@ -64,6 +65,35 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	// One label under qits.<domain>, not qits-public's (tenth review).
 	app, ok := strings.CutSuffix(host, "."+platform)
 	return ok && app != publicHostLabel && bearerLabel(app)
+}
+
+// isPublicHost reports whether host (no port) serves the public internet:
+// public.<domain> (the hosts of approved public endpoints, qits-5005),
+// public.qits.<domain> (qits-public, qits-3523), or a name under either. Such
+// a host may be hostile. domain is QITS_DOMAIN when empty. The function is the
+// same in every file that has it (publichost_test.go in the root).
+//
+// A name with a byte outside ASCII counts as public: the resolver maps it to
+// ASCII first (a fullwidth p, an ideographic full stop), so it may be one of them.
+// Write such a name in its xn-- form.
+func isPublicHost(host, domain string) bool {
+	if domain == "" {
+		domain = os.Getenv("QITS_DOMAIN")
+	}
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	if domain == "" {
+		return false
+	}
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= 0x80 }) {
+		return true
+	}
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	for _, public := range []string{publicHostLabel + "." + domain, publicHostLabel + ".qits." + domain} {
+		if host == public || strings.HasSuffix(host, "."+public) {
+			return true
+		}
+	}
+	return false
 }
 
 // bearerLabel: one DNS label, [a-z0-9] with inner '-'.
