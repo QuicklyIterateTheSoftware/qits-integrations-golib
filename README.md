@@ -1447,6 +1447,7 @@ apigen.RegisterThings(mux, handlers, gate, failed, wire)
 | `TextAfterBody` | A body that goes on after its JSON is an error. | Its first JSON value is taken, and the rest is left unread. |
 | `NoNewline` | An answer ends with a newline. | It ends with its JSON. |
 | `PlainHTML` | `<`, `>` and `&` are written as `\u003c`, `\u003e` and `\u0026`. | They are written as they are. |
+| `ContentLength` | A large answer goes out in chunks, without its length. | Every answer with a body states its length. |
 
 A string parameter is never an error; `call.HasName()` says whether an empty one was given.
 

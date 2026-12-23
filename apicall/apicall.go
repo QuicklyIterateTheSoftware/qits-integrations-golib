@@ -56,6 +56,10 @@ type Options struct {
 	// PlainHTML writes <, > and & as they are, not as \u003c, \u003e and
 	// \u0026.
 	PlainHTML bool
+	// ContentLength sends every answer that has a body with its Content-Length,
+	// so a caller sees when one was cut off. Without it net/http states the
+	// length of a small answer and sends a large one in chunks.
+	ContentLength bool
 }
 
 // one is the options a Register function was given.
@@ -336,6 +340,9 @@ func Handler(fail Failure, serve func(context.Context, Call) (Answer, error), op
 		}
 		if a.header.Get("Content-Type") == "" {
 			w.Header().Set("Content-Type", "application/json")
+		}
+		if o.ContentLength {
+			w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 		}
 		w.WriteHeader(a.status)
 		_, _ = w.Write(raw)
