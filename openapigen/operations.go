@@ -46,6 +46,12 @@ func (g *generator) operations() {
 			if err := only(op, "operationId", "summary", "description", "tags", "parameters", "requestBody", "responses", "security", "deprecated", "servers", "externalDocs"); err != nil {
 				g.fail(op, "the operation %s %v", id, err)
 			}
+			if mark := get(op, "x-qits-in-subtree"); mark != nil {
+				if err := g.inSubtree(method, path, mark); err != nil {
+					g.fail(op, "the operation %s %v", id, err)
+				}
+				continue
+			}
 			tag := "Default"
 			if tags := items(get(op, "tags")); len(tags) > 0 {
 				tag = tags[0].Value
@@ -74,6 +80,20 @@ func %[4]s(mux apicall.Mux, h %[1]s, gate apicall.Gate, fail apicall.Failure, op
 
 `, endpoints, strings.Join(strings.Fields(t.tag), " "), t.methods.String(), register, t.registers.String())
 	}
+}
+
+// inSubtree says why no handler of a subtree can serve the operation. One that
+// does tells it apart itself, so nothing is generated for the operation.
+func (g *generator) inSubtree(method, path string, mark *yaml.Node) error {
+	if mark.Tag != "!!str" || strings.TrimSpace(mark.Value) == "" {
+		return errors.New("needs a reason as its x-qits-in-subtree")
+	}
+	for subtree, served := range pairs(get(g.root, "x-qits-subtrees")) {
+		if strings.HasSuffix(subtree, "/") && strings.HasPrefix(path, subtree) && get(served, method) != nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("lies in no subtree of x-qits-subtrees that serves %s", strings.ToUpper(method))
 }
 
 func (g *generator) operation(t *tagged, name, id, method, path string, item, op *yaml.Node) {

@@ -37,7 +37,7 @@ type Gate func(Operation, http.Handler) http.Handler
 
 // Failure is the body of the 500 for an error that is not one of the
 // operation's answers: one the handler returned, or an answer that could not
-// be written. It logs err.
+// be written. It logs err. With nil the 500 has no body.
 type Failure func(r *http.Request, err error) any
 
 // Options are how a service reads its calls and writes its answers. It states
@@ -56,6 +56,10 @@ type Options struct {
 	// PlainHTML writes <, > and & as they are, not as \u003c, \u003e and
 	// \u0026.
 	PlainHTML bool
+	// ContentLength sends every answer that has a body with its Content-Length,
+	// so a caller sees when one was cut off. Without it net/http states the
+	// length of a small answer and sends a large one in chunks.
+	ContentLength bool
 }
 
 // one is the options a Register function was given.
@@ -322,8 +326,9 @@ func Handler(fail Failure, serve func(context.Context, Call) (Answer, error), op
 			raw, err = encode(a.body, o)
 		}
 		if err != nil {
-			a = Answer{status: http.StatusInternalServerError, hasBody: true}
-			if raw, err = encode(fail(r, err), o); err != nil {
+			body := fail(r, err)
+			a = Answer{status: http.StatusInternalServerError, hasBody: body != nil}
+			if raw, err = encode(body, o); err != nil {
 				raw = []byte(`{}`)
 			}
 		}
@@ -336,6 +341,9 @@ func Handler(fail Failure, serve func(context.Context, Call) (Answer, error), op
 		}
 		if a.header.Get("Content-Type") == "" {
 			w.Header().Set("Content-Type", "application/json")
+		}
+		if o.ContentLength {
+			w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 		}
 		w.WriteHeader(a.status)
 		_, _ = w.Write(raw)

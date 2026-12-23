@@ -200,6 +200,61 @@ func TestHowAnAnswerIsWritten(t *testing.T) {
 	}
 }
 
+// Over a real connection, as net/http adds a length of its own to small answers.
+func TestContentLength(t *testing.T) {
+	large := strings.Repeat("a", 10_000)
+	answers := map[string]Answer{
+		"/large": JSON(http.StatusOK, large),
+		"/small": JSON(http.StatusCreated, "a"),
+		"/empty": Empty(http.StatusNoContent),
+		"/none":  Empty(http.StatusNotFound),
+		"/fails": {},
+	}
+	for _, c := range []struct {
+		on     bool
+		method string
+		path   string
+		status int
+		length int64
+		body   int
+	}{
+		{true, "GET", "/large", 200, 10_003, 10_003},
+		{false, "GET", "/large", 200, -1, 10_003},
+		{true, "HEAD", "/large", 200, 10_003, 0},
+		{true, "GET", "/small", 201, 4, 4},
+		{true, "GET", "/empty", 204, 0, 0},
+		{true, "GET", "/none", 404, 0, 0},
+		{true, "GET", "/fails", 500, 10_003, 10_003},
+	} {
+		srv := httptest.NewServer(Handler(func(*http.Request, error) any { return large }, func(_ context.Context, call Call) (Answer, error) {
+			return answers[call.r.URL.Path], nil
+		}, Options{ContentLength: c.on}))
+		req, _ := http.NewRequest(c.method, srv.URL+c.path, nil)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		srv.Close()
+		if res.StatusCode != c.status || res.ContentLength != c.length || len(body) != c.body {
+			t.Errorf("%+v: %d, length %d, body of %d", c, res.StatusCode, res.ContentLength, len(body))
+		}
+		if _, stated := res.Header["Content-Length"]; c.status == http.StatusNoContent && stated {
+			t.Error("a 204 states a length")
+		}
+	}
+}
+
+func TestAFailureWithoutABody(t *testing.T) {
+	w := httptest.NewRecorder()
+	Handler(func(*http.Request, error) any { return nil }, func(context.Context, Call) (Answer, error) { return Answer{}, errors.New("x") }).
+		ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusInternalServerError || w.Body.Len() != 0 || len(w.Header()) != 0 {
+		t.Errorf("%d %q %v", w.Code, w.Body, w.Header())
+	}
+}
+
 func TestAServiceHasOneOptions(t *testing.T) {
 	defer func() {
 		if recover() == nil {

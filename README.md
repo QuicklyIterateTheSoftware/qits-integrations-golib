@@ -1455,6 +1455,10 @@ gate := apicall.Roles(validator.Middleware, map[apicall.Operation][]string{
 apigen.RegisterThings(mux, handlers, gate, failed) // failed is the body of a 500
 ```
 
+- `failed` may return nil: the 500 then has no body.
+- An operation that the handler of a subtree tells apart itself (the wire protocol of a registry) has
+  `x-qits-in-subtree: <reason>`. Nothing is generated for it. Its subtree is under `x-qits-subtrees`,
+  is registered by hand, and is an exception in `openapigen.yaml`.
 - An operation without roles panics when it is registered. `apicall.Open` is the gate of
   operations anybody may call.
 - A stored string becomes an enum by its `Parse` function. A value the document lacks is an error,
@@ -1478,6 +1482,7 @@ apigen.RegisterThings(mux, handlers, gate, failed, wire)
 | `TextAfterBody` | A body that goes on after its JSON is an error. | Its first JSON value is taken, and the rest is left unread. |
 | `NoNewline` | An answer ends with a newline. | It ends with its JSON. |
 | `PlainHTML` | `<`, `>` and `&` are written as `\u003c`, `\u003e` and `\u0026`. | They are written as they are. |
+| `ContentLength` | A large answer goes out in chunks, without its length. | Every answer with a body states its length. |
 
 A string parameter is never an error; `call.HasName()` says whether an empty one was given.
 

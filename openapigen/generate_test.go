@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/types"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -214,11 +215,25 @@ func TestGenerateRefuses(t *testing.T) {
 		{"a parameter that is an object", operation("parameters: [{ name: b, in: path, schema: { type: object } }], " + ok), "neither a string"},
 		{"callbacks", operation(b + "callbacks: {}, " + ok), "has callbacks"},
 		{"a path no mux routes", "openapi: 3.1.0\npaths: { '/a/{b}.zip': { get: { operationId: a, " + ok + " } } }", "cannot route"},
+		{"an operation of no subtree", "openapi: 3.1.0\npaths: { '/a/{b}.zip': { get: { operationId: a, x-qits-in-subtree: a protocol, " + ok + " } } }\nx-qits-subtrees: { /b/: { get: {} }, /a: { get: {} } }", "lies in no subtree"},
+		{"an operation of a subtree without its method", "openapi: 3.1.0\npaths: { '/a/{b}.zip': { get: { operationId: a, x-qits-in-subtree: a protocol, " + ok + " } } }\nx-qits-subtrees: { /a/: { put: {} } }", "serves GET"},
+		{"an operation of a subtree without a reason", "openapi: 3.1.0\npaths: { '/a/{b}.zip': { get: { operationId: a, x-qits-in-subtree: true, " + ok + " } } }\nx-qits-subtrees: { /a/: { get: {} } }", "needs a reason"},
 		{"a path that is a reference", "openapi: 3.1.0\npaths: { /a: { $ref: b.yml } }", "has $ref"},
 	} {
 		if _, _, err := generate([]byte(c.doc), "apigen"); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
+	}
+}
+
+// The handler of a subtree serves its operations: they have no code, and need no route a mux takes.
+func TestNothingIsGeneratedForAnOperationOfASubtree(t *testing.T) {
+	code, g, err := generate([]byte("openapi: 3.1.0\npaths: { '/a/{b}.zip': { get: { operationId: getZip, tags: [Zips], x-qits-in-subtree: a protocol, responses: {} } }, /b: { get: { operationId: getB, responses: { '204': {} } } } }\nx-qits-subtrees: { /a/: { get: {} } }"), "apigen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := string(code); strings.Contains(text, "Zip") || !strings.Contains(text, "GetB") || !slices.Equal(g.patterns, []string{"GET /b"}) || !slices.Equal(g.registers, []string{"RegisterDefault"}) {
+		t.Errorf("%v %v\n%s", g.patterns, g.registers, text)
 	}
 }
 

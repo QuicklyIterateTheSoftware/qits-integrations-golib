@@ -233,7 +233,7 @@ func main() {
 	// The same service, saying otherwise once.
 	mux = http.NewServeMux()
 	apigen.RegisterBigThings(mux, scripted{}, apicall.Open, func(*http.Request, error) any { return "<" },
-		apicall.Options{LooseParameters: true, TextAfterBody: true, NoNewline: true, PlainHTML: true})
+		apicall.Options{LooseParameters: true, TextAfterBody: true, NoNewline: true, PlainHTML: true, ContentLength: true})
 	call("GET", "/things/1?limit=", "")
 	call("PUT", "/things/1", "{\"state\":\"ACTIVE\",\"body\":[1, 2]} and more")
 }
