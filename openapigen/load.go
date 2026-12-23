@@ -33,7 +33,7 @@ type listed struct {
 	GoFiles, CgoFiles, Deps       []string
 	ImportMap                     map[string]string
 	Module                        *struct{ Dir string }
-	Error                         *struct{ Err string }
+	Error                         *struct{ Pos, Err string }
 }
 
 // own reports whether p is of the repository itself. A workspace (go.work) has
@@ -60,17 +60,34 @@ func load(root string, patterns ...string) (*source, error) {
 	}
 	s := &source{root: root, fset: token.NewFileSet(), packages: map[string]*listed{}}
 	dec := json.NewDecoder(bytes.NewReader(out))
+	var broken []error
+	own := 0
 	for {
 		var p listed
 		if err := dec.Decode(&p); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("openapigen: go list: %w", err)
 		}
-		if p.Error != nil && s.own(&p) {
-			return nil, fmt.Errorf("openapigen: %s does not build: %s", p.ImportPath, p.Error.Err)
+		// go list -e names what it cannot load or compile, be it the pattern,
+		// a package that is not there or one with an error in it.
+		if p.Error != nil {
+			at := p.ImportPath
+			if p.Error.Pos != "" {
+				at = p.Error.Pos
+			}
+			broken = append(broken, fmt.Errorf("openapigen: %s: %s", at, strings.TrimSpace(p.Error.Err)))
+		}
+		if s.own(&p) {
+			own++
 		}
 		s.packages[p.ImportPath] = &p
+	}
+	if len(broken) > 0 {
+		return nil, errors.Join(broken...)
+	}
+	if own == 0 && len(s.packages) > 0 && patterns[0] == "./..." {
+		return nil, fmt.Errorf("openapigen: go list shows no package of %s", root)
 	}
 	s.importer = importer.ForCompiler(s.fset, "gc", func(path string) (io.ReadCloser, error) {
 		if p := s.packages[path]; p != nil && p.Export != "" {

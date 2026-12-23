@@ -1430,19 +1430,17 @@ Run it on the fold, at the repository's root, **before anything is compiled or t
 still compiles, so no later step finds it. Do not generate in the recipe: that would hide the
 difference instead of refusing it.
 
+The recipe owns the list of the repositories that are left out, a map from repository to reason, and
+reads it before it runs anything of this module: a listed repository may name a version without
+`openapigen`. So may one without a document, which has nothing generated.
+
 ```sh
-tool=<module path>/openapigen
-go list -deps "$tool" >/dev/null 2>&1 || tool="$tool@latest"   # a repository without this module
-go run "$tool" check -left-out <file>
+# <file>: "qits-example-goservice: it is replaced by qits-other-goservice", a line each
+go run <module path>/openapigen check -left-out <file>
 ```
 
-The version is the one the service's `go.mod` names, as another may generate other code.
-`<file>` names the repositories that are left out, each with a reason. It belongs to the recipe, so
-no repository leaves itself out:
-
-```yaml
-qits-example-goservice: it is replaced by qits-other-goservice
-```
+The version is the one the service's `go.mod` names, as another may generate other code. `check`
+reads the list too, by the last part of the module path. No repository can leave itself out.
 
 Routes that are no operation (health, the served document, web sockets, proxies) stand in the
 service's `openapigen.yaml`, each with a reason. `check` refuses any other route registered by

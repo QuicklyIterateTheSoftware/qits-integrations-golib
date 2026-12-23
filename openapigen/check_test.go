@@ -131,7 +131,6 @@ func TestCheck(t *testing.T) {
 		{"routes and no document", bare(map[string]string{"main.go": imports + "func init() { http.HandleFunc(\"GET /x\", serve) }\n" + lone}), "main.go:7 registers GET /x by hand"},
 		{"routes of the library", map[string]string{"more.go": "package main\n\nimport \"" + golib + "/health\"\n\nfunc init() { (&health.Registry{}).Register(routes()) }\n"}, ""},
 		{"no routes and no document", bare(map[string]string{"main.go": "package main\n\nfunc main() {}\n"}), ""},
-		{"code that does not build", map[string]string{"more.go": "package main\n\nvar x int = \"\"\n"}, "does not build"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := check(repository(t, c.files), "")
@@ -140,6 +139,40 @@ func TestCheck(t *testing.T) {
 				t.Error(err)
 			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 				t.Errorf("%v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+// Code that cannot be read is the one thing said: what it registers is not known,
+// so neither is what is missing.
+func TestCheckSaysWhyTheCodeCannotBeRead(t *testing.T) {
+	health := map[string]string{exceptionsFile: "exceptions:\n  - { route: /x/q/, reason: health }\n"}
+	for _, c := range []struct{ name, file, content, want string }{
+		{"an import that is not there", "more.go", "package main\n\nimport _ \"example.test/service/internal/gone\"\n", "more.go:3:8: "},
+		{"a package that is not to be had", "internal/x/x.go", "package x\n\nimport _ \"example.test/other/y\"\n", "example.test/other/y"},
+		{"a type error", "more.go", "package main\n\nvar x int = \"\"\n", "more.go:3:13: cannot use"},
+		{"a type error no program reaches", "internal/x/x.go", "package x\n\nvar x int = \"\"\n", "x.go:3:13: cannot use"},
+		{"a file that is no Go", "more.go", "package main\n\nfunc {\n", "more.go:3:6: "},
+		{"two packages in one folder", "more.go", "package other\n", "found packages main (main.go) and other (more.go)"},
+		{"a workspace without the module", "go.work", "go 1.27.0\n\nuse GOLIB\n", "does not contain modules listed in go.work"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GOPROXY", "off")
+			root := repository(t, health)
+			module, err := filepath.Abs("..")
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(t, root, c.file, strings.Replace(c.content, "GOLIB", module, 1))
+			err = check(root, "")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("%v, want %q", err, c.want)
+			}
+			for _, wrong := range []string{"nothing calls", "no code registers"} {
+				if strings.Contains(err.Error(), wrong) {
+					t.Errorf("%v: it blames the service's code", err)
+				}
 			}
 		})
 	}
