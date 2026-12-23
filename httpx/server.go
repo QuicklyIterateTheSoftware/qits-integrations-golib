@@ -76,19 +76,27 @@ func Middleware(next http.Handler) http.Handler {
 		done := serverStart(ctx, r)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		inner := r.WithContext(ctx)
+		// Deferred, so a handler that panics is counted too: with
+		// http.ErrAbortHandler it cuts a broken answer.
+		returned := false
+		defer func() {
+			// A ServeMux inside sets the pattern on the request it was given.
+			route := inner.Pattern
+			if r.Pattern == "" && route != "" {
+				span.SetName(route)
+				span.SetAttributes(attribute.String("http.route", route))
+			}
+			if !returned && !rec.written {
+				rec.status = http.StatusInternalServerError // no answer went out
+			}
+			done(route, rec.status)
+			span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
+			if rec.status >= 500 {
+				span.SetStatus(codes.Error, http.StatusText(rec.status))
+			}
+		}()
 		next.ServeHTTP(rec, inner)
-
-		// A ServeMux inside sets the pattern on the request it was given.
-		route := inner.Pattern
-		if r.Pattern == "" && route != "" {
-			span.SetName(route)
-			span.SetAttributes(attribute.String("http.route", route))
-		}
-		done(route, rec.status)
-		span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
-		if rec.status >= 500 {
-			span.SetStatus(codes.Error, http.StatusText(rec.status))
-		}
+		returned = true
 	})
 }
 

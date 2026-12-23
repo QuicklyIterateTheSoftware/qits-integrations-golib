@@ -21,10 +21,34 @@ func TestServerAndClientMetrics(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{name}", func(w http.ResponseWriter, r *http.Request) {})
 	mux.HandleFunc("GET /fail", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) })
-	srv := httptest.NewServer(Middleware(mux))
+	mux.HandleFunc("GET /abort", func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
+	mux.HandleFunc("GET /cut", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	})
+	panics := make(chan any, 2)
+	handler := Middleware(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if p := recover(); p != nil {
+				panics <- p
+				panic(p)
+			}
+		}()
+		handler.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 
 	client := NewClient(nil)
+	for _, p := range []string{"/abort", "/cut"} {
+		if res, err := client.Get(srv.URL + p); err == nil {
+			res.Body.Close()
+			t.Errorf("%s was answered", p)
+		}
+		if p := <-panics; p != http.ErrAbortHandler {
+			t.Errorf("the server got %v", p)
+		}
+	}
 	for _, p := range []string{"/repos/a", "/repos/b", "/fail"} {
 		res, err := client.Get(srv.URL + p)
 		if err != nil {
@@ -77,6 +101,13 @@ func TestServerAndClientMetrics(t *testing.T) {
 		attribute.String("http.route", "GET /fail"),
 		attribute.String("error.type", "502")); n != 1 {
 		t.Errorf("server count for GET /fail = %d, want 1", n)
+	}
+	for route, status := range map[string]int{"GET /abort": 500, "GET /cut": 200} {
+		if n := count("http.server.request.duration",
+			attribute.String("http.route", route),
+			attribute.Int("http.response.status_code", status)); n != 1 {
+			t.Errorf("server count for %s = %d, want 1", route, n)
+		}
 	}
 	if n := count("http.client.request.duration",
 		attribute.String("server.address", "127.0.0.1"),
