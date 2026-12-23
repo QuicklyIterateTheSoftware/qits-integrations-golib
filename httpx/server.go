@@ -92,6 +92,38 @@ func Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// CallerGone reports whether r failed with err only because its own caller
+// went away: r's context was cancelled by the caller and err is that
+// cancellation. A door logs such a failure at debug, since nothing is broken
+// (qits-4800):
+//
+//	if httpx.CallerGone(r, err) {
+//		log.Debug(msg, "error", err)
+//	} else {
+//		log.Error(msg, "error", err)
+//	}
+//
+// It is false, so the failure stays an error, when
+//
+//   - a call beneath was cancelled or timed out while the caller waits;
+//   - the server's own deadline on r passed, or the server cancelled r with a
+//     cause (context.WithCancelCause, or a signal.NotifyContext as the
+//     BaseContext);
+//   - the failure is another one and the caller left as well;
+//   - the request body broke off or was too large. net/http reports that as a
+//     read error, not as a cancellation, and an unexpected EOF can as well be
+//     an answer from beneath. The door that reads the body answers it 400 or
+//     413.
+//
+// Over HTTP/1 net/http notices a caller who left only once the request body is
+// read to its end. http.Server.Shutdown cancels no request. Close does, by
+// closing the connections, and that looks like a caller who left.
+//
+// err must wrap its cause (%w): one that only prints "context canceled" is not
+// recognised. Pass the request as the handler got it, not one with a context
+// the service cancels itself.
+func CallerGone(r *http.Request, err error) bool { return callerGone(r.Context(), err) }
+
 // decideChain is qits-auth-core's ChainRule.decide for a checked caller.
 // Only a plain service client may state a chain: its well-formed origin is
 // inherited (else its own trace starts the chain) and so is its on-behalf-of

@@ -614,6 +614,12 @@ Content-Disposition, Link`.
   `Transport` records `http.client.request.duration` by method,
   `server.address`, `server.port`, status and `error.type`. They go to the
   global meter provider, so they export once `telemetry.Setup` has run.
+- `CallerGone(r, err)` says that `r` failed only because its own caller went
+  away; a door logs that at debug and every other failure at error (qits-4800).
+  A call beneath that was cancelled or timed out while the caller waits, a
+  deadline of the server's own and a body that broke off are not it. `err` must
+  wrap its cause (`%w`). `auth` applies the same rule to its own log lines
+  (`callergone.go`, copied in both).
 - `WithCausation(ctx, id)` sets the causation id for calls made outside a
   request, for example while handling an event.
 

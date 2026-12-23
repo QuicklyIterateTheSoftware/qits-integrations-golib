@@ -167,6 +167,21 @@ func TestQueryRow(t *testing.T) {
 	}
 }
 
+// A door asks httpx.CallerGone about a failed query, so the cancellation must
+// still be in the error (qits-4800).
+func TestACancelledQuerySaysSo(t *testing.T) {
+	pool := openTest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(200*time.Millisecond, cancel)
+	if _, err := pool.Exec(ctx, "SELECT pg_sleep(30)"); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled while it runs: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "SELECT 1"); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled before it starts: %v", err)
+	}
+}
+
 func TestTransactions(t *testing.T) {
 	pool := openTest(t)
 	schema := testSchema(t, pool)
