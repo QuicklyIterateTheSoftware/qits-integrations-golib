@@ -1424,6 +1424,10 @@ gate := apicall.Roles(validator.Middleware, map[apicall.Operation][]string{
 apigen.RegisterThings(mux, handlers, gate, failed) // failed is the body of a 500
 ```
 
+- `failed` may return nil: the 500 then has no body.
+- An operation that the handler of a subtree tells apart itself (the wire protocol of a registry) has
+  `x-qits-in-subtree: <reason>`. Nothing is generated for it. Its subtree is under `x-qits-subtrees`,
+  is registered by hand, and is an exception in `openapigen.yaml`.
 - An operation without roles panics when it is registered. `apicall.Open` is the gate of
   operations anybody may call.
 - A stored string becomes an enum by its `Parse` function. A value the document lacks is an error,

@@ -59,6 +59,11 @@
 // http.HandlerFunc, registered like the others. A path parameter that takes the
 // rest of the path has x-qits-rest: true.
 //
+// An operation that the handler of a subtree tells apart itself, as the wire
+// protocol of a registry, has x-qits-in-subtree: <reason>. Nothing is generated
+// for it, and a subtree under x-qits-subtrees must serve its method. The
+// subtree's route is registered by hand, and openapigen.yaml names it.
+//
 // What has no Go type (a union, a property set of no single type, a keyword
 // not named here) fails the generation, with its line.
 //

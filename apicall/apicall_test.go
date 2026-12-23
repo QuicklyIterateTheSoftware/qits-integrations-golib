@@ -246,6 +246,15 @@ func TestContentLength(t *testing.T) {
 	}
 }
 
+func TestAFailureWithoutABody(t *testing.T) {
+	w := httptest.NewRecorder()
+	Handler(func(*http.Request, error) any { return nil }, func(context.Context, Call) (Answer, error) { return Answer{}, errors.New("x") }).
+		ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusInternalServerError || w.Body.Len() != 0 || len(w.Header()) != 0 {
+		t.Errorf("%d %q %v", w.Code, w.Body, w.Header())
+	}
+}
+
 func TestAServiceHasOneOptions(t *testing.T) {
 	defer func() {
 		if recover() == nil {
