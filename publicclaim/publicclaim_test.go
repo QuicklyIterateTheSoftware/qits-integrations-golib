@@ -85,6 +85,7 @@ type fakePublic struct {
 	addr     string
 	ln       net.Listener
 	front    *httptest.Server
+	alpn     string
 	grant    string // the one prefix it grants
 	refuse   atomic.Bool
 	draining atomic.Bool
@@ -105,13 +106,20 @@ type fakeSession struct {
 
 func newFakePublic(t *testing.T, p *pki, host string, port string) *fakePublic {
 	t.Helper()
+	return newFakeAt(t, p, host, port, ALPN, publicName)
+}
+
+// newFakeAt is a fakePublic with the protocol name alpn and a certificate for
+// name.
+func newFakeAt(t *testing.T, p *pki, host, port, alpn, name string) *fakePublic {
+	t.Helper()
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		t.Fatalf("cannot listen on %s:%s: %v", host, port, err)
 	}
-	f := &fakePublic{t: t, addr: ln.Addr().String(), ln: ln, grant: "/svc/api/public"}
-	srvCert := p.leaf(t, []string{publicName}, "")
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{ALPN},
+	f := &fakePublic{t: t, addr: ln.Addr().String(), ln: ln, alpn: alpn, grant: "/svc/api/public"}
+	srvCert := p.leaf(t, []string{name}, "")
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},
 		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.pool, Certificates: []tls.Certificate{srvCert}}
 	go func() {
 		for {
@@ -167,7 +175,7 @@ func (f *fakePublic) goaway() {
 }
 
 func (f *fakePublic) handle(tc *tls.Conn) {
-	if err := tc.Handshake(); err != nil || tc.ConnectionState().NegotiatedProtocol != ALPN {
+	if err := tc.Handshake(); err != nil || tc.ConnectionState().NegotiatedProtocol != f.alpn {
 		_ = tc.Close()
 		return
 	}

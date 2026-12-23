@@ -33,6 +33,10 @@
 // a reserved prefix, a certificate that names no application, or a task that
 // is stopping) closes the session; it is dialled again with backoff, so a
 // claim the next deploy declares is taken without a restart.
+//
+// ServeIngress does the same at the public ingress, on the public host of the
+// service's project (ingress.go). Both can run in one process. What is said
+// here of qits-public holds for the public ingress too.
 package publicclaim
 
 import (
@@ -173,6 +177,7 @@ func Serve(ctx context.Context, opts Options) error {
 }
 
 type claimer struct {
+	to       target
 	opts     Options
 	instance string
 	addr     string
@@ -203,7 +208,7 @@ func (c *claimer) track(ys *yamux.Session) func() {
 	}
 	c.mu.Unlock()
 	for _, old := range closing {
-		c.log.Warn("more than two sessions with qits-public; the oldest is closed", "maxSessions", MaxSessions)
+		c.log.Warn("more than two sessions with "+c.to.name+"; the oldest is closed", "maxSessions", MaxSessions)
 		_ = old.Close()
 	}
 	return func() {
@@ -218,7 +223,9 @@ func (c *claimer) track(ys *yamux.Session) func() {
 	}
 }
 
-func newClaimer(opts Options) (*claimer, error) {
+func newClaimer(opts Options) (*claimer, error) { return newClaimerAt(qitsPublic, opts) }
+
+func newClaimerAt(to target, opts Options) (*claimer, error) {
 	for _, n := range opts.PlatformCookies {
 		if !cookieName(n) {
 			return nil, fmt.Errorf("publicclaim: PlatformCookies may not name %q: a cookie name is [A-Za-z0-9_-]{1,%d}", n, maxCookieName)
@@ -268,10 +275,11 @@ func newClaimer(opts Options) (*claimer, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), "qitsPublic", opts.Address)
+	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), to.key, opts.Address)
 	instance, _ := os.Hostname()
-	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra,
-		gate: newGate(opts.MaxStreams, log)}, nil
+	g := newGate(opts.MaxStreams, log)
+	g.peer = to.name
+	return &claimer{to: to, opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -320,18 +328,18 @@ func (c *claimer) run(ctx context.Context) {
 			failing = false
 		}
 		if o.goaway {
-			c.log.Info("the qits-public task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
+			c.log.Info("the "+c.to.name+" task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
 		}
 		switch {
 		case o.claimed && o.err != nil:
 			// A claimed session that dropped: say why, at most once a second.
 			if time.Since(lastDrop) >= time.Second {
 				lastDrop = time.Now()
-				c.log.Warn("the session with qits-public ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
+				c.log.Warn("the session with "+c.to.name+" ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
 			}
 		case o.err != nil && !failing:
 			failing = true
-			c.log.Warn("no claim on qits-public; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
+			c.log.Warn("no claim on "+c.to.name+"; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
 		}
 		select {
 		case <-ctx.Done():
@@ -357,10 +365,18 @@ type Message struct {
 }
 
 // RefusedError is a refused claim.
-type RefusedError struct{ Reason, Prefix string }
+type RefusedError struct {
+	Reason, Prefix string
+	// Server refused it; "" means qits-public.
+	Server string
+}
 
 func (e *RefusedError) Error() string {
-	return fmt.Sprintf("publicclaim: qits-public refused the claim of %s: %s", e.Prefix, e.Reason)
+	name := e.Server
+	if name == "" {
+		name = qitsPublic.name
+	}
+	return fmt.Sprintf("publicclaim: %s refused the claim of %s: %s", name, e.Prefix, e.Reason)
 }
 
 type control struct {
@@ -391,7 +407,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			ServerName:           c.opts.ServerName,
 			RootCAs:              c.opts.Roots,
 			GetClientCertificate: c.opts.Workload.GetClientCertificate,
-			NextProtos:           []string{ALPN},
+			NextProtos:           []string{c.to.alpn},
 		},
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -401,9 +417,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		return false, fmt.Errorf("publicclaim: dial: %w", err)
 	}
 	conn := raw.(*tls.Conn)
-	if p := conn.ConnectionState().NegotiatedProtocol; p != ALPN {
+	if p := conn.ConnectionState().NegotiatedProtocol; p != c.to.alpn {
 		_ = conn.Close()
-		return false, fmt.Errorf("publicclaim: qits-public does not speak %s", ALPN)
+		return false, fmt.Errorf("publicclaim: %s does not speak %s", c.to.name, c.to.alpn)
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
@@ -491,16 +507,16 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			switch m.Op {
 			case "claimed":
 				claimed = true
-				log.Info("claimed public prefixes", "qitsPublicTask", cut(m.Task))
+				log.Info("claimed public prefixes", c.to.key+"Task", cut(m.Task))
 			case "refused":
 				stop()
-				return false, &RefusedError{Reason: m.Reason, Prefix: m.Prefix}
+				return false, &RefusedError{Reason: m.Reason, Prefix: m.Prefix, Server: c.to.name}
 			}
 		}
 	}
 
 	movedOn := false
-	revoked := &revokedLog{}
+	revoked := &revokedLog{from: c.to.name}
 	for {
 		select {
 		case <-ctx.Done():
@@ -511,7 +527,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 				stop()
 				why := lc.Err()
 				if why == nil {
-					why = errors.New("the connection to qits-public closed")
+					why = errors.New("the connection to " + c.to.name + " closed")
 				}
 				return true, fmt.Errorf("publicclaim: the session ended: %w (streams refused over the cap: %d)",
 					why, lc.Refused())
@@ -637,6 +653,7 @@ func (l *listener) Addr() net.Addr { return l.sess.Addr() }
 // revokedLog logs revoked prefixes at most once a second, at most 10 of
 // them, each cut to 200 bytes: qits-public writes these lines, not us.
 type revokedLog struct {
+	from       string
 	last       time.Time
 	suppressed int
 }
@@ -658,7 +675,7 @@ func (r *revokedLog) log(log *slog.Logger, prefixes []string) {
 		}
 		shown = append(shown, p)
 	}
-	log.Warn("qits-public revoked public prefixes", "revoked", strings.Join(shown, ","), "suppressedSinceLast", r.suppressed)
+	log.Warn(r.from+" revoked public prefixes", "revoked", strings.Join(shown, ","), "suppressedSinceLast", r.suppressed)
 	r.last = now
 	r.suppressed = 0
 }

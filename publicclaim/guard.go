@@ -389,6 +389,7 @@ func headerHasToken(h http.Header, name, token string) bool {
 // client get everyone's streams refused; qits-public limits each address.
 // Refusals are logged as WARN at most once a second, with counts.
 type gate struct {
+	peer  string // who opens the streams, for the log
 	max   int
 	slots chan struct{}
 	log   *slog.Logger
@@ -399,7 +400,7 @@ type gate struct {
 }
 
 func newGate(max int, log *slog.Logger) *gate {
-	return &gate{max: max, slots: make(chan struct{}, max), log: log}
+	return &gate{peer: qitsPublic.name, max: max, slots: make(chan struct{}, max), log: log}
 }
 
 // admit takes a slot for a new stream, or refuses it at once.
@@ -413,7 +414,7 @@ func (g *gate) admit() bool {
 	defer g.mu.Unlock()
 	g.refused++
 	if now := time.Now(); now.Sub(g.lastWarn) >= time.Second {
-		g.log.Warn("refused streams from qits-public over the cap",
+		g.log.Warn("refused streams from "+g.peer+" over the cap",
 			"refused", g.refused, "active", len(g.slots), "maxStreams", g.max)
 		g.refused = 0
 		g.lastWarn = now

@@ -8,7 +8,7 @@ std-lib-first packages.
 | --- | --- | --- |
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
-| `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. | none (yamux over mTLS on the public port) |
+| `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. `ServeIngress` does the same at the public ingress, on the public host of the service's project. | none (yamux over mTLS on the public port) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: the platform's private pages with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
@@ -75,6 +75,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` (again), `QITS_RESOURCE_CERTIFICATE_SERIAL` | `tlscert.New` (the certificate the deployer handed over) | none: a placeholder until the first fetch |
 | `QITS_DOMAIN` (again) | `tlscert.DefaultURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/public-certificate`; neither set is an error |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
+| `QITS_PUBLIC_ENDPOINT_HOST`, `QITS_PUBLIC_ENDPOINT_PORT` | `publicclaim.ServeIngress` (set by the deployer for a service with an https endpoint) | none: no registration at the public ingress |
 | `QITS_TOGGLES_URL` | `toggles.New` (an origin, no path) | `https://toggles.qits.$QITS_DOMAIN`; neither set is an error |
 
 ## A service, start to finish
@@ -393,6 +394,36 @@ the service, and qits-public shares no network with it.
   (1 s), lets running requests finish (`DrainTimeout`, 20 s), and only then
   closes; `Serve` returns after that. Give the task a stop grace period longer
   than both.
+
+### The public ingress
+
+`publicclaim.ServeIngress` registers at the public ingress (public-ingress-goservice, qits-4985),
+which serves `https://<project>.public.<domain>:8443`. Until qits-public is removed a service runs
+both, one goroutine each:
+
+```go
+go func() { errs <- publicclaim.Serve(ctx, publicclaim.Options{Prefixes: old, Handler: h, Workload: workload}) }()
+go func() { errs <- publicclaim.ServeIngress(ctx, publicclaim.Options{Prefixes: new, Handler: h, Workload: workload}) }()
+```
+
+- `Prefixes` are the `https` paths of the repository's `.config/qits/endpoints.yml`. A claim is all
+  or nothing, and a path counts only once a person has approved it.
+- Host and port come from the deployer: `QITS_PUBLIC_ENDPOINT_HOST` and `QITS_PUBLIC_ENDPOINT_PORT`.
+  Without both, `ServeIngress` logs one line and returns nil. With only one it returns an error.
+- `Handler` sees `<host>:<port>` as `Host` and `X-Forwarded-Host`. Build a redirect to the own host
+  from one of them: the ingress drops one that does not name the port.
+- The protocol name is `public-ingress/1`. All else is as described here for qits-public.
+- The two share nothing but what you pass in. Each has its own sessions, backoff, drain and stream
+  cap, so a service with both can hold twice `MaxStreams`. Set it lower if memory is tight.
+- No bearer goes to either host. `trust.Workload` sends its bearer only to qits-certificates.
+
+**End-to-end test.** `e2e_test.go` runs this client against the real servers, built from checkouts.
+It has the build tag `e2e`, because this repository alone cannot build them, so CI does not run it:
+
+    QITS_E2E_INGRESS=<public-ingress-goservice> QITS_E2E_PUBLIC=<qits-public-service> \
+      go test -tags e2e -run E2E ./publicclaim
+
+It replaces only the check of the servers' egress lock, which needs a container.
 
 ### What reaches `Handler`
 
