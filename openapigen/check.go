@@ -86,7 +86,8 @@ func compare(root string) (*generator, error) {
 
 // check is diff, and refuses an HTTP API beside the generated code. It needs
 // no setup: a repository without a go.mod has nothing to check. leftOut is a
-// file that names the repositories not to check, "" for none.
+// file that names the repositories not to check, "" for none. Technical ids in
+// answers it reports, see ids.go.
 func check(root, leftOut string) error {
 	exists := func(name string) bool { _, err := os.Stat(filepath.Join(root, name)); return err == nil }
 	if !exists("go.mod") {
@@ -98,10 +99,11 @@ func check(root, leftOut string) error {
 			return err
 		}
 	}
-	exceptions, err := readExceptions(root)
+	listed, err := readExceptions(root)
 	if err != nil {
 		return err
 	}
+	exceptions := listed.Routes
 	g := &generator{}
 	if exists(document) {
 		// The rest says nothing about code that is not the document's.
@@ -115,6 +117,7 @@ func check(root, leftOut string) error {
 		return err
 	}
 	var found []error
+	found = append(found, ids(root, technicalIDsFail, os.Stderr))
 	refuse := func(msg string, args ...any) { found = append(found, fmt.Errorf("openapigen: "+msg, args...)) }
 	for _, f := range files {
 		if filepath.Base(f) != filepath.Base(generatedFile) || !exists(document) {
@@ -197,26 +200,34 @@ func isLeftOut(root, list string) (bool, error) {
 	return true, nil
 }
 
-func readExceptions(root string) ([]exception, error) {
+// exceptions is the file openapigen.yaml.
+type exceptions struct {
+	Routes       []exception   `yaml:"exceptions"`
+	TechnicalIDs []idException `yaml:"technicalIds"`
+}
+
+func readExceptions(root string) (c exceptions, err error) {
 	raw, err := os.ReadFile(filepath.Join(root, exceptionsFile))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return c, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("openapigen: %w", err)
-	}
-	var c struct {
-		Exceptions []exception `yaml:"exceptions"`
+		return c, fmt.Errorf("openapigen: %w", err)
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("openapigen: %s: %w", exceptionsFile, err)
+		return c, fmt.Errorf("openapigen: %s: %w", exceptionsFile, err)
 	}
-	for _, e := range c.Exceptions {
+	for _, e := range c.Routes {
 		if (e.Route == "") == (e.File == "") || strings.TrimSpace(e.Reason) == "" {
-			return nil, fmt.Errorf("openapigen: %s: an exception needs a route or a file, and a reason: %q", exceptionsFile, e.Route+e.File)
+			return c, fmt.Errorf("openapigen: %s: an exception needs a route or a file, and a reason: %q", exceptionsFile, e.Route+e.File)
 		}
 	}
-	return c.Exceptions, nil
+	for _, e := range c.TechnicalIDs {
+		if e.Field == "" || strings.TrimSpace(e.Reason) == "" {
+			return c, fmt.Errorf("openapigen: %s: a technical id needs its field and a reason: %q", exceptionsFile, e.Field)
+		}
+	}
+	return c, nil
 }
