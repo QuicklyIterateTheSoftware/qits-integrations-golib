@@ -5,7 +5,7 @@ import (
 	"os"
 )
 
-const usage = "usage: openapigen generate | diff | check [-left-out <file>]"
+const usage = "usage: openapigen generate | diff | check [-left-out <file>] | ids"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -22,6 +22,8 @@ func run(args []string) error {
 		return diff(".")
 	case len(args) == 1 && args[0] == "check":
 		return check(".", "")
+	case len(args) == 1 && args[0] == "ids":
+		return ids(".", technicalIDsFail, os.Stdout)
 	case len(args) == 3 && args[0] == "check" && args[1] == "-left-out":
 		return check(".", args[2])
 	}

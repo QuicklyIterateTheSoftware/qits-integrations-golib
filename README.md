@@ -1530,6 +1530,30 @@ hand, by type and not by name. What it does not see:
 - a route that a library registers;
 - files of another build tag or system, and nested modules.
 
+### Technical ids in answers
+
+An answer names a project, repository, work item, idea, release request, target, application or
+environment by its readable id, not by its UUID (qits-4866). `check` reports the fields that do
+otherwise. It does not fail for them yet: `technicalIDsFail` in `openapigen/ids.go` is the switch.
+
+```sh
+go run <module path>/openapigen ids   # the report alone, also in a repository that is left out
+```
+
+A field that keeps its technical id is named in the service's `openapigen.yaml`, as the report names
+it. An entry without a reason fails already now, and so does one that is no finding any more:
+
+```yaml
+technicalIds:
+  - field: Lease.targetId
+    reason: other services store it, and a target's name can be used again
+```
+
+The check decides by the document: the field's name, format and description, and what lies beside it.
+`openapigen/doc.go` has the rules, and what it cannot see. A field that is reported wrongly gets a
+description that opens with what it is ("The work item's qualified id"). One it cannot see gets one
+that says UUID.
+
 ## docker
 
 The Go port of the docker driver in qits-containers-javalib, for the system

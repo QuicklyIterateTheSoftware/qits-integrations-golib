@@ -98,4 +98,49 @@
 //
 // It does not see a handler that tells paths apart itself, a route a library
 // registers, or a file another build tag or system needs.
+//
+// # Technical ids
+//
+// An answer names a project, repository, work item, idea, release request,
+// target, application or environment by its readable id, not by its UUID
+// (qits-4866). "check" reports each field that does otherwise, and does not fail
+// for it yet: technicalIDsFail in ids.go is the switch. "ids" does this part
+// alone, of any repository with a docs/openapi.yml, also one that is left out.
+//
+// It reads the fields of the JSON bodies of the 2xx answers whose value is a
+// string or a list of strings, no enum. One is a finding when, the first that
+// fits deciding:
+//
+//   - never, if its description says in its first clause that it is a qualified
+//     id, a logical id or a slug, and nowhere UUID, or its name ends with
+//     QualifiedId;
+//   - it is id, and qualifiedId is beside it, or its schema is named after one of
+//     the things and words of form only (TargetCapacityEntry, not
+//     TargetAuditRow);
+//   - it is releaseRequestId, or another ...requestId with request,
+//     requestQualifiedId or qualifiedId beside it: other requests have ids too;
+//   - <its name>QualifiedId is beside it, without its Id: supersededBy, subjectId;
+//   - it ends with Id or Ids after one of the things: pinTargetId, repoId,
+//     catalogId (a repository's), workId, itemId, entityId, epicId, ticketId;
+//   - it is relatedTo;
+//   - it ends with one of the things, and its format is uuid or its description
+//     says UUID in its first clause: project.
+//
+// An event, run, step, lease, session, comment, attachment, deployment, agent,
+// user or peer has no readable id, so its id is no finding. Parameters, request
+// bodies, other statuses and event streams are not read.
+//
+// It cannot see a UUID in a field whose name, format and description do not
+// tell (project, principal, deleted), inside a longer text (a path, a label), as
+// a key or value of a free map, or in JSON handed on (x-qits-raw). Describe such
+// a field as a UUID, or a field reported wrongly as what it is.
+//
+// A field that keeps its technical id is named in openapigen.yaml, as the report
+// names it, with its reason:
+//
+//	technicalIds:
+//	  - field: Lease.targetId
+//	    reason: other services store it, and a target's name can be used again
+//
+// One without a reason fails, and so does one that is no finding any more.
 package main
