@@ -2,6 +2,8 @@ package httpx
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -21,6 +23,10 @@ type TokenSource interface {
 // invalidator is the optional half of a TokenSource that can drop a refused token.
 type invalidator interface{ Invalidate() }
 
+// errPublicHost: the request has an Authorization of the caller's own and goes
+// to a host that serves the public internet (isPublicHost).
+var errPublicHost = errors.New("a public host gets no Authorization")
+
 // Transport is an http.RoundTripper that sends the platform headers and,
 // with Tokens set, the service's own bearer. It never overwrites a header the
 // request already has.
@@ -30,6 +36,10 @@ type invalidator interface{ Invalidate() }
 // AllowedHosts. A request to any other URL goes out without it, and so does
 // a request that follows a redirect to another host. Do not add outside
 // hosts to AllowedHosts; call outside URLs with a plain http.Client.
+//
+// A request to a public host (isPublicHost) that has an Authorization of the
+// caller's own fails and is not sent (qits-5079): the caller may have put a
+// platform token there. Without one it goes out as any other request.
 type Transport struct {
 	// Base does the actual request; http.DefaultTransport when nil.
 	Base http.RoundTripper
@@ -49,7 +59,8 @@ type Transport struct {
 // NewClient returns an http.Client whose every request carries the platform
 // headers, and the bearer from tokens where BearerAllowed admits the
 // destination. tokens may be nil. A redirect to another host never carries
-// an Authorization header, not even one the caller set.
+// an Authorization header, not even one the caller set, and a request with one
+// to a public host fails (see Transport).
 func NewClient(tokens TokenSource) *http.Client {
 	t := &Transport{Tokens: tokens}
 	return &http.Client{Transport: t, Timeout: 30 * time.Second, CheckRedirect: keepBearerOnRedirect(t.Domain, t.AllowedHosts)}
@@ -136,9 +147,20 @@ func outgoingOrigin(ctx context.Context, in Incoming) string {
 
 // authorize sets the bearer unless the request has its own Authorization or
 // goes where the bearer is not allowed. On a redirect that changed the host
-// it sends none, and removes one the caller set. It reports whether it set one.
+// it sends none, and removes one the caller set. A public host never gets one:
+// a request that has its own fails, a redirect is followed without it. It
+// reports whether it set one.
 func (t *Transport) authorize(ctx context.Context, req *http.Request) (bool, error) {
 	if crossHostRedirect(req) {
+		req.Header.Del("Authorization")
+		return false, nil
+	}
+	if req.Header.Get("Authorization") != "" && isPublicHost(req.URL.Hostname(), t.Domain) {
+		if req.Response == nil {
+			return false, fmt.Errorf("httpx: %w: the request to %s is not sent", errPublicHost, req.URL.Host)
+		}
+		// Go copies the caller's header again on a later hop to a name below
+		// the first host.
 		req.Header.Del("Authorization")
 		return false, nil
 	}

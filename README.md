@@ -639,9 +639,10 @@ Content-Disposition, Link`.
   endpoints, qits-5005), `public.qits.$QITS_DOMAIN` (qits-public) and every name
   under them, in any case, with a trailing dot, on any port. A host name with a
   letter outside ASCII counts as public; write it in its `xn--` form. Without
-  `QITS_DOMAIN` no host is known to be public. An `Authorization` header the
-  caller sets itself is the caller's to answer for: `Transport` removes it only
-  after a redirect to another host. Look-alikes (`qits.<domain>.evil.com`,
+  `QITS_DOMAIN` no host is known to be public. A request to a
+  public host with an `Authorization` the caller set itself fails and is not sent
+  (qits-5079), whether the client has a token source or not; without one it goes
+  out. A `Cookie` is the caller's to answer for: `httpx` never sets or judges one. Look-alikes (`qits.<domain>.evil.com`,
   `evilqits.<domain>`), plain http and other ports get none, and no token is
   fetched for them. A redirect to another host carries no Authorization header,
   not even one the caller set. Do not use this client for outside URLs except
