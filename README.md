@@ -24,6 +24,8 @@ std-lib-first packages.
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
 | `entitydocs` | For tests only: the entity docs of `@contracts/<application>`, `docs/database/<unit>.md` (Mermaid ER diagrams) and `docs/entities.json` (the entity exposure map), generated from the service's migrations and sqlc models. | `qits database diagram`, qits-arch-rules' EntityExposureTest |
 | `actions` | Reads `x-qits-action`, the extension of a service's OpenAPI document that makes an operation a command of the qits CLI. The CLI builds its commands from it; `contracts.CheckOpenAPI` checks it. | none (qits-4466) |
+| `openapigen` | A command, not a library: makes a service's HTTP API from `docs/openapi.yml`, so that a service that differs from its document does not compile. See [openapigen](#openapigen). | none (qits-4859) |
+| `apicall` | What the code `openapigen` generates runs on: parameters, body, answer, registration. | none (qits-4859) |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON, each with its own ETag: a repeated read answers 304. | SmallRye OpenAPI's `/q/openapi` |
 | `docker` | The docker CLI as the system runner drives it: argv builders asserted element for element against the Java driver, their belts, the container spec, a process shell-out with a mandatory deadline and a bounded capture, the GC reads and image keep rules, and the driver calls the runner makes. | qits-containers-javalib (the runner's subset) |
 
@@ -1390,6 +1392,65 @@ the file from `main` and write it again.
 
 The check cannot see a lock file that somebody deleted or edited by hand. That
 shows in the review of its diff only.
+
+## openapigen
+
+`docs/openapi.yml` is the source of a Go service's API. `openapigen` generates `internal/apigen`
+from it: the types, an opaque type per string enum, and per tag an interface and the function that
+registers its operations. An undocumented status, enum value, field or parameter does not compile,
+nor does a missing operation. `openapigen/doc.go` says what a schema and an operation become.
+
+At the service's root, `<module path>` being this module's:
+
+```sh
+go run <module path>/openapigen generate   # after editing the document; commit the result
+go run <module path>/openapigen check      # what the release gate runs
+```
+
+A service registers what is generated, and keeps its roles beside it:
+
+```go
+gate := apicall.Roles(validator.Middleware, map[apicall.Operation][]string{
+	apigen.OpListThings: {auth.RoleAdmin, auth.RoleAgent},
+})
+apigen.RegisterThings(mux, handlers, gate, failed) // failed is the body of a 500
+```
+
+- An operation without roles panics when it is registered. `apicall.Open` is the gate of
+  operations anybody may call.
+- A stored string becomes an enum by its `Parse` function. A value the document lacks is an error,
+  so it goes into the document before anything stores it.
+- `answer.With(name, value)` sets a header. Headers are not held to the document.
+- What a gate or a middleware answers itself (401, 403) is not held to it either.
+
+### In the release recipe
+
+`check` includes `diff` and needs no setup in the repository: it passes where there is no `go.mod`.
+Run it on the fold, at the repository's root, **before anything is compiled or tested**. Stale code
+still compiles, so no later step finds it. Do not generate in the recipe: that would hide the
+difference instead of refusing it.
+
+```sh
+tool=<module path>/openapigen
+go list -deps "$tool" >/dev/null 2>&1 || tool="$tool@latest"   # a repository without this module
+go run "$tool" check -left-out <file>
+```
+
+The version is the one the service's `go.mod` names, as another may generate other code.
+`<file>` names the repositories that are left out, each with a reason. It belongs to the recipe, so
+no repository leaves itself out:
+
+```yaml
+qits-example-goservice: it is replaced by qits-other-goservice
+```
+
+Routes that are no operation (health, the served document, web sockets, proxies) stand in the
+service's `openapigen.yaml`, each with a reason. `check` refuses any other route registered by
+hand, by type and not by name. What it does not see:
+
+- a handler that tells paths apart itself behind one route, or without a mux;
+- a route that a library registers;
+- files of another build tag or system, and nested modules.
 
 ## docker
 
