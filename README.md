@@ -1438,7 +1438,7 @@ shows in the review of its diff only.
 `docs/openapi.yml` is the source of a Go service's API. `openapigen` generates `internal/apigen`
 from it: the types, an opaque type per string enum, and per tag an interface and the function that
 registers its operations. An undocumented status, enum value, field or parameter does not compile,
-nor does a missing operation. `openapigen/doc.go` says what a schema and an operation become.
+nor does a missing operation. A required field that is left out compiles, and `check` refuses it. `openapigen/doc.go` says what a schema and an operation become.
 
 At the service's root, `<module path>` being this module's:
 
@@ -1529,6 +1529,21 @@ hand, by type and not by name. What it does not see:
 - a handler that tells paths apart itself behind one route, or without a mux;
 - a route that a library registers;
 - files of another build tag or system, and nested modules.
+
+A property added to the document does not break a struct literal: Go leaves the new field out, and
+the answer has it as null, `false` or `""`. So `check` refuses a literal of a generated struct, in
+any code that a program of the repository imports, that does not name every required property, one
+that may be null included. Write a deliberate zero value out: `Declined: nil`. An empty literal
+returned beside an error passes, as it is no answer. What it does not see:
+
+- `var x apigen.Thing` or `new(apigen.Thing)` whose fields are assigned one by one, and a struct
+  that is decoded;
+- an optional property that is left out, as it may be;
+- a value that is wrong. The field is named, no more.
+
+The compiler itself holds two forms to every field: a literal without keys, and a conversion from a
+struct of the service's own, `apigen.Thing(row)`. The conversion is the better one where such a
+struct exists anyway.
 
 ## docker
 

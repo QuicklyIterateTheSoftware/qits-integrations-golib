@@ -78,7 +78,11 @@
 //     func(string, func(http.ResponseWriter, *http.Request)), under any name,
 //     found by its type. Tests, and packages only tests import, are not looked
 //     at;
-//   - no program calls one of the generated Register functions.
+//   - no program calls one of the generated Register functions;
+//   - a composite literal of a generated struct leaves out a field whose
+//     property the document requires, one that may be null included. A field
+//     that is added to the document fails here until each literal names it. An
+//     empty literal returned beside an error is no answer, and passes.
 //
 // A route that is no operation is named in openapigen.yaml, with its reason:
 //
@@ -97,5 +101,6 @@
 // has that file, so no repository leaves itself out.
 //
 // It does not see a handler that tells paths apart itself, a route a library
-// registers, or a file another build tag or system needs.
+// registers, or a file another build tag or system needs. Of a struct it does
+// not see what "var x T", new, decoding or a conversion leaves empty.
 package main

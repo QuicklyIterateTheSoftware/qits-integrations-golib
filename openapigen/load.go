@@ -112,11 +112,28 @@ type registration struct {
 	pattern  string // "" when it is no constant
 }
 
-// routes are the registrations in the code the repository's programs are made
-// of, the generated code aside, and which of the generated functions named
-// registers it uses. A package no program imports (a test kit) serves nothing.
-func (s *source) routes(registers []string) (found []registration, used map[string]bool, err error) {
-	used = map[string]bool{}
+// literal is a value of a generated struct that is made without some of the
+// fields the document requires; whole when it names no field at all.
+type literal struct {
+	at, name string
+	missing  []string
+	whole    bool
+}
+
+// sight is what the code the repository's programs are made of does.
+type sight struct {
+	routes []registration
+	used   map[string]bool // which of the generated Register functions it uses
+	// literals are the generated structs it makes and leaves fields out of.
+	literals []literal
+}
+
+// look reads the code the repository's programs are made of, the generated
+// code aside. A package no program imports (a test kit) serves nothing.
+// registers are the generated Register functions, and required the fields the
+// document requires of each generated struct.
+func (s *source) look(registers []string, required map[string][]string) (*sight, error) {
+	seen := &sight{used: map[string]bool{}}
 	reached := map[string]bool{}
 	for path, p := range s.packages {
 		if p.Name == "main" && s.own(p) {
@@ -134,27 +151,120 @@ func (s *source) routes(registers []string) (found []registration, used map[stri
 		for _, name := range slices.Concat(p.GoFiles, p.CgoFiles) {
 			f, err := parser.ParseFile(s.fset, filepath.Join(p.Dir, name), nil, parser.SkipObjectResolution)
 			if err != nil {
-				return nil, nil, fmt.Errorf("openapigen: %w", err)
+				return nil, fmt.Errorf("openapigen: %w", err)
 			}
 			files = append(files, f)
 		}
 		// Without its types a registration would go unseen.
 		info, _, err := s.typecheck(path, files)
 		if err != nil {
-			return nil, nil, fmt.Errorf("openapigen: %s does not build: %w", path, err)
+			return nil, fmt.Errorf("openapigen: %s does not build: %w", path, err)
 		}
 		for _, f := range files {
-			found = append(found, s.registrations(f, info)...)
+			seen.routes = append(seen.routes, s.registrations(f, info)...)
+			seen.literals = append(seen.literals, s.literals(f, info, required)...)
 		}
 		for _, obj := range info.Uses {
 			if fn, ok := obj.(*types.Func); ok && fn.Pkg() != nil && slices.Contains(registers, fn.Name()) &&
 				strings.HasSuffix(fn.Pkg().Path(), "/"+generatedDir) {
-				used[fn.Name()] = true
+				seen.used[fn.Name()] = true
 			}
 		}
 	}
-	slices.SortFunc(found, func(a, b registration) int { return strings.Compare(a.at, b.at) })
-	return found, used, nil
+	slices.SortFunc(seen.routes, func(a, b registration) int { return strings.Compare(a.at, b.at) })
+	slices.SortFunc(seen.literals, func(a, b literal) int { return strings.Compare(a.at, b.at) })
+	return seen, nil
+}
+
+// at is the place of n, its file from the root.
+func (s *source) at(n ast.Node) (place, file string) {
+	pos := s.fset.Position(n.Pos())
+	name, err := filepath.Rel(s.root, pos.Filename)
+	if err != nil {
+		name = pos.Filename
+	}
+	name = filepath.ToSlash(name)
+	return fmt.Sprintf("%s:%d", name, pos.Line), name
+}
+
+// literals finds the composite literals of generated structs that leave out a
+// required field: a field added to the document would go out as null or empty
+// and nothing else would say so. The compiler holds one without keys to every
+// field. An empty one returned beside an error is no answer.
+func (s *source) literals(file *ast.File, info *types.Info, required map[string][]string) (out []literal) {
+	unanswered := map[ast.Expr]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if ret, ok := n.(*ast.ReturnStmt); ok && fails(ret, info) {
+			for _, r := range ret.Results {
+				unanswered[inner(r)] = true
+			}
+		}
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		name := generated(info.Types[lit].Type)
+		if name == "" || len(required[name]) == 0 {
+			return true
+		}
+		named := map[string]bool{}
+		for _, e := range lit.Elts {
+			kv, ok := e.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := kv.Key.(*ast.Ident); ok {
+				named[id.Name] = true
+			}
+		}
+		l := literal{name: name, whole: len(lit.Elts) == 0}
+		for _, field := range required[name] {
+			if !named[field] {
+				l.missing = append(l.missing, field)
+			}
+		}
+		if len(l.missing) > 0 && !(l.whole && unanswered[lit]) {
+			l.at, _ = s.at(lit)
+			out = append(out, l)
+		}
+		return true
+	})
+	return out
+}
+
+// fails reports whether one of ret's results is an error, and not nil.
+func fails(ret *ast.ReturnStmt, info *types.Info) bool {
+	return slices.ContainsFunc(ret.Results, func(r ast.Expr) bool {
+		tv := info.Types[r]
+		return tv.Type != nil && !tv.IsNil() && types.Implements(tv.Type, errorType)
+	})
+}
+
+var errorType = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+
+// inner is e without parentheses and &.
+func inner(e ast.Expr) ast.Expr {
+	e = ast.Unparen(e)
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return ast.Unparen(u.X)
+	}
+	return e
+}
+
+// generated is the name of the generated type t is, or points to; "" when it
+// is another.
+func generated(t types.Type) string {
+	if t == nil {
+		return ""
+	}
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || !strings.HasSuffix(n.Obj().Pkg().Path(), "/"+generatedDir) {
+		return ""
+	}
+	return n.Obj().Name()
 }
 
 // registrations finds them by their type, func(pattern string, handler), be
@@ -164,12 +274,8 @@ func (s *source) routes(registers []string) (found []registration, used map[stri
 func (s *source) registrations(file *ast.File, info *types.Info) []registration {
 	var out []registration
 	add := func(at ast.Node, pattern ast.Expr) {
-		pos := s.fset.Position(at.Pos())
-		name, err := filepath.Rel(s.root, pos.Filename)
-		if err != nil {
-			name = pos.Filename
-		}
-		r := registration{at: fmt.Sprintf("%s:%d", name, pos.Line), file: filepath.ToSlash(name)}
+		place, file := s.at(at)
+		r := registration{at: place, file: file}
 		if pattern != nil {
 			if v := info.Types[pattern].Value; v != nil && v.Kind() == constant.String {
 				r.pattern = constant.StringVal(v)

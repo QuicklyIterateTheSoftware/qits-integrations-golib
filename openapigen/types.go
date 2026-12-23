@@ -44,6 +44,9 @@ type generator struct {
 	// registers are the generated Register functions, and patterns the routes
 	// they register.
 	registers, patterns []string
+	// required are the Go fields of each generated struct whose property the
+	// document requires.
+	required map[string][]string
 }
 
 // generate is the Go file of the document doc, in the package pkg.
@@ -52,7 +55,7 @@ func generate(doc []byte, pkg string) ([]byte, *generator, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	g := &generator{root: root, imports: map[string]bool{}, names: map[string]string{}, shared: map[*yaml.Node]goType{}}
+	g := &generator{root: root, imports: map[string]bool{}, names: map[string]string{}, shared: map[*yaml.Node]goType{}, required: map[string][]string{}}
 	g.schemas = get(get(root, "components"), "schemas")
 	for name, schema := range pairs(g.schemas) {
 		g.component(name, schema)
@@ -351,6 +354,9 @@ func (g *generator) object(schema *yaml.Node, name string) {
 		field := g.takeIn(taken, exported(p.name), p.schema, "the property "+name+"."+p.name)
 		if strings.ContainsAny(p.name, "`\"\\,") {
 			g.fail(p.schema, "the property %s.%s has a name no JSON tag holds", name, p.name)
+		}
+		if p.required {
+			g.required[name] = append(g.required[name], field)
 		}
 		t := g.typeOf(p.schema, name+field)
 		tag := p.name

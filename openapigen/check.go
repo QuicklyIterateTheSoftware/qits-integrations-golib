@@ -125,11 +125,18 @@ func check(root, leftOut string) error {
 	if err != nil {
 		return err
 	}
-	routes, used, err := code.routes(g.registers)
+	seen, err := code.look(g.registers, g.required)
 	if err != nil {
 		return err
 	}
-	for _, r := range routes {
+	for _, l := range seen.literals {
+		if l.whole {
+			refuse("%s makes an empty %s.%s, of which %s requires fields; name %s, or say var where it is no answer", l.at, filepath.Base(generatedDir), l.name, document, strings.Join(l.missing, ", "))
+			continue
+		}
+		refuse("%s makes %s.%s without %s, which %s requires; name each, a zero value too", l.at, filepath.Base(generatedDir), l.name, strings.Join(l.missing, ", "), document)
+	}
+	for _, r := range seen.routes {
 		if r.pattern != "" && slices.Contains(g.patterns, r.pattern) {
 			refuse("%s registers %s by hand, an operation of %s; the generated Register function does", r.at, r.pattern, document)
 			continue
@@ -147,7 +154,7 @@ func check(root, leftOut string) error {
 		}
 	}
 	for _, name := range g.registers {
-		if !used[name] {
+		if !seen.used[name] {
 			refuse("nothing calls %s.%s, so the service does not serve these operations", filepath.Base(generatedDir), name)
 		}
 	}

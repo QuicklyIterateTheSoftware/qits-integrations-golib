@@ -259,6 +259,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"example.test/service/internal/apigen"
 	"GOLIB/apicall"
@@ -274,7 +275,7 @@ func (service) GetThing(ctx context.Context, call apigen.GetThingCall) (apigen.G
 	switch state {
 	case apigen.StateActive:
 	}
-	return apigen.GetThing200(apigen.Thing{State: state}).With("ETag", "x"), nil
+	return apigen.GetThing200(apigen.Thing{ID: "", State: state, Count: 0, At: time.Time{}, Tags: nil, Maybe: nil, Node: nil, Body: nil}).With("ETag", "x"), nil
 }
 
 func (service) PutThing(ctx context.Context, call apigen.PutThingCall) (apigen.PutThingAnswer, error) {
@@ -344,7 +345,7 @@ func TestTheCompilerHoldsTheServiceToTheDocument(t *testing.T) {
 		t.Fatalf("the service that follows the document does not compile: %v", err)
 	}
 
-	const answered = "apigen.Thing{State: state}"
+	const answered = `apigen.Thing{ID: "", State: state, Count: 0, At: time.Time{}, Tags: nil, Maybe: nil, Node: nil, Body: nil}`
 	replace := func(old, new string) string {
 		if !strings.Contains(service, old) {
 			t.Fatalf("the service has no %s", old)

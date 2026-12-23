@@ -72,6 +72,26 @@ func TestDiffFailsOnStaleCode(t *testing.T) {
 	}
 }
 
+// literalHead is a file of the service, up to line 12.
+const literalHead = `package main
+
+import (
+	"time"
+
+	"example.test/service/internal/apigen"
+)
+
+type own = apigen.Error
+
+var _ = time.Time{}
+
+`
+
+// making is a service that makes the value expr.
+func making(expr string) map[string]string {
+	return map[string]string{"more.go": literalHead + "func more(s apigen.State) any {\n\treturn " + expr + "\n}\n"}
+}
+
 func TestCheck(t *testing.T) {
 	const imports = "package main\n\nimport \"net/http\"\n\nvar serve = func(http.ResponseWriter, *http.Request) {}\n\n"
 	const lone = "\nfunc main() { _ = http.ListenAndServe(\":0\", nil) }\n"
@@ -123,6 +143,16 @@ func TestCheck(t *testing.T) {
 		{"an exception without a reason", map[string]string{exceptionsFile: "exceptions:\n  - { route: /x/q/ }\n"}, "and a reason"},
 		{"an exception nothing needs", map[string]string{exceptionsFile: "exceptions:\n  - { route: /x/q/, reason: health }\n"}, "excepts /x/q/, which no code registers"},
 		{"a word the file does not have", map[string]string{exceptionsFile: "out: internal/api\n"}, "not found"},
+
+		{"a struct without a required field", making("apigen.Thing{ID: \"\", State: s, Count: 0, At: time.Time{}, Tags: nil, Node: nil}"), "more.go:14 makes apigen.Thing without Maybe, Body, which docs/openapi.yml requires"},
+		{"a pointer to one", making("&apigen.Base{}"), "more.go:14 makes an empty apigen.Base"},
+		{"one in a list without its type", making("[]*apigen.Error{{}}"), "more.go:14 makes an empty apigen.Error"},
+		{"one under a name of the service", making("own{}"), "more.go:14 makes an empty apigen.Error"},
+		{"one whose fields are all there or optional", making("[]any{apigen.Base{ID: \"\"}, apigen.Error{\"\"}, apigen.Node{}}"), ""},
+		{"an empty one beside an error", map[string]string{"more.go": literalHead + "func more(err error) (*own, int, error) { return &own{}, 0, err }\n"}, ""},
+		{"an empty one beside no error", map[string]string{"more.go": literalHead + "func more() (own, error) { return own{}, nil }\n"}, "more.go:13 makes an empty apigen.Error"},
+		{"a half one beside an error", map[string]string{"more.go": literalHead + "func more(err error) (apigen.Thing, error) { return apigen.Thing{Count: 1}, err }\n"}, "more.go:13 makes apigen.Thing without ID, State"},
+		{"structs in a test", map[string]string{"main_test.go": "package main\n\nimport \"example.test/service/internal/apigen\"\n\nvar _ = apigen.Error{}\n"}, ""},
 
 		{"routes in a test and its kit", map[string]string{
 			"main_test.go":            "package main\n\nimport (\n\t\"net/http\"\n\n\t\"example.test/service/internal/testkit\"\n)\n\nfunc init() { http.Handle(\"/x\", testkit.Fake()) }\n",
