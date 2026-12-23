@@ -20,9 +20,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ActionVersion is the version of x-qits-action this code knows. A new field
-// that an older client may skip does not raise it.
-const ActionVersion = 1
+// ActionVersion is the newest version of x-qits-action this code knows; it
+// reads the earlier ones too. A new field that an older client may skip does
+// not raise it. One that it must not skip does, and a command states that
+// version only when it uses the field: an older client then leaves out this
+// command alone.
+const ActionVersion = 2
 
 const mergePatch = "application/merge-patch+json"
 
@@ -69,13 +72,18 @@ type Arg struct {
 	Words     bool   `json:"words"`
 	Label     string `json:"label"`
 	Completes string `json:"completes"`
+	// Values are words the caller may give, in any case, and what each sends.
+	// Blank sends a blank text, which else counts as not given. Both since
+	// version 2.
+	Values map[string]any `json:"values"`
+	Blank  bool           `json:"blank"`
 
 	Key string `json:"-"`
 	// In is path, query, header, cookie or body; Name is the parameter's name
 	// or the path of the body field.
 	In   string `json:"-"`
 	Name string `json:"-"`
-	// Type is string, integer, number, boolean (a switch) or array (repeats).
+	// Type is string, integer, number, boolean (see Switch) or array (repeats).
 	Type        string `json:"-"`
 	Description string `json:"-"`
 	Schema      Schema `json:"-"`
@@ -127,7 +135,7 @@ func ReadActions(raw []byte) ([]Action, error) {
 		for _, verb := range actionVerbs {
 			operation := asMap(item[verb])
 			for _, stated := range statedActions(operation) {
-				a := Action{Version: ActionVersion}
+				a := Action{Version: 1}
 				if err := remarshal(stated, &a); err != nil {
 					a.Problems = append(a.Problems, "it cannot be read: "+err.Error())
 				}
@@ -224,8 +232,8 @@ func remarshal(from, to any) error {
 // resolve adds what the document says of the operation, and the problems.
 func (a *Action) resolve(doc, item, operation map[string]any) {
 	problem := func(format string, args ...any) { a.Problems = append(a.Problems, fmt.Sprintf(format, args...)) }
-	if a.Version != ActionVersion {
-		problem("version %d is not known; this code knows %d", a.Version, ActionVersion)
+	if a.Version < 1 || a.Version > ActionVersion {
+		problem("version %d is not known; this code knows 1 to %d", a.Version, ActionVersion)
 		return
 	}
 	if !commandName.MatchString(a.Command) {
@@ -277,6 +285,9 @@ func (a *Action) resolve(doc, item, operation map[string]any) {
 		}
 		if why := arg.wrong(); why != "" {
 			problem("%s: %s", key, why)
+		}
+		if a.Version < 2 && (arg.Values != nil || arg.Blank) {
+			problem("%s: values and blank need version: 2, so that an older client leaves the command out", key)
 		}
 		if slices.Contains(a.ExactlyOne, key) {
 			arg.Required = false
@@ -410,9 +421,9 @@ func (arg *Arg) find(parameters map[string]map[string]any, body Schema, doc map[
 
 // wrong is why the argument's fields do not fit each other or its type, or "".
 func (arg *Arg) wrong() string {
-	isSwitch := arg.Type == "boolean"
+	isSwitch := arg.Switch()
 	switch {
-	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Label != "" || arg.Completes != ""):
+	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Label != "" || arg.Completes != "" || arg.Values != nil || arg.Blank):
 		return "a fixed value is always sent, so it has no other field"
 	case arg.Fixed != nil && !arg.Schema.accepts(arg.Fixed):
 		return fmt.Sprintf("the document does not allow the fixed value %v", arg.Fixed)
@@ -438,8 +449,36 @@ func (arg *Arg) wrong() string {
 		return "label is the name of a position, words of letters and digits"
 	case arg.Words && (arg.Type != "string" || arg.Position == 0):
 		return "words needs a text field and a position"
+	case arg.Blank && (arg.Type != "string" || arg.Required || arg.Default != nil):
+		return "blank needs a text that may be left out, without a default"
+	case len(arg.Values) > 0 && arg.Type == "array":
+		return "values needs an argument of one value"
+	}
+	seen := map[string]bool{}
+	for _, word := range mapKeys(arg.Values) {
+		sends, folded := arg.Values[word], strings.ToLower(word)
+		switch {
+		case word == "" || word != strings.TrimSpace(word):
+			return fmt.Sprintf("values: %q is no word", word)
+		case seen[folded]:
+			return fmt.Sprintf("values: %q is there twice, and case does not count", word)
+		case sends == nil && (arg.In != "body" || !arg.Schema.Nullable()):
+			return fmt.Sprintf("values: the document does not allow null, which %q sends", word)
+		case sends != nil && !arg.Schema.accepts(sends):
+			return fmt.Sprintf("values: the document does not allow %v, which %q sends", sends, word)
+		}
+		seen[folded] = true
 	}
 	return ""
+}
+
+// Switch says whether the option takes no value: a boolean without Values.
+// With them it takes one of the words, true or false.
+func (arg *Arg) Switch() bool { return arg.Type == "boolean" && len(arg.Values) == 0 }
+
+// isWord says whether text is one of Values.
+func (arg *Arg) isWord(text string) bool {
+	return slices.ContainsFunc(mapKeys(arg.Values), func(word string) bool { return strings.EqualFold(word, strings.TrimSpace(text)) })
 }
 
 // Options are the option names of the argument. A switch named --no-x is also
@@ -491,7 +530,7 @@ func (a *Action) Parse(words []string) (map[string][]string, error) {
 			return fmt.Errorf("%s is given twice", name)
 		}
 		for _, v := range given {
-			if why := arg.Value().refuses(v); why != "" {
+			if why := arg.Value().refuses(v); why != "" && !arg.isWord(v) {
 				return fmt.Errorf("%s: %q %s", name, v, why)
 			}
 		}
@@ -536,7 +575,7 @@ func (a *Action) Parse(words []string) (map[string][]string, error) {
 		arg := options[name]
 		takesValue, ofClient := clientOptions[name]
 		if arg != nil {
-			takesValue = arg.Type != "boolean"
+			takesValue = !arg.Switch()
 		} else if !ofClient {
 			return nil, fmt.Errorf("it has no option %s", name)
 		}
@@ -586,6 +625,31 @@ func (a *Action) Missing(values map[string][]string) string {
 	}
 	if len(a.ExactlyOne) > 0 && len(given) != 1 {
 		return "exactly one of " + strings.Join(names, ", ") + " is required"
+	}
+	if a.Stdin == "body" {
+		return ""
+	}
+	fields := map[string]bool{}
+	names = nil
+	if field, ok := strings.CutPrefix(a.Stdin, "body."); ok {
+		field, _, _ = strings.Cut(field, ".")
+		fields[field] = true
+	}
+	for _, key := range mapKeys(a.Args) {
+		arg := a.Args[key]
+		if arg.In != "body" {
+			continue
+		}
+		if values[key] != nil || arg.Fixed != nil || arg.Default != nil {
+			field, _, _ := strings.Cut(arg.Name, ".")
+			fields[field] = true
+		}
+		if arg.Fixed == nil {
+			names = append(names, arg.shownAs())
+		}
+	}
+	if least := a.Body.MinProperties(); len(fields) < least {
+		return fmt.Sprintf("at least %d of %s is required", least, strings.Join(names, ", "))
 	}
 	return ""
 }
@@ -739,6 +803,31 @@ func (s Schema) Enum() []any {
 	return nil
 }
 
+// Nullable says whether the schema allows null.
+func (s Schema) Nullable() bool {
+	for _, part := range s.parts(true) {
+		types, ok := part["type"].([]any)
+		if !ok {
+			types = []any{part["type"]}
+		}
+		if slices.Contains(types, any("null")) {
+			return true
+		}
+	}
+	return false
+}
+
+// MinProperties is how many fields an object must have at least. A client
+// refuses a call that gives fewer: with 1, one that would change nothing.
+func (s Schema) MinProperties() int {
+	for _, part := range s.parts(false) {
+		if n := number(part["minProperties"]); n != nil {
+			return int(*n)
+		}
+	}
+	return 0
+}
+
 // Range is the smallest and the largest value the schema allows, nil without
 // one. An int32 has both.
 func (s Schema) Range() (smallest, largest *float64) {
@@ -774,6 +863,11 @@ func (s Schema) refuses(text string) string {
 		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 			return "is no number"
 		}
+	case "boolean":
+		if !strings.EqualFold(text, "true") && !strings.EqualFold(text, "false") {
+			return "is neither true nor false"
+		}
+		return ""
 	default:
 		return ""
 	}

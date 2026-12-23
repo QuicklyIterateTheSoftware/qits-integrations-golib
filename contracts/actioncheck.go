@@ -222,7 +222,7 @@ func (a *Action) callFinding(call shellCall) string {
 	for _, key := range mapKeys(a.Args) {
 		enum := a.Args[key].Value().Enum()
 		for _, v := range values[key] {
-			if enum != nil && !slices.ContainsFunc(enum, func(e any) bool { return strings.EqualFold(fmt.Sprint(e), v) }) {
+			if enum != nil && !a.Args[key].isWord(v) && !slices.ContainsFunc(enum, func(e any) bool { return strings.EqualFold(fmt.Sprint(e), v) }) {
 				return fmt.Sprintf("%s: %q is none of its values", a.Args[key].shownAs(), v)
 			}
 		}
@@ -451,7 +451,11 @@ func lockOf(actions []Action) actionsLock {
 				continue
 			}
 			slices.Sort(names)
-			command.Args = append(command.Args, lockedArg{Names: names, Type: arg.Type, Required: arg.Required})
+			kind := arg.Type
+			if kind == "boolean" && !arg.Switch() { // the file says boolean for a switch
+				kind = "string"
+			}
+			command.Args = append(command.Args, lockedArg{Names: names, Type: kind, Required: arg.Required})
 			if slices.Contains(a.ExactlyOne, key) {
 				command.ExactlyOne = append(command.ExactlyOne, names[0])
 			}

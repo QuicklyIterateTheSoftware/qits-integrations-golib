@@ -1219,7 +1219,7 @@ server. An operation without it is in none of them. `actions.ReadActions(doc)`
 reads the commands from the document (YAML or JSON), with everything a client
 needs to build them.
 
-### The format, version 1
+### The format
 
 ```yaml
 x-qits-action:
@@ -1245,7 +1245,7 @@ required.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `version` | integer | The version of the format; 1 when left out. |
+| `version` | integer | The version of the format this command needs; 1 when left out. `values` and `blank` need 2. A client leaves out a command of a version it does not know, and only that one. So state 2 only where it is needed. |
 | `command` | string | The command's words without `qits`: lower-case letters, digits and hyphens. |
 | `summary` | string | One line for the help. Left out, the operation's `summary`. |
 | `notes` | list of strings | More lines for the help. |
@@ -1276,6 +1276,8 @@ sent, and everything the operation requires must be there.
 | `words` | boolean | The last position takes all remaining words, joined by spaces. |
 | `label` | string | The name of the position in the help (`<lease id>`) and, with hyphens for spaces, as an argument of the MCP tool. Left out, it is made from the key. Set it where the Java CLI has another name. |
 | `completes` | string | A command that lists the values, in its first column. It may belong to another service (`projects list`). An option both commands have, such as `--project`, is passed on; it needs no other argument. |
+| `values` | map of word to value | Words the caller may give in place of a value, in any case, and what each sends: `{ none: null }` on a number, `{ "on": true, "off": false }` on a boolean. Every other value stays as it was. A boolean with `values` is no switch: it takes one of the words, `true` or `false`. The schema must allow each value, and `null` only goes into a body: `type: [integer, "null"]`. Since version 2. |
+| `blank` | boolean | A blank text is sent as it is. Left out, a blank option counts as not given. For a text that a blank clears. Since version 2. |
 
 What a client takes from the rest of the document, so the format does not say it:
 
@@ -1286,6 +1288,10 @@ What a client takes from the rest of the document, so the format does not say it
 - The help of an option is the description of the parameter or field.
 - The client refuses a number below the schema's `minimum` or above its
   `maximum` (`arg.Value().Range()`), and one that an `int32` cannot hold.
+- The client refuses a call that gives the body fewer fields than the
+  `minProperties` of its schema. So `minProperties: 1` on the body of a change
+  refuses one that changes nothing. The service must refuse it too: an older client
+  sends it.
 - Options may stand before, between and after the words of the command. After
   `--`, everything is a word.
 - The media type of the body is the one the document names: a merge patch for a
@@ -1326,8 +1332,11 @@ the group of another one states no summary.
 
 **A command that does not fit stays hand-written.** A field is added only when
 several commands need it. An older client skips a field it does not know, so a
-field that must not be skipped raises `version`. A client leaves out a command
-it cannot build (`Action.Problems`).
+field that must not be skipped raises `version`, and the check wants that version
+stated where the field is used. A client leaves out a command it cannot build
+(`Action.Problems`). A command that is new in version 2 is therefore unknown to
+an older CLI, never wrong in it. One that an older CLI has written in Go stays as
+it is there, since that wins.
 
 ### The check
 

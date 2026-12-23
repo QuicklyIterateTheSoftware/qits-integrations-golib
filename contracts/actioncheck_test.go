@@ -223,6 +223,7 @@ func TestBreaks(t *testing.T) {
 		"a lost position":                 {old: "author: { position: 1 }", new: "author: {}", key: "books list <1>", why: "it is gone or renamed"},
 		"a newly required option":         {old: "limit: {}", new: "limit: { required: true }", key: "books list --limit", why: "it is newly required"},
 		"a switch with a value":           {old: "too., schema: { type: boolean }", new: "too., schema: { type: string }", key: "books list --all", why: "it changed between a switch and an option with a value"},
+		"a switch with words":             {old: "summary: The books of a shelf\n        args: { shelf: { completes: shelves list }, limit: {}, author: { position: 1 }, tag: , all: {} }", new: "version: 2\n        summary: The books of a shelf\n        args: { shelf: { completes: shelves list }, limit: {}, author: { position: 1 }, tag: , all: { values: { \"yes\": true } } }", key: "books list --all", why: "it changed between a switch and an option with a value"},
 		"a list of one":                   {old: "schema: { type: array, items: { type: string } }", new: "schema: { type: string }", key: "books list --tag", why: "it no longer repeats"},
 		"no stdin":                        {old: required, new: "{ command: books add, args: { shelf: , body.title: { default: x } } }", key: "books add", why: `its stdin was "json" and is ""`},
 		"a new choice":                    {old: "all: {} }", new: "all: {} }\n        exactlyOne: [limit, author]", key: "books list", why: "it newly requires exactly one of --limit, <1>"},
@@ -290,6 +291,8 @@ func TestGroupFindings(t *testing.T) {
 
 func TestExamples(t *testing.T) {
 	doc := replaced(t, actionsDoc, "schema: { type: string } }\n        - { name: limit", "schema: { type: string, enum: [LAB, HALL] } }\n        - { name: limit")
+	doc = replaced(t, doc, "command: books list", "version: 2\n        command: books list")
+	doc = replaced(t, doc, "shelf: { completes: shelves list }", `shelf: { completes: shelves list, values: { here: LAB } }`)
 	actions, err := ReadActions([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
@@ -302,6 +305,7 @@ func TestExamples(t *testing.T) {
 		{"books list", "qits books list --shelf lab 'Jane Doe' --tag a,b", ""},
 		{"books list", "qits books --shelf LAB list -o json | jq '.books[] | .title' > out.json 2>&1 # all of them", ""},
 		{"books list", "qits books list \\\n  --shelf lab", ""},
+		{"books list", "qits books list --shelf Here", ""},
 		{"books list", "qits books list --shelf attic", `--shelf: "attic" is none of its values`},
 		{"books list", "qits books list --shelf lab Jane Doe", `"Doe" is one word too many`},
 		{"books list", "qits books list", "--shelf is required"},

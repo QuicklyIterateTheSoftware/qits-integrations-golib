@@ -164,7 +164,7 @@ func TestNoActions(t *testing.T) {
 func TestProblems(t *testing.T) {
 	const thing, limit = "thingId: { position: 1, option: --thing }", "          limit:\n"
 	for name, c := range map[string]struct{ old, new, want string }{
-		"a newer version":         {"command: things parts", "command: things parts\n        version: 2", "version 2 is not known; this code knows 1"},
+		"a newer version":         {"command: things parts", "command: things parts\n        version: 3", "version 3 is not known; this code knows 1 to 2"},
 		"a field of another type": {"command: things parts", "command: [things]", "it cannot be read: json: cannot unmarshal array"},
 		"no duration":             {"150s", "150", "it cannot be read: "},
 		"a word for a duration":   {"150s", "long", `invalid duration`},
@@ -365,6 +365,94 @@ func TestParse(t *testing.T) {
 	a = read(t, things)[0]
 	if _, err := a.Parse(strings.Fields("things parts lab more")); err == nil || err.Error() != `"more" is one word too many` {
 		t.Error(err)
+	}
+}
+
+const changed = `paths:
+  /shop/api/things/{id}:
+    patch:
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                slots: { type: [integer, "null"], minimum: 0, maximum: 9 }
+                size: { type: [string, "null"] }
+                most: { type: object, properties: { desk: { type: [integer, "null"] }, room: { type: integer } } }
+                mirror: { type: boolean }
+                about: { type: string }
+                tags: { type: array, items: { type: string } }
+      x-qits-action:
+        version: 2
+        command: things change
+        args:
+          id: { position: 1 }
+          body.slots: { values: { none: null } }
+          body.size: { values: { none: null } }
+          body.most.desk: { option: --most-desk, values: { none: null } }
+          body.most.room: { option: --most-room }
+          body.mirror: { values: { "on": true, "off": false } }
+          body.about: { blank: true }
+          body.tags: {}
+`
+
+// Words that send another value, a blank text, and a call that changes nothing.
+func TestValues(t *testing.T) {
+	a := read(t, changed)[0]
+	if len(a.Problems) > 0 {
+		t.Fatal(a.Problems)
+	}
+	if none, stated := a.Args["body.slots"].Values["none"]; none != nil || !stated || a.Args["body.mirror"].Values["on"] != true || a.Args["body.mirror"].Switch() {
+		t.Errorf("%+v %+v", a.Args["body.slots"], a.Args["body.mirror"])
+	}
+	for line, want := range map[string]string{
+		"x --slots NONE --mirror Off": "",
+		"x --slots 9 --mirror=true":   "",
+		"x --about=":                  "",
+		"x --most-desk none":          "",
+		"x --slots 10":                `--slots: "10" is above the largest value, 9`,
+		"x --slots no":                `--slots: "no" is no whole number`,
+		"x --mirror maybe":            `--mirror: "maybe" is neither true nor false`,
+		"x --mirror":                  "--mirror needs a value",
+		"x":                           "at least 1 of --about, --mirror, --most-desk, --most-room, --size, --slots, --tags is required",
+	} {
+		values, err := a.Parse(append([]string{"things", "change"}, strings.Fields(line)...))
+		got := ""
+		if err != nil {
+			got = err.Error()
+		} else {
+			got = a.Missing(values)
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", line, got, want)
+		}
+	}
+	// Fields inside one object are one field of the body.
+	two := read(t, strings.Replace(changed, "minProperties: 1", "minProperties: 2", 1))[0]
+	if two.Missing(map[string][]string{"id": {"x"}, "body.most.desk": {"1"}, "body.most.room": {"1"}}) == "" ||
+		two.Missing(map[string][]string{"id": {"x"}, "body.most.desk": {"1"}, "body.slots": {"1"}}) != "" {
+		t.Error("the fields are counted wrongly")
+	}
+	for _, c := range []struct{ old, new, want string }{
+		{"version: 2", "version: 1", "body.about: values and blank need version: 2"},
+		{"        version: 2\n", "", "body.slots: values and blank need version: 2"},
+		{"slots: { type: [integer, \"null\"]", "slots: { type: integer", `body.slots: values: the document does not allow null, which "none" sends`},
+		{"id: { position: 1 }", "id: { position: 1, values: { none: null } }", "id: values: the document does not allow null"},
+		{`"on": true`, `"on": 1`, `body.mirror: values: the document does not allow 1, which "on" sends`},
+		{`"on": true`, `"on": true, "ON": true`, `body.mirror: values: "on" is there twice, and case does not count`},
+		{`"on": true`, `" on": true`, `body.mirror: values: " on" is no word`},
+		{"body.tags: {}", "body.tags: { values: { none: x } }", "body.tags: values needs an argument of one value"},
+		{"body.tags: {}", "body.tags: { blank: true }", "body.tags: blank needs a text that may be left out"},
+		{"{ blank: true }", "{ blank: true, required: true }", "body.about: blank needs a text that may be left out"},
+		{"{ blank: true }", "{ blank: true, fixed: x }", "body.about: a fixed value is always sent"},
+	} {
+		doc := strings.Replace(changed, c.old, c.new, 1)
+		if got := strings.Join(read(t, doc)[0].Problems, "\n"); doc == changed || !strings.Contains(got, c.want) {
+			t.Errorf("%s: the problems are\n%s\nwant %s", c.new, got, c.want)
+		}
 	}
 }
 
