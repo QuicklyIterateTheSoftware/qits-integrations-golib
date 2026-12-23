@@ -1003,6 +1003,13 @@ the package from one test package; it keeps no contract logic of its own.
   library's call, `qits-via` references the platform reads. The normalised pact
   is compared with `pacts/<file>`; a difference only in the library version is
   rewritten in place, as in the Java kit.
+  The mock server compares a value with a `{param}` by type only, so `Run` also
+  records what the consumer sends (a proxy before the mock server) and fails a
+  row whose path, query value, header or body field with a `{param}` is not the
+  recorded one with the state's example. Paths are compared segment by segment,
+  unescaped: `%3A` is `:`, but `%2F` is not `/`, and a trailing slash counts.
+  Every request of the row counts; the same one may be sent more than once. The
+  pact file does not change.
 - **Pacts from golden masters (`GoldenMasters`, `GoldenRow`).** As in Java
   (qits-pact-consumer), a consumer builds its rows from the provider's golden
   masters instead of writing requests and answers by hand. It requires the

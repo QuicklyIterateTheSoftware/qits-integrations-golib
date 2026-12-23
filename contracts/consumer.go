@@ -174,8 +174,9 @@ func sharedFiles(pacts []ConsumerPact) []string {
 }
 
 // Run runs every row against a pact mock server of its own (two rows may send
-// the same request), each through the consumer's real client, then compares
-// the pact the rows make with the committed pacts/<File()>, or writes it when
+// the same request), each through the consumer's real client, and holds what
+// was sent to the recorded path and params (checkSent). Then it compares the
+// pact the rows make with the committed pacts/<File()>, or writes it when
 // QITS_GOLDEN_UPDATE=true. The release publishes the committed file.
 func (p ConsumerPact) Run(t *testing.T) {
 	t.Helper()
@@ -194,6 +195,7 @@ func (p ConsumerPact) Run(t *testing.T) {
 		_ = os.Setenv("PACT_DO_NOT_TRACK", "true")
 	}
 	dir := t.TempDir()
+	written := filepath.Join(dir, p.Consumer+"-"+p.Provider+".json")
 	for _, row := range p.Rows {
 		t.Run(row.Description(), func(t *testing.T) {
 			mock, err := consumer.NewV4Pact(consumer.MockHTTPProviderConfig{
@@ -219,18 +221,25 @@ func (p ConsumerPact) Run(t *testing.T) {
 					AddExternalReference("qits-via", "artifact", p.Via.Artifact).
 					AddExternalReference("qits-via", "version", p.Via.Version)
 			}
+			var sent sentRequests
 			err = row.Exchange(i).ExecuteTest(t, func(c consumer.MockServerConfig) error {
-				return row.Call(t.Context(), fmt.Sprintf("http://%s:%d", c.Host, c.Port))
+				front, err := sent.front(fmt.Sprintf("http://%s:%d", c.Host, c.Port))
+				if err != nil {
+					return err
+				}
+				defer front.Close()
+				return row.Call(t.Context(), front.URL)
 			})
 			if err != nil {
 				t.Fatalf("contracts: %s: %v", row.Description(), err)
 			}
+			checkSent(t, written, row, sent.requests())
 		})
 	}
 	if t.Failed() {
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, p.Consumer+"-"+p.Provider+".json"))
+	raw, err := os.ReadFile(written)
 	if err != nil {
 		t.Fatalf("contracts: pact-go wrote no pact: %v", err)
 	}
