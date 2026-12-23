@@ -68,7 +68,8 @@ type %[1]s interface {
 %[3]s}
 
 // %[4]s registers them on mux, each behind gate. fail is the body of a 500.
-func %[4]s(mux apicall.Mux, h %[1]s, gate apicall.Gate, fail apicall.Failure) {
+// options, one at most, say how calls are read and answers written.
+func %[4]s(mux apicall.Mux, h %[1]s, gate apicall.Gate, fail apicall.Failure, options ...apicall.Options) {
 %[5]s}
 
 `, endpoints, strings.Join(strings.Fields(t.tag), " "), t.methods.String(), register, t.registers.String())
@@ -108,7 +109,7 @@ func (g *generator) operation(t *tagged, name, id, method, path string, item, op
 	fmt.Fprintf(&t.registers, `mux.Handle(%[1]s.Pattern, gate(%[1]s, apicall.Handler(fail, func(ctx context.Context, c apicall.Call) (apicall.Answer, error) {
 	a, err := h.%[2]s(ctx, %[3]s{c})
 	return a.is%[4]s, err
-})))
+}, options...)))
 `, variable, name, call, answer)
 }
 
@@ -244,6 +245,11 @@ func (g *generator) accessor(call string, p parameter, taken map[string]string) 
 		fmt.Fprintf(&g.out, "%s([]%s, error) { return apicall.List(c.is%s, %q, %s) }\n\n", head, expr, call, p.name, parser)
 	case parser == "":
 		fmt.Fprintf(&g.out, "%s%s { return c.is%s.Text(%q, %q) }\n\n", head, expr, call, p.in, p.name)
+		if !p.required && p.in != "path" {
+			has := g.takeIn(taken, "Has"+method, p.node, "whether "+call+" has "+p.name)
+			fmt.Fprintf(&g.out, "// %s reports whether the call has the parameter %s, be it empty.\nfunc (c %s) %s() bool { return c.is%s.Given(%q, %q) }\n\n",
+				has, p.name, call, has, call, p.in, p.name)
+		}
 	case p.required || p.in == "path":
 		fmt.Fprintf(&g.out, "%s(%s, error) { return apicall.Required%s }\n\n", head, expr, from)
 	case item.under.form == enum:
@@ -359,6 +365,15 @@ func (a %[1]s) With(name, value string) %[1]s { return %[1]s{a.is%[1]s.With(name
 			continue
 		}
 		maker := name + status
+		if empty := get(response, "x-qits-empty"); empty != nil {
+			if schema == nil || empty.Tag != "!!str" || strings.TrimSpace(empty.Value) == "" {
+				g.fail(empty, "the answer %s of %s needs a body beside its x-qits-empty, and the mark says when there is none", status, id)
+				continue
+			}
+			bare := g.take(maker+"Empty", response, "the bare answer "+status+" of "+id)
+			fmt.Fprintf(&g.out, "%sfunc %s() %s { return %s{apicall.Empty(%d)} }\n\n",
+				comment(bare+" answers "+status+" without a body: "+empty.Value), bare, answer, answer, code)
+		}
 		if schema == nil {
 			g.take(maker, response, "the answer "+status+" of "+id)
 			fmt.Fprintf(&g.out, "%sfunc %s() %s { return %s{apicall.Empty(%d)} }\n\n", comment(maker+" answers "+status+". "+about), maker, answer, answer, code)

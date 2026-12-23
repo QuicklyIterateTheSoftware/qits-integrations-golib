@@ -2,33 +2,115 @@ package apicall
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
 // call hands the request target to read, as a generated handler would.
-func call(t *testing.T, target string, read func(Call)) {
+func call(t *testing.T, target string, read func(Call), options ...Options) {
 	t.Helper()
 	Handler(nil, func(_ context.Context, c Call) (Answer, error) {
 		read(c)
 		return Empty(http.StatusNoContent), nil
-	}).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
+	}, options...).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
+}
+
+// "?dryRun=" and "?dryRun" are given and empty. Read as absent, they once
+// would have started a run that writes.
+func TestAnEmptyParameterIsNotAnAbsentOne(t *testing.T) {
+	const absent, empty, wrong = "absent", "empty", "wrong"
+	for _, c := range []struct{ target, strict, loose string }{
+		{"/?dryRun=", empty, absent},
+		{"/?dryRun", empty, absent},
+		{"/", absent, absent},
+		{"/?dryrun=true", absent, absent},
+		{"/?dryRun=%20", wrong, absent},
+		{"/?dryRun=true", "true", "true"},
+		{"/?dryRun=%20true%20", wrong, "true"},
+		{"/?dryRun=perhaps", wrong, wrong},
+	} {
+		for _, o := range []struct {
+			options []Options
+			want    string
+		}{{nil, c.strict}, {[]Options{{LooseParameters: true}}, c.loose}} {
+			call(t, c.target, func(call Call) {
+				v, err := Optional(call, "query", "dryRun", Bool)
+				var refused *ParameterError
+				got := absent
+				switch {
+				case errors.Is(err, ErrEmpty):
+					got = empty
+				case errors.As(err, &refused) && refused.Name == "dryRun" && refused.In == "query":
+					got = wrong
+				case err != nil:
+					t.Errorf("%s: %v", c.target, err)
+				case v != nil && *v:
+					got = "true"
+				}
+				if got != o.want {
+					t.Errorf("%s with %+v is %s, want %s", c.target, o.options, got, o.want)
+				}
+			}, o.options...)
+		}
+	}
+}
+
+func TestEveryTypedParameterRefusesAnEmptyOne(t *testing.T) {
+	state := func(s string) (string, error) { return s, &EnumError{Enum: "State", Value: s} }
+	target := "/?a=&l=1&l=&l=2"
+	call(t, target, func(c Call) {
+		for name, err := range map[string]error{
+			"bool":     second(Optional(c, "query", "a", Bool)),
+			"int32":    second(Optional(c, "query", "a", Int32)),
+			"int64":    second(Optional(c, "query", "a", Int64)),
+			"float32":  second(Optional(c, "query", "a", Float32)),
+			"float64":  second(Optional(c, "query", "a", Float64)),
+			"time":     second(Optional(c, "query", "a", Time)),
+			"enum":     second(OrZero(c, "query", "a", state)),
+			"required": second(Required(c, "query", "a", Bool)),
+			"list":     second(List(c, "l", Int32)),
+		} {
+			if !errors.Is(err, ErrEmpty) {
+				t.Errorf("an empty %s: %v", name, err)
+			}
+		}
+		if _, err := Required(c, "query", "absent", Bool); !errors.Is(err, ErrMissing) {
+			t.Errorf("an absent required one: %v", err)
+		}
+		if !c.Given("query", "a") || c.Given("query", "absent") || c.Text("query", "a") != "" {
+			t.Error("an empty string is not told from an absent one")
+		}
+	})
+	call(t, target, func(c Call) {
+		if l, err := List(c, "l", Int32); err != nil || len(l) != 2 {
+			t.Errorf("the loose list is %v, %v", l, err)
+		}
+		if _, err := Required(c, "query", "a", Bool); !errors.Is(err, ErrMissing) {
+			t.Errorf("a loose empty required one: %v", err)
+		}
+	}, Options{LooseParameters: true})
+}
+
+func second[T any](_ T, err error) error { return err }
+
+func TestHeadersToo(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Limit", "")
+	c := Call{r: r}
+	if _, err := Optional(c, "header", "X-Limit", Int32); !errors.Is(err, ErrEmpty) || !c.Given("header", "x-limit") || c.Given("header", "X-Other") {
+		t.Errorf("an empty header: %v", err)
+	}
 }
 
 func TestParameters(t *testing.T) {
-	call(t, "/?n=7&bad=x&empty=&blank=+&many=1&many=2&huge=3000000000", func(c Call) {
+	call(t, "/?n=7&bad=x&many=1&many=2&huge=3000000000", func(c Call) {
 		if n, err := Optional(c, "query", "n", Int64); err != nil || n == nil || *n != 7 {
 			t.Errorf("n is %v, %v", n, err)
-		}
-		for _, name := range []string{"empty", "blank", "absent"} {
-			if n, err := Optional(c, "query", name, Int64); err != nil || n != nil {
-				t.Errorf("%s is %v, %v", name, n, err)
-			}
-			if _, err := Required(c, "query", name, Int64); !errors.Is(err, ErrMissing) {
-				t.Errorf("%s, required: %v", name, err)
-			}
 		}
 		var wrong *ParameterError
 		if _, err := Optional(c, "query", "bad", Int64); !errors.As(err, &wrong) || wrong.Name != "bad" || wrong.Value != "x" {
@@ -43,20 +125,88 @@ func TestParameters(t *testing.T) {
 	})
 }
 
-func TestACallWithoutABody(t *testing.T) {
-	r, err := http.NewRequest(http.MethodPost, "/", nil)
-	if err != nil {
-		t.Fatal(err)
+func TestTextAfterTheBody(t *testing.T) {
+	type thing struct{ N int }
+	for _, c := range []struct{ body, refused, taken string }{ // "" is no error
+		{`{"n":1}`, "", ""},
+		{`{"n":1}` + "\n ", "", ""},
+		{`{"n":1} x`, "after top-level value", ""},
+		{`{"n":1}{"n":2}`, "after top-level value", ""},
+		{`{"n":1}` + strings.Repeat(" ", 200), "too large", ""},
+		{"", "EOF", "EOF"},
+		{" \n", "EOF", "EOF"},
+		{`{"n"`, "unexpected end of JSON input", "unexpected EOF"},
+		{`{"n":"x"}`, "cannot unmarshal", "cannot unmarshal"},
+		{`{"x":"` + strings.Repeat("a", 200) + `"}`, "too large", "too large"},
+	} {
+		for _, o := range []struct {
+			options []Options
+			want    string
+		}{{nil, c.refused}, {[]Options{{TextAfterBody: true}}, c.taken}} {
+			var got thing
+			var err error
+			Handler(nil, func(_ context.Context, call Call) (Answer, error) {
+				got, err = Body[thing](call, 100)
+				return Empty(http.StatusNoContent), nil
+			}, o.options...).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body)))
+			if o.want == "" && (err != nil || got.N != 1) || o.want != "" && (err == nil || !strings.Contains(err.Error(), o.want)) {
+				t.Errorf("%.20q with %+v: %+v, %v, want %q", c.body, o.options, got, err, o.want)
+			}
+		}
 	}
-	Handler(nil, func(_ context.Context, c Call) (Answer, error) {
-		if v, err := OptionalBody[int](c, 10); v != nil || err != nil {
-			t.Errorf("the optional body is %v, %v", v, err)
+}
+
+func TestACallWithoutABody(t *testing.T) {
+	for _, o := range []Options{{}, {TextAfterBody: true}} {
+		for _, body := range []io.Reader{nil, strings.NewReader("")} {
+			r, err := http.NewRequest(http.MethodPost, "/", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			Handler(nil, func(_ context.Context, c Call) (Answer, error) {
+				if v, err := OptionalBody[int](c, 10); v != nil || err != nil {
+					t.Errorf("the optional body is %v, %v", v, err)
+				}
+				if _, err := Body[int](c, 10); !errors.Is(err, io.EOF) {
+					t.Errorf("a missing body: %v", err)
+				}
+				return Empty(http.StatusNoContent), nil
+			}, o).ServeHTTP(httptest.NewRecorder(), r)
 		}
-		if _, err := Body[int](c, 10); err == nil {
-			t.Error("a missing body is a body")
+	}
+}
+
+func TestHowAnAnswerIsWritten(t *testing.T) {
+	body := map[string]any{"a": "<&>", "raw": json.RawMessage(`{"b": "<"}`)}
+	for _, c := range []struct {
+		options []Options
+		want    string
+	}{
+		{nil, `{"a":"\u003c\u0026\u003e","raw":{"b":"\u003c"}}` + "\n"},
+		{[]Options{{NoNewline: true}}, `{"a":"\u003c\u0026\u003e","raw":{"b":"\u003c"}}`},
+		{[]Options{{PlainHTML: true}}, `{"a":"<&>","raw":{"b":"<"}}` + "\n"},
+		{[]Options{{NoNewline: true, PlainHTML: true}}, `{"a":"<&>","raw":{"b":"<"}}`},
+	} {
+		for status, serve := range map[int]func(context.Context, Call) (Answer, error){
+			http.StatusOK:                  func(context.Context, Call) (Answer, error) { return JSON(http.StatusOK, body), nil },
+			http.StatusInternalServerError: func(context.Context, Call) (Answer, error) { return Answer{}, errors.New("x") },
+		} {
+			w := httptest.NewRecorder()
+			Handler(func(*http.Request, error) any { return body }, serve, c.options...).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+			if w.Code != status || w.Body.String() != c.want {
+				t.Errorf("%+v: %d %q, want %d %q", c.options, w.Code, w.Body, status, c.want)
+			}
 		}
-		return Empty(http.StatusNoContent), nil
-	}).ServeHTTP(httptest.NewRecorder(), r)
+	}
+}
+
+func TestAServiceHasOneOptions(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("two were taken")
+		}
+	}()
+	Handler(nil, nil, Options{}, Options{})
 }
 
 func TestAnyCase(t *testing.T) {
@@ -66,7 +216,7 @@ func TestAnyCase(t *testing.T) {
 		}
 		return s, nil
 	}
-	call(t, "/?a=+open&b=shut", func(c Call) {
+	call(t, "/?a=open&b=shut", func(c Call) {
 		read := func(name string) (string, error) {
 			v, err := OrZero(c, "query", name, parse)
 			return AnyCase(parse, v, err)

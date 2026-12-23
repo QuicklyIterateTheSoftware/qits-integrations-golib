@@ -69,6 +69,7 @@ paths:
       - { name: view, in: query, schema: { type: string, enum: [full, brief] } }
       - { name: state, in: query, schema: { type: array, items: { $ref: "#/components/schemas/SameState" } } }
       - { name: limit, in: query, schema: { type: integer } }
+      - { name: text, in: query, schema: { type: string } }
       - { name: X-Mode, in: header, required: true, schema: { $ref: "#/components/schemas/Mode" } }
       - $ref: "#/components/parameters/Verbose"
       responses:
@@ -81,6 +82,7 @@ paths:
       responses:
         "204": { description: Done. }
         "409":
+          x-qits-empty: the thing is locked
           content: { application/json: { schema: { oneOf: [ { $ref: "#/components/schemas/Error" }, { $ref: "#/components/schemas/Base" } ] } } }
   /things/{id}/files/{file}:
     get:
@@ -137,6 +139,10 @@ func TestGenerate(t *testing.T) {
 		"func (c PutThingCall) Body(limit int64) (Thing, error) {",
 		"func GetThing404(body Error) GetThingAnswer {",
 		"func PutThing204() PutThingAnswer {",
+		"// PutThing409Empty answers 409 without a body: the thing is locked func PutThing409Empty() PutThingAnswer { return PutThingAnswer{apicall.Empty(409)} }",
+		"func (c GetThingCall) Text() string {",
+		`func (c GetThingCall) HasText() bool { return c.isGetThingCall.Given("query", "text") }`,
+		"gate apicall.Gate, fail apicall.Failure, options ...apicall.Options) {",
 		"func PutThing409AsError(body Error) PutThingAnswer {",
 		"func PutThing409AsBase(body Base) PutThingAnswer {",
 		`Pattern: "GET /things/{id}/files/{file...}"`,
@@ -200,6 +206,8 @@ func TestGenerateRefuses(t *testing.T) {
 		{"an answer that is no JSON", operation(b + `responses: { "200": { content: { text/event-stream: {} } } }`), "x-qits-raw with the reason"},
 		{"an answer without a schema", operation(b + `responses: { "200": { content: { application/json: {} } } }`), "has no schema"},
 		{"an answer that is not there", operation(b + `responses: { "200": { $ref: "#/components/responses/X" } }`), "not among the document's responses"},
+		{"an empty answer that never has a body", operation(b + `responses: { "200": { x-qits-empty: sometimes } }`), "needs a body beside its x-qits-empty"},
+		{"an empty answer without a reason", operation(b + `responses: { "200": { x-qits-empty: true, content: { application/json: { schema: { type: string } } } } }`), "needs a body beside its x-qits-empty"},
 		{"a raw operation without a reason", operation(b + "x-qits-raw: true, " + ok), "needs a reason"},
 		{"a path parameter nobody declares", operation(ok), "has no path parameter b"},
 		{"a cookie", operation("parameters: [{ name: b, in: path, schema: { type: string } }, { name: c, in: cookie, schema: { type: string } }], " + ok), "is not read"},

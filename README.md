@@ -1423,6 +1423,41 @@ apigen.RegisterThings(mux, handlers, gate, failed) // failed is the body of a 50
 - `answer.With(name, value)` sets a header. Headers are not held to the document.
 - What a gate or a middleware answers itself (401, 403) is not held to it either.
 
+### How calls are read and answers written
+
+A service states this once, to its `Register` functions. Nothing stated is right for a new service:
+
+```go
+var wire = apicall.Options{NoNewline: true}
+
+apigen.RegisterThings(mux, handlers, gate, failed, wire)
+```
+
+| Option | Without it | With it |
+|---|---|---|
+| `LooseParameters` | `?limit=` is given and empty: an error (`apicall.ErrEmpty`), never "not given". Spaces are not stripped. | A parameter that is no string loses the spaces around it, and an empty one counts as not given. |
+| `TextAfterBody` | A body that goes on after its JSON is an error. | Its first JSON value is taken, and the rest is left unread. |
+| `NoNewline` | An answer ends with a newline. | It ends with its JSON. |
+| `PlainHTML` | `<`, `>` and `&` are written as `\u003c`, `\u003e` and `\u0026`. | They are written as they are. |
+
+A string parameter is never an error; `call.HasName()` says whether an empty one was given.
+
+### A body that is there only sometimes
+
+The document gives the status its body, and says beside it when there is none:
+
+```yaml
+"400":
+  description: The body is no request
+  x-qits-empty: The body is no JSON
+  content:
+    application/json:
+      schema: { $ref: "#/components/schemas/Problem" }
+```
+
+`CreateThing400(body)` and `CreateThing400Empty()` are then its two answers. A status that never has
+a body has no `content`, and needs no mark.
+
 ### In the release recipe
 
 `check` includes `diff` and needs no setup in the repository: it passes where there is no `go.mod`.

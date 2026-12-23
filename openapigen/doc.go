@@ -40,10 +40,19 @@
 //
 // A call has a method per parameter, and Body(limit). One that can fail
 // returns an error, and the handler decides what to answer: nothing is
-// answered for it. An answer is made only by MintToken201(body) and its like,
+// answered for it. A parameter that is given and empty ("?dryRun=") is no
+// absent one: it is an error for every type but a string, and a string's
+// HasName tells the two apart. An answer is made only by MintToken201(body) and its like,
 // one for each status the document has, with that status' body. An error is a
 // 500, its body the service's (apicall.Failure); so is an answer that cannot be
 // written, as it is encoded before the status is sent.
+//
+// The Register functions take one apicall.Options, for a service whose callers
+// know another way of reading parameters and bodies or of writing answers.
+//
+// A status whose body is there only sometimes has the body in its content, and
+// x-qits-empty: <when there is none> beside it. MintToken400Empty() is then
+// the answer without one.
 //
 // An operation that cannot be typed (an event stream, a file, a web socket)
 // says why in the document, x-qits-raw: <reason>, and is then a plain

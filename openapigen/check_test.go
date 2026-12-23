@@ -222,11 +222,20 @@ func main() {
 	call("GET", "/things/1", "")
 	answer(apigen.GetThing404(apigen.Error{Error: "x"}), errors.New("broken"))
 	call("GET", "/things/1", "")
+	call("GET", "/things/1?limit=", "")
 	call("PUT", "/things/1", "{\"state\":\"ACTIVE\",\"body\":[1, 2]}")
+	call("PUT", "/things/1", "{\"state\":\"ACTIVE\",\"body\":[1, 2]} and more")
 	call("PUT", "/things/1", "{\"state\":\"FOO\"}")
 	call("PUT", "/things/1", "{")
 	call("PUT", "/things/1", strings.Repeat(" ", 200))
 	call("GET", "/things/", "")
+	call("PUT", "/things/locked", "{}")
+	// The same service, saying otherwise once.
+	mux = http.NewServeMux()
+	apigen.RegisterBigThings(mux, scripted{}, apicall.Open, func(*http.Request, error) any { return "<" },
+		apicall.Options{LooseParameters: true, TextAfterBody: true, NoNewline: true, PlainHTML: true})
+	call("GET", "/things/1?limit=", "")
+	call("PUT", "/things/1", "{\"state\":\"ACTIVE\",\"body\":[1, 2]} and more")
 }
 
 var (
@@ -237,10 +246,16 @@ var (
 type scripted struct{ service }
 
 func (scripted) GetThing(_ context.Context, call apigen.GetThingCall) (apigen.GetThingAnswer, error) {
+	if limit, err := call.Limit(); limit != nil || err != nil {
+		return apigen.GetThing404(apigen.Error{Error: err.Error()}), nil
+	}
 	return given, failure
 }
 
 func (scripted) PutThing(_ context.Context, call apigen.PutThingCall) (apigen.PutThingAnswer, error) {
+	if call.ID() == "locked" {
+		return apigen.PutThing409Empty(), nil
+	}
 	body, err := call.Body(100)
 	var enum *apicall.EnumError
 	var large *http.MaxBytesError
@@ -268,11 +283,16 @@ func (scripted) PutThing(_ context.Context, call apigen.PutThingCall) (apigen.Pu
 500 application/json {"failed":"json: error calling MarshalText for type *apigen.State: \"\" is no value of the enum State"}
 500 application/json {"failed":"apicall: the handler gave no answer"}
 500 application/json {"failed":"broken"}
+404 application/json {"error":"the query parameter limit: it is empty"}
 204  
+409 application/json {"error":"unreadable"}
 409 application/json {"error":"enum State FOO"}
 409 application/json {"error":"unreadable"}
 409 application/json {"error":"large"}
 200 application/json []
+409  
+500 application/json "<"
+204  
 `
 	if string(out) != want {
 		t.Errorf("got\n%s\nwant\n%s", out, want)
