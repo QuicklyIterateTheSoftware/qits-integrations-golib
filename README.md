@@ -1480,6 +1480,7 @@ apigen.RegisterThings(mux, handlers, gate, failed, wire)
 | Option | Without it | With it |
 |---|---|---|
 | `LooseParameters` | `?limit=` is given and empty: an error (`apicall.ErrEmpty`), never "not given". Spaces are not stripped. | A parameter that is no string loses the spaces around it, and an empty one counts as not given. |
+| `ShortBooleans` | A boolean is `true` or `false`, in any case; `1`, `t` and any other word is an error. | `1` and `t` are true, `0` and `f` are false too. Only for a service that took them before its API was generated. |
 | `TextAfterBody` | A body that goes on after its JSON is an error. | Its first JSON value is taken, and the rest is left unread. |
 | `NoNewline` | An answer ends with a newline. | It ends with its JSON. |
 | `PlainHTML` | `<`, `>` and `&` are written as `\u003c`, `\u003e` and `\u0026`. | They are written as they are. |

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,55 @@ func TestAnEmptyParameterIsNotAnAbsentOne(t *testing.T) {
 			}, o.options...)
 		}
 	}
+}
+
+func TestABooleanIsTrueOrFalseAndNothingElse(t *testing.T) {
+	for _, c := range []struct {
+		value         string
+		strict, short string
+	}{
+		{"true", "true", "true"}, {"TRUE", "true", "true"}, {"tRuE", "true", "true"},
+		{"false", "false", "false"}, {"False", "false", "false"}, {"FALSE", "false", "false"},
+		{"1", "error", "true"}, {"t", "error", "true"}, {"T", "error", "true"},
+		{"0", "error", "false"}, {"f", "error", "false"}, {"F", "error", "false"},
+		{"yes", "error", "error"}, {"no", "error", "error"}, {"on", "error", "error"}, {"2", "error", "error"},
+		{"truex", "error", "error"}, {"%20true", "error", "error"}, {"true%20", "error", "error"}, {"null", "error", "error"},
+	} {
+		for _, o := range []struct {
+			options Options
+			want    string
+		}{{Options{}, c.strict}, {Options{ShortBooleans: true}, c.short}} {
+			call(t, "/?force="+c.value+"&all=true&all="+c.value, func(call Call) {
+				said := func(v bool, err error) string {
+					var wrong *ParameterError
+					if errors.As(err, &wrong) && call.Text("query", "force") == wrong.Value {
+						return "error"
+					}
+					return strconv.FormatBool(v)
+				}
+				v, err := Optional(call, "query", "force", Bool)
+				if got := said(v != nil && *v, err); got != o.want {
+					t.Errorf("force=%s with %+v is %s, want %s", c.value, o.options, got, o.want)
+				}
+				all, err := List(call, "all", Bool)
+				if got := said(len(all) == 2 && all[1], err); got != o.want {
+					t.Errorf("the second all=%s with %+v is %s, want %s", c.value, o.options, got, o.want)
+				}
+				if v != nil && err != nil {
+					t.Errorf("force=%s is an error with a value", c.value)
+				}
+			}, o.options)
+		}
+	}
+	// The option is for booleans alone.
+	call(t, "/?n=t&s=1", func(call Call) {
+		if _, err := Optional(call, "query", "n", Int32); err == nil {
+			t.Error("t is a number")
+		}
+		if s := call.Text("query", "s"); s != "1" {
+			t.Errorf("the text 1 is %q", s)
+		}
+	}, Options{ShortBooleans: true})
 }
 
 func TestEveryTypedParameterRefusesAnEmptyOne(t *testing.T) {

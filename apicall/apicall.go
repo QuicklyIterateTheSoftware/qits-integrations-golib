@@ -48,6 +48,11 @@ type Options struct {
 	// around it, and an empty one ("?limit=") as if it were not given.
 	// Without it an empty one is an error, ErrEmpty.
 	LooseParameters bool
+	// ShortBooleans reads 1 and t as true and 0 and f as false too. It is for a
+	// service whose callers could send them before its API was generated, and
+	// for no other: without it they are an error, as a stray word must never
+	// force or remove anything.
+	ShortBooleans bool
 	// TextAfterBody takes the first JSON value of a body and leaves what comes
 	// after it unread. Without it such a body is an error.
 	TextAfterBody bool
@@ -215,7 +220,13 @@ func read[T any](c Call, in, name, raw string, parse func(string) (T, error)) (*
 	if raw == "" {
 		return nil, &ParameterError{In: in, Name: name, Err: ErrEmpty}
 	}
-	v, err := parse(raw)
+	text := raw
+	if _, isBool := any(*new(T)).(bool); isBool && c.options.ShortBooleans {
+		if b, err := strconv.ParseBool(raw); err == nil {
+			text = strconv.FormatBool(b)
+		}
+	}
+	v, err := parse(text)
 	if err != nil {
 		return nil, &ParameterError{In: in, Name: name, Value: raw, Err: err}
 	}
@@ -237,7 +248,17 @@ func Float32(s string) (float32, error) {
 
 func Float64(s string) (float64, error) { return strconv.ParseFloat(s, 64) }
 
-func Bool(s string) (bool, error) { return strconv.ParseBool(s) }
+// Bool is true or false in any case. Nothing else is one: strconv.ParseBool
+// would take 1 and t for true.
+func Bool(s string) (bool, error) {
+	switch strings.ToLower(s) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("%q is neither true nor false", s)
+}
 
 func Time(s string) (time.Time, error) { return time.Parse(time.RFC3339Nano, s) }
 
