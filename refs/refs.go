@@ -9,7 +9,8 @@
 // which starts with the four built-ins:
 //
 //	release-request  <prefix>-rr-<n>   qits-ci-service-rr-12, qrels-rr-1
-//	idea             idea:<uuid>       idea:0192f3a4-...
+//	idea             <slug>-i-<n>      qits-i-12
+//	                 idea:<uuid>       idea:0192f3a4-...
 //	work-item        <slug>-<n>        qits-3639
 //	mention          @name             @desk, @tok-workspace-agent-01a25c7f
 //
@@ -17,9 +18,10 @@
 //
 // [Scan] returns non-overlapping references in text order. Where two kinds
 // match overlapping text the higher [Kind.Priority] wins (so
-// "qits-ci-service-rr-12" is a release request and never a work item, and an
-// "@name-12" is a mention), and at equal priority the earlier start wins. Inline
-// code spans (`...`) and fenced code blocks (``` or ~~~) are skipped entirely.
+// "qits-ci-service-rr-12" is a release request and "qits-i-12" an idea, never a
+// work item, and an "@name-12" is a mention), and at equal priority the earlier
+// start wins. Inline code spans (`...`) and fenced code blocks (``` or ~~~) are
+// skipped entirely.
 //
 // Go's regexp has no look-behind, so the built-in kinds check the characters
 // around a match by hand: ids are word-bounded, and a mention is not preceded
@@ -68,6 +70,9 @@ type Kind struct {
 	// accept, when set, is the by-hand check for what regexp cannot say: it
 	// gets the whole text and the match's byte range.
 	accept func(text string, start, end int) bool
+	// priority, when set, is Priority for one match, from its submatches: for
+	// a kind whose forms do not all rank the same.
+	priority func(m []string) int
 }
 
 // Registry is a set of kinds. The zero value is empty; [NewRegistry] returns
@@ -153,7 +158,11 @@ func (r *Registry) Scan(text string) []Ref {
 				if k.Value != nil {
 					v = k.Value(m)
 				}
-				cands = append(cands, candidate{Ref{Kind: k.Name, Text: text[s:e], Start: s, End: e, Value: v}, k.Priority, ki})
+				prio := k.Priority
+				if k.priority != nil {
+					prio = k.priority(m)
+				}
+				cands = append(cands, candidate{Ref{Kind: k.Name, Text: text[s:e], Start: s, End: e, Value: v}, prio, ki})
 			}
 			// Step one rune on, so a rejected or overlapped start still lets
 			// a later start inside this match be found.
@@ -219,11 +228,26 @@ const (
 func builtins() []Kind {
 	return []Kind{
 		{
+			// Two forms: the uuid (m[1]) and the logical id, whose value is
+			// the id as written.
 			Name:     KindIdea,
-			Pattern:  regexp.MustCompile(`idea:(` + uuidPattern + `)`),
+			Pattern:  regexp.MustCompile(`idea:(` + uuidPattern + `)|` + slugPattern + `-i-[0-9]{1,18}`),
 			Priority: 40,
-			Value:    func(m []string) string { return strings.ToLower(m[1]) },
-			accept:   wordBounded,
+			Value: func(m []string) string {
+				if m[1] == "" {
+					return m[0]
+				}
+				return strings.ToLower(m[1])
+			},
+			accept: wordBounded,
+			// The logical id beats a work item, but "@qits-i-12" stays a
+			// mention, like "@name-12".
+			priority: func(m []string) int {
+				if m[1] == "" {
+					return 15
+				}
+				return 40
+			},
 		},
 		{
 			Name:     KindReleaseRequest,

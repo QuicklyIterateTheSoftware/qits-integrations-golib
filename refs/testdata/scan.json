@@ -57,5 +57,37 @@
     {"kind": "mention", "text": "@desk", "value": "desk"},
     {"kind": "idea", "text": "idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f", "value": "0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f"},
     {"kind": "release-request", "text": "qits-ci-service-rr-3", "value": "qits-ci-service-rr-3"},
-    {"kind": "work-item", "text": "qits-3639", "value": "qits-3639"}]}
+    {"kind": "work-item", "text": "qits-3639", "value": "qits-3639"}]},
+  {"text": "see qits-i-12", "refs": [{"kind": "idea", "text": "qits-i-12", "value": "qits-i-12"}]},
+  {"text": "QITS-i-12 as written", "refs": [{"kind": "idea", "text": "QITS-i-12", "value": "QITS-i-12"}]},
+  {"text": "my-long-app-i-7 and web2-i-1", "refs": [
+    {"kind": "idea", "text": "my-long-app-i-7", "value": "my-long-app-i-7"},
+    {"kind": "idea", "text": "web2-i-1", "value": "web2-i-1"}]},
+  {"text": "(qits-i-1), [qits-i-2]; qits-i-3.", "refs": [
+    {"kind": "idea", "text": "qits-i-1", "value": "qits-i-1"},
+    {"kind": "idea", "text": "qits-i-2", "value": "qits-i-2"},
+    {"kind": "idea", "text": "qits-i-3", "value": "qits-i-3"}]},
+  {"text": "qits-12 qits-i-12 qits-13", "refs": [
+    {"kind": "work-item", "text": "qits-12", "value": "qits-12"},
+    {"kind": "idea", "text": "qits-i-12", "value": "qits-i-12"},
+    {"kind": "work-item", "text": "qits-13", "value": "qits-13"}]},
+  {"text": "qits-i12 qits-ii-12 qits-I-12 i-12 qits-i-x-12", "refs": [
+    {"kind": "work-item", "text": "qits-ii-12", "value": "qits-ii-12"},
+    {"kind": "work-item", "text": "qits-I-12", "value": "qits-I-12"},
+    {"kind": "work-item", "text": "i-12", "value": "i-12"},
+    {"kind": "work-item", "text": "qits-i-x-12", "value": "qits-i-x-12"}]},
+  {"text": "qits-i-12-foo qits-i-12x qits-i-12_ x_qits-i-12 -qits-i-12 qits-i-12-", "refs": []},
+  {"text": "qits-i-12-3 qits-i-12-rr-4", "refs": [
+    {"kind": "work-item", "text": "qits-i-12-3", "value": "qits-i-12-3"},
+    {"kind": "release-request", "text": "qits-i-12-rr-4", "value": "qits-i-12-rr-4"}]},
+  {"text": "qits-rr-i-12", "refs": [{"kind": "idea", "text": "qits-rr-i-12", "value": "qits-rr-i-12"}]},
+  {"text": "qits-i-1234567890123456789", "refs": []},
+  {"text": "qits-i-123456789012345678", "refs": [{"kind": "idea", "text": "qits-i-123456789012345678", "value": "qits-i-123456789012345678"}]},
+  {"text": "@qits-i-12 is a mention", "refs": [{"kind": "mention", "text": "@qits-i-12", "value": "qits-i-12"}]},
+  {"text": "@first.qits-i-12 too", "refs": [{"kind": "mention", "text": "@first.qits-i-12", "value": "first.qits-i-12"}]},
+  {"text": "`qits-i-12` in code", "refs": []},
+  {"text": "idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f is qits-i-12, not idea:qits-i-13", "refs": [
+    {"kind": "idea", "text": "idea:0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f", "value": "0192f3a4-1b2c-7d3e-8f40-5a6b7c8d9e0f"},
+    {"kind": "idea", "text": "qits-i-12", "value": "qits-i-12"},
+    {"kind": "idea", "text": "qits-i-13", "value": "qits-i-13"}]}
 ]

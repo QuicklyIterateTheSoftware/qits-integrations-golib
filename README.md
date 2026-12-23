@@ -18,7 +18,7 @@ std-lib-first packages.
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
-| `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
+| `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `qits-i-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
 | `publishes` | For tests only: which events a piece of a test published, by name. `Recorder` is the event bus's publish observer, with a window (`Start`, `Stop`); the golden-master replay records each request's publishes with it. | qits-eventstream's `PublishObserver`, qits-eventstream-contracts' `PublishedEvents` |
 | `pgtest` | For tests only: one embedded Postgres shared by every test process on the machine (or the server `QITS_PGTEST_DSN` names), zonky's binaries through qits-mirror, a database of its own per process and per `Database` call. A test without its database fails; it never skips. | zonky's embedded-postgres in the services' tests |
 | `contracts` | For tests only: the contract tooling. Verification of the published consumer pacts, consumer pacts written by tests (with the `auth` and eventstream kits), the call guard, the golden-master replay and the OpenAPI check. | pact-jvm's junit5 provider, qits-pact-consumer, the call-guard tests, the golden-master recorders, OpenApiSchemaExportTest |
@@ -878,10 +878,11 @@ any version.
 
 `refs.Scan(text)` returns the references a text makes: non-overlapping, in text
 order, never inside an inline code span or a fenced block. Built-in kinds are
-`release-request` (`<prefix>-rr-<n>`), `idea` (`idea:<uuid>`, value lower-cased),
-`work-item` (`<slug>-<n>`) and `mention` (`@name`, value lower-cased, never
-inside an email address). Where kinds overlap the higher `Priority` wins, so a
-release request is never also a work item. `refs.Mentions(text)` gives the
+`release-request` (`<prefix>-rr-<n>`), `idea` (`<slug>-i-<n>`, value as written,
+or `idea:<uuid>`, value the lower-cased uuid), `work-item` (`<slug>-<n>`) and
+`mention` (`@name`, value lower-cased, never inside an email address). Where
+kinds overlap the higher `Priority` wins, so a release request or an idea is
+never also a work item. `refs.Mentions(text)` gives the
 deduplicated mention values in first-seen order. `refs.Register(Kind{...})` adds
 a kind to the default registry; tests use `refs.NewRegistry()` to stay clear of
 it. Golden cases: `refs/testdata/scan.json`.
