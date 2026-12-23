@@ -6,6 +6,8 @@ package toggles
 import (
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -78,5 +80,111 @@ func TestRedirectRule(t *testing.T) {
 	}
 	if err := check(req("https://git.qits.example.org/b"), via); err == nil {
 		t.Fatal("an eleventh redirect was followed")
+	}
+}
+
+// TestNoBearerToAPublicHost: listed as allowed or not (qits-5005).
+func TestNoBearerToAPublicHost(t *testing.T) {
+	publicHostCases(t, "bearer", func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed := []string{u.Scheme + "://" + u.Host, u.Host}
+		if BearerAllowed(u, "example.org", listed) {
+			return "sent"
+		}
+		if BearerAllowed(u, "example.org", nil) {
+			t.Errorf("%s gets the bearer only when it is not listed", raw)
+		}
+		return "refused"
+	})
+}
+
+// TestARedirectToAPublicHostLosesTheBearer: also when the client's own rule
+// would keep it, for a host below the first one, and on the hop after that.
+func TestARedirectToAPublicHostLosesTheBearer(t *testing.T) {
+	listed := []string{"https://example.org", "https://public.example.org", "https://a.public.example.org"}
+	c := &http.Client{CheckRedirect: keepBearerOnRedirect("example.org", listed)}
+	seen := map[string]string{}
+	c.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		seen[r.URL.String()] = r.Header.Get("Authorization")
+		next := map[string]string{
+			"https://example.org/":         "https://public.example.org/1",
+			"https://public.example.org/1": "https://public.example.org/2",
+			"https://public.example.org/2": "https://a.public.example.org/",
+		}[r.URL.String()]
+		res := &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody, Request: r}
+		if next != "" {
+			res.StatusCode = http.StatusTemporaryRedirect
+			res.Header.Set("Location", next)
+		}
+		return res, nil
+	})
+	req, err := http.NewRequest(http.MethodGet, "https://example.org/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer t")
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if len(seen) != 4 || seen["https://example.org/"] != "Bearer t" {
+		t.Fatalf("requests: %v", seen)
+	}
+	delete(seen, "https://example.org/")
+	for u, sent := range seen {
+		if sent != "" {
+			t.Errorf("%s got the bearer", u)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// publicHostCases runs check on every line of kind in the table that
+// qits-integrations-quarkus-javalib tests too (testdata/public-hosts.tsv).
+func publicHostCases(t *testing.T, kind string, check func(input string) string) {
+	t.Helper()
+	raw, err := os.ReadFile("../testdata/public-hosts.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for line := range strings.Lines(string(raw)) {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(line, "\n"), "\t")
+		if len(cells) != 3 {
+			t.Fatalf("%q does not have three cells", line)
+		}
+		if cells[0] != kind {
+			continue
+		}
+		ran++
+		if got := check(cells[1]); got != cells[2] {
+			t.Errorf("%s %q: %s, want %s", kind, cells[1], got, cells[2])
+		}
+	}
+	if ran == 0 {
+		t.Fatalf("no line of kind %s", kind)
+	}
+}
+
+func TestPublicHostTable(t *testing.T) {
+	publicHostCases(t, "host", func(host string) string {
+		if isPublicHost(host, "example.org") {
+			return "public"
+		}
+		return "other"
+	})
+	t.Setenv("QITS_DOMAIN", " Example.org. ")
+	if !isPublicHost("acme.public.example.org", "") {
+		t.Error("QITS_DOMAIN is not used when the domain is empty")
 	}
 }

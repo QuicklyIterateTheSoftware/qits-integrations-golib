@@ -3,7 +3,11 @@ package auth
 // This file is the same in auth and cors (only the package line differs), as
 // origin.go is.
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 func TestOriginRuleEdges(t *testing.T) {
 	for origin, want := range map[string]bool{
@@ -64,7 +68,7 @@ func TestThePublicHostIsKnown(t *testing.T) {
 		"a.public.qits.example.org":  true,
 		"public.qits.example.org.ev": false,
 		"ci.qits.example.org":        false,
-		"public.example.org":         false,
+		"public.example.org":         true, // qits-5005
 		"xpublic.qits.example.org":   false,
 	} {
 		if got := isPublicHost(host, "example.org"); got != want {
@@ -94,5 +98,58 @@ func TestLoopbackRuleEdges(t *testing.T) {
 		if got := isLoopback(origin); got != want {
 			t.Errorf("isLoopback(%q) = %v, want %v", origin, got, want)
 		}
+	}
+}
+
+// TestAPublicHostIsNoOrigin: qits-5005.
+func TestAPublicHostIsNoOrigin(t *testing.T) {
+	publicHostCases(t, "origin", func(origin string) string {
+		if admitsOrigin(origin, "example.org") {
+			return "admitted"
+		}
+		return "refused"
+	})
+}
+
+// publicHostCases runs check on every line of kind in the table that
+// qits-integrations-quarkus-javalib tests too (testdata/public-hosts.tsv).
+func publicHostCases(t *testing.T, kind string, check func(input string) string) {
+	t.Helper()
+	raw, err := os.ReadFile("../testdata/public-hosts.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for line := range strings.Lines(string(raw)) {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(line, "\n"), "\t")
+		if len(cells) != 3 {
+			t.Fatalf("%q does not have three cells", line)
+		}
+		if cells[0] != kind {
+			continue
+		}
+		ran++
+		if got := check(cells[1]); got != cells[2] {
+			t.Errorf("%s %q: %s, want %s", kind, cells[1], got, cells[2])
+		}
+	}
+	if ran == 0 {
+		t.Fatalf("no line of kind %s", kind)
+	}
+}
+
+func TestPublicHostTable(t *testing.T) {
+	publicHostCases(t, "host", func(host string) string {
+		if isPublicHost(host, "example.org") {
+			return "public"
+		}
+		return "other"
+	})
+	t.Setenv("QITS_DOMAIN", " Example.org. ")
+	if !isPublicHost("acme.public.example.org", "") {
+		t.Error("QITS_DOMAIN is not used when the domain is empty")
 	}
 }

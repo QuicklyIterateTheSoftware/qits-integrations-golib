@@ -121,7 +121,7 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	issued := c.now()
-	res, err := client.Do(req)
+	res, err := refusePublicHosts(client).Do(req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("auth: token request to %s: %w", redactURL(c.TokenURL), err)
 	}

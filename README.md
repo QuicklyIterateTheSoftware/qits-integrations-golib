@@ -154,8 +154,8 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   lenient reader also accepts (after `,` or whitespace, another case, a second
   `Cookie` line), the request has no session, because a host under the domain
   can plant a second cookie that browsers send first. A request whose `Host`
-  or `X-Forwarded-Host` is qits-public's `public.qits.<domain>` (what
-  `publicclaim` sets) has no session, whatever cookie it carries, so a
+  or `X-Forwarded-Host` is a public host (see `httpx`; `publicclaim` sets
+  `public.qits.<domain>`) has no session, whatever cookie it carries, so a
   configured `CookieName` needs no entry in `publicclaim`'s `PlatformCookies`
   for the gate's sake. It is introspected at `<idp>/api/sessions/introspect` with the service's
   own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
@@ -164,8 +164,10 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   OPTIONS, that relies on the cookie alone gets 403 unless its `Origin`
   (without one, on a navigation, its `Referer`) is a private platform page
   (see `cors`); a loopback page never counts for the cookie. The return host
-  is never qits-public's `public.qits.<domain>`; that name falls back to
-  `qits.<domain>`. A 401 never names qits-public's host as a realm.
+  is never a public host; such a name falls back to `qits.<domain>`. A 401
+  never names a public host as a realm. The calls to idp (`Normalizer`,
+  `SessionGate`, `ClientCredentials`) go to no public host, not even after a
+  redirect: they carry a client secret, a session cookie or a token.
 
 The service's own `Validator.Middleware(roles…)` stays as it is behind them.
 `Normalizer` without a `Validator`, and `SessionGate` without the service's idp
@@ -513,9 +515,9 @@ private platform page, https and no port, is echoed with
 `Access-Control-Allow-Credentials`. A private page is the door
 `qits.<domain>`, or one application `<app>.qits.<domain>` (one label).
 Never admitted: the apex `<domain>` and `node.<domain>` (both resolve to the
-public address, where qits-public answers), qits-public's
-`public.qits.<domain>` (it serves the public internet and may be hostile) and
-any name under it, `Origin: null`, deeper names, and other projects' hosts.
+public address, where qits-public answers), the public hosts
+`public.<domain>` and `public.qits.<domain>` (they serve the public internet and
+may be hostile) and any name under them, `Origin: null`, deeper names, and other projects' hosts.
 The same rule decides the `SessionGate` origin check, the WebSocket bearer
 and the `SessionGate` login return host (any other host returns to
 `qits.<domain>`); a loopback page (`http://localhost[:port]`,
@@ -601,8 +603,14 @@ Content-Disposition, Link`.
   credential, so `Transport` attaches it only where `BearerAllowed` says: https
   on the default port to `qits.$QITS_DOMAIN` or `<app>.qits.$QITS_DOMAIN` with
   one label, plus the origins in `Transport.AllowedHosts` (for
-  example `http://dev-qits-idp:8080`). qits-public's `public.qits.$QITS_DOMAIN`
-  and every name under it never get the bearer, even when listed. Look-alikes (`qits.<domain>.evil.com`,
+  example `http://dev-qits-idp:8080`). **A public host never
+  gets the bearer, even when listed:** `public.$QITS_DOMAIN` (approved public
+  endpoints, qits-5005), `public.qits.$QITS_DOMAIN` (qits-public) and every name
+  under them, in any case, with a trailing dot, on any port. A host name with a
+  letter outside ASCII counts as public; write it in its `xn--` form. Without
+  `QITS_DOMAIN` no host is known to be public. An `Authorization` header the
+  caller sets itself is the caller's to answer for: `Transport` removes it only
+  after a redirect to another host. Look-alikes (`qits.<domain>.evil.com`,
   `evilqits.<domain>`), plain http and other ports get none, and no token is
   fetched for them. A redirect to another host carries no Authorization header,
   not even one the caller set. Do not use this client for outside URLs except

@@ -144,8 +144,9 @@ type Options struct {
 	PlatformCookies []string
 }
 
-// publicHostLabel is qits-public's label: it serves the public internet at
-// public.qits.<domain>, and it may be hostile (qits-3523). The same line is in
+// publicHostLabel is the label of the hosts that serve the public internet:
+// public.<domain> and every name under it (qits-5005), and qits-public's
+// public.qits.<domain> (qits-3523). They may be hostile. The same line is in
 // every file that decides whether a host is the platform's (publicHostRule in
 // the root test holds them equal).
 const publicHostLabel = "public"

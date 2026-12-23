@@ -37,6 +37,35 @@ func failureLevel(ctx context.Context, err error, level slog.Level) slog.Level {
 	return level
 }
 
+// errPublicHost means the address of idp, or a redirect from it, names a host
+// that serves the public internet (isPublicHost). No credential goes there.
+var errPublicHost = errors.New("a public host gets no platform credential")
+
+// refusePublicHosts returns client with every request to a public host
+// refused, also one that follows a redirect: a 307 repeats the body, which
+// holds a session cookie or a token.
+func refusePublicHosts(client *http.Client) *http.Client {
+	c := *client
+	base := c.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.Transport = refusePublic{base}
+	return &c
+}
+
+type refusePublic struct{ base http.RoundTripper }
+
+func (t refusePublic) RoundTrip(r *http.Request) (*http.Response, error) {
+	if isPublicHost(r.URL.Hostname(), "") {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, errPublicHost
+	}
+	return t.base.RoundTrip(r)
+}
+
 // idpCaller posts to idp and repeats a call that did not reach it.
 type idpCaller struct {
 	client *http.Client
@@ -50,7 +79,7 @@ func newIdpCaller(client *http.Client, window time.Duration) idpCaller {
 	if window == 0 {
 		window = DefaultIdpRetryWindow
 	}
-	return idpCaller{client: client, window: window}
+	return idpCaller{client: refusePublicHosts(client), window: window}
 }
 
 // post returns idp's status and body, or an error wrapping errIdpUnreachable
@@ -69,7 +98,7 @@ func (c idpCaller) post(ctx context.Context, url, authorization, contentType str
 			failed = err
 		}
 		unreachable := fmt.Errorf("%w: POST %s: %w", errIdpUnreachable, redactURL(url), failed)
-		if ctx.Err() != nil || time.Now().Add(backoff).After(deadline) {
+		if ctx.Err() != nil || errors.Is(err, errPublicHost) || time.Now().Add(backoff).After(deadline) {
 			return 0, nil, unreachable
 		}
 		select {

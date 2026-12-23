@@ -47,6 +47,10 @@ test runs or fails (owner ruling).
   `db/pgtest_test.go` and `entitydocs/pgtest_test.go` (`pgtestcopy_test.go`
   holds them equal). `origin.go`
   (the origin rule) is copied in auth and cors (`origin_test.go`).
+  **A public host is never the platform's** (`isPublicHost`, qits-5005): the
+  function is the same in `bearerhost.go` and `origin.go` (`publichost_test.go`)
+  and decides as qits-integrations-quarkus-javalib's `PublicHosts` does.
+  `testdata/public-hosts.tsv` is the same file in both repositories; change both.
   `chainseam.go` (the context key where httpx leaves the chain rule for
   auth, qits-3430) is copied in httpx and auth (`chainseam_test.go`).
   `callergone.go` (whether a request's caller has gone, qits-4800) is copied
