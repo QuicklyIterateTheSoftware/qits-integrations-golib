@@ -49,6 +49,8 @@ test runs or fails (owner ruling).
   (the origin rule) is copied in auth and cors (`origin_test.go`).
   `chainseam.go` (the context key where httpx leaves the chain rule for
   auth, qits-3430) is copied in httpx and auth (`chainseam_test.go`).
+  `callergone.go` (whether a request's caller has gone, qits-4800) is copied
+  in httpx and auth (`callergone_test.go`).
   `cgroupmem/read.go` is copied as `telemetry/cgroupread.go`, the reader
   behind `container.cpu.time` (`cgroupreadcopy_test.go`, qits-3830). Telemetry
   exports no `container.memory.*`: qits-system-goservice does, with

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ func (d *DockerRealm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		known, err := n.introspectToken(r.Context(), tok)
 		switch {
 		case err != nil:
-			n.log().Warn("the realm could not introspect a token", "error", err)
+			n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "the realm could not introspect a token", "error", err)
 			dockerError(w, http.StatusBadGateway, "UNAVAILABLE", "the identity provider could not be reached")
 		case known.refusal != "":
 			dockerError(w, http.StatusUnauthorized, "UNAUTHORIZED", "the identity provider refused this token")
@@ -64,7 +65,7 @@ func (d *DockerRealm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case IsRefusal(err):
 			dockerError(w, http.StatusUnauthorized, "UNAUTHORIZED", "the token is not valid")
 		case err != nil:
-			n.log().Warn("the realm could not check a JWT", "error", err)
+			n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "the realm could not check a JWT", "error", err)
 			dockerError(w, http.StatusBadGateway, "UNAVAILABLE", "the identity provider could not be reached")
 		default:
 			issue(w, jwt, remaining(expiryOf(claims), n.now()))
@@ -77,7 +78,7 @@ func (d *DockerRealm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	status, issued, expiresIn, err := grantCall(r.Context(), n.idp, n.base(), credential)
 	if err != nil {
-		n.log().Warn("the realm could not reach the idp", "error", err)
+		n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "the realm could not reach the idp", "error", err)
 		dockerError(w, http.StatusBadGateway, "UNAVAILABLE", "the identity provider could not be reached")
 		return
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -26,6 +27,15 @@ const (
 // It is answered 503, never 401: git's credential helper erases a stored
 // credential on a 401.
 var errIdpUnreachable = errors.New("auth: the identity provider could not be reached")
+
+// failureLevel is the level a failure to ask idp is logged at for the request
+// whose context is ctx: debug when its caller went away, else level.
+func failureLevel(ctx context.Context, err error, level slog.Level) slog.Level {
+	if callerGone(ctx, err) {
+		return slog.LevelDebug
+	}
+	return level
+}
 
 // idpCaller posts to idp and repeats a call that did not reach it.
 type idpCaller struct {
@@ -48,17 +58,23 @@ func newIdpCaller(client *http.Client, window time.Duration) idpCaller {
 func (c idpCaller) post(ctx context.Context, url, authorization, contentType string, body []byte) (int, []byte, error) {
 	deadline := time.Now().Add(c.window)
 	backoff := 200 * time.Millisecond
+	var failed error // why idp did not answer
 	for {
 		status, answer, err := c.once(ctx, url, authorization, contentType, body)
 		if err == nil {
 			return status, answer, nil
 		}
+		// A caller who leaves while idp is away does not hide that it is.
+		if failed == nil || ctx.Err() == nil {
+			failed = err
+		}
+		unreachable := fmt.Errorf("%w: POST %s: %w", errIdpUnreachable, redactURL(url), failed)
 		if ctx.Err() != nil || time.Now().Add(backoff).After(deadline) {
-			return 0, nil, fmt.Errorf("%w: POST %s: %v", errIdpUnreachable, redactURL(url), err)
+			return 0, nil, unreachable
 		}
 		select {
 		case <-ctx.Done():
-			return 0, nil, fmt.Errorf("%w: %v", errIdpUnreachable, ctx.Err())
+			return 0, nil, unreachable
 		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, 2*time.Second)

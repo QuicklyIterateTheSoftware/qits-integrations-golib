@@ -189,7 +189,7 @@ func (n *Normalizer) Middleware(next http.Handler) http.Handler {
 			n.challenge(w, r, refused.reason)
 			return
 		case err != nil:
-			n.log().Warn("a credential could not be checked; answered 503", "path", r.URL.Path, "error", err)
+			n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "a credential could not be checked; answered 503", "path", r.URL.Path, "error", err)
 			unavailable(w)
 			return
 		}
@@ -262,7 +262,7 @@ func (n *Normalizer) checkJWT(ctx context.Context, jwt string) (string, *Claims,
 		return "", nil, refusedBecause("the token is not valid")
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: %v", errIdpUnreachable, err)
+		return "", nil, fmt.Errorf("%w: %w", errIdpUnreachable, err)
 	}
 	return jwt, claims, nil
 }

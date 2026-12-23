@@ -226,10 +226,10 @@ func (g *SessionGate) introspect(ctx context.Context, cookie string) *Session {
 		// Not an answer: idp is away, as a redeploy looks.
 		moment := g.now()
 		if cached && moment.Before(known.freshUntil.Add(g.StaleGrace)) && moment.Before(known.session.ExpiresAt) {
-			g.log().Warn("the idp is unreachable; a cached session answers for a while longer", "error", err)
+			g.log().Log(ctx, failureLevel(ctx, err, slog.LevelWarn), "the idp is unreachable; a cached session answers for a while longer", "error", err)
 			return known.session
 		}
-		g.log().Error("could not introspect a session", "error", err)
+		g.log().Log(ctx, failureLevel(ctx, err, slog.LevelError), "could not introspect a session", "error", err)
 		return nil
 	}
 	if status != http.StatusOK || s == nil {
