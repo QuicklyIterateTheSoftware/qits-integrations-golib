@@ -58,6 +58,13 @@ type GoldenOptions struct {
 	// events published since its last call. It is called right before each
 	// request, to drop what the set-up published, and right after it.
 	Published func() []string
+	// PublishedEvents is Published with each event's payload: it returns the
+	// events published since its last call, in order. The payloads are recorded
+	// too, frozen as an answer is: one file per event, named by each operation's
+	// "events" in the index, which then says "payloadsRecorded": true. A
+	// consumer builds its message pact from them (GoldenMasters.EventPact). Set
+	// one of Publishes, Published and PublishedEvents.
+	PublishedEvents func() []PublishedEvent
 	// VolatileParams are params left out of the check against the params the
 	// index records. They are still expanded and frozen.
 	VolatileParams []string
@@ -85,6 +92,9 @@ func (o GoldenOptions) window() PublishWindow {
 	if o.Published != nil {
 		return drainWindow(o.Published)
 	}
+	if o.PublishedEvents != nil {
+		return &payloadWindow{drain: o.PublishedEvents}
+	}
 	return nil
 }
 
@@ -106,6 +116,7 @@ type goldenIndex struct {
 	FormatVersion     int           `json:"formatVersion"`
 	Provider          string        `json:"provider"`
 	PublishesRecorded bool          `json:"publishesRecorded"`
+	PayloadsRecorded  bool          `json:"payloadsRecorded"`
 	States            []goldenState `json:"states"`
 }
 
@@ -127,6 +138,7 @@ type goldenOperation struct {
 	ResponseHeaders map[string]string `json:"responseHeaders"`
 	File            *string           `json:"file"`
 	Publishes       []string          `json:"publishes"`
+	Events          []goldenEvent     `json:"events"`
 	Frozen          struct {
 		ListFilteredTo *string `json:"listFilteredTo"`
 	} `json:"frozen"`
@@ -201,6 +213,10 @@ func readGoldenIndex(t *testing.T, opts GoldenOptions) (goldenIndex, goldenSourc
 // index in Dir is written with them and "publishesRecorded": true, as the Java
 // recorders write it (writeIndexPublishes).
 //
+// With GoldenOptions.PublishedEvents the payload of each event is recorded and
+// compared too, in <state slug>/<operationId>.<Event>.json, frozen by the same
+// rules. An index that records payloads needs PublishedEvents.
+//
 // The index is otherwise the declaration and is never rewritten here. A Go
 // provider that takes over a Java one starts from the Java index and files, so
 // its consumers keep reading the same golden masters.
@@ -210,8 +226,11 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	if (opts.Setup == nil) == (opts.State == nil) {
 		t.Fatal("contracts: GoldenOptions needs exactly one of Setup and State")
 	}
-	if opts.Publishes != nil && opts.Published != nil {
-		t.Fatal("contracts: GoldenOptions.Publishes and GoldenOptions.Published both record the publishes; set one")
+	if countTrue(opts.Publishes != nil, opts.Published != nil, opts.PublishedEvents != nil) > 1 {
+		t.Fatal("contracts: GoldenOptions.Publishes, Published and PublishedEvents each record the publishes; set one")
+	}
+	if index.PayloadsRecorded && opts.PublishedEvents == nil && src.fsys == nil {
+		t.Fatal("contracts: the golden masters record the payloads of published events; set GoldenOptions.PublishedEvents, or nothing holds them to the code")
 	}
 	// The publishes are recorded where the index records them, and in a
 	// directory this provider writes, where the index is written with them.
@@ -220,6 +239,7 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 		window = nil
 	}
 	published := map[string][]string{}
+	events := map[string][]goldenEvent{} // of the operations whose payloads were recorded
 	served := map[string]bool{}
 	for _, op := range opts.Operations {
 		served[op] = true
@@ -234,15 +254,32 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 			}
 			recorded[op.OperationID] = true
 			if len(served) > 0 && !served[op.OperationID] {
+				for _, e := range op.Events {
+					named[e.File] = true
+				}
 				leftOut++
 				continue
 			}
 			replayed++
-			t.Run(state.Slug+"/"+op.OperationID, func(t *testing.T) {
-				if names, ok := replay(t, opts, window, src, index, state, op); ok {
-					published[state.Slug+"/"+op.OperationID] = names
+			key := state.Slug + "/" + op.OperationID
+			t.Run(key, func(t *testing.T) {
+				names, payloads, ok := replay(t, opts, window, src, index, state, op)
+				if !ok {
+					return
+				}
+				published[key] = names
+				if payloads != nil {
+					events[key] = payloads
 				}
 			})
+			// What was just recorded, or, unreplayed, what the index records.
+			payloads, ok := events[key]
+			if !ok {
+				payloads = op.Events
+			}
+			for _, e := range payloads {
+				named[e.File] = true
+			}
 		}
 	}
 	if len(served) > 0 {
@@ -257,7 +294,11 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 		return
 	}
 	if window != nil {
-		writeIndexPublishes(t, src.dir, raw, index.PublishesRecorded, published)
+		recordedBefore := index.PublishesRecorded && (opts.PublishedEvents == nil || index.PayloadsRecorded)
+		if opts.PublishedEvents == nil {
+			events = nil
+		}
+		writeIndexPublishes(t, src.dir, raw, recordedBefore, published, events)
 	}
 	_ = filepath.WalkDir(src.dir, func(file string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(file, ".json") {
@@ -357,8 +398,9 @@ func goldenRequest(t *testing.T, opts GoldenOptions, base string, params map[str
 }
 
 // replay replays one recorded interaction. With a window, it returns the
-// events the request published and true once they are recorded.
-func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) ([]string, bool) {
+// names of the events the request published and true once they are recorded,
+// and with GoldenOptions.PublishedEvents the recorded events (not nil).
+func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSource, index goldenIndex, state goldenState, op goldenOperation) ([]string, []goldenEvent, bool) {
 	base, params, tokens := setUpState(t, opts, state)
 	freeze := newFreezer(tokens...)
 	freeze.seed(params, state.Params)
@@ -422,25 +464,29 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 			t.Errorf("contracts: %s's %s header is %q frozen, the golden master records %q", op.OperationID, name, got, op.ResponseHeaders[name])
 		}
 	}
+	var events []goldenEvent
+	if w, ok := window.(*payloadWindow); ok && (src.fsys == nil || index.PayloadsRecorded) {
+		events = recordEvents(t, src, index, state, op, freeze, w.events)
+	}
 	if op.File == nil {
-		return published, recorded
+		return published, events, recorded
 	}
 	file := filepath.ToSlash(*op.File)
 	committed, err := src.read(file)
 	if src.fsys != nil {
 		compareReadOnly(t, op, state, file, committed, err, frozen)
-		return published, recorded
+		return published, events, recorded
 	}
 	if err == nil && !Updating() {
 		want, err := parseJSON(committed)
 		if err == nil && equalJSON(want, frozen) {
-			return published, recorded
+			return published, events, recorded
 		}
 	}
 	if failure := checkFile(filepath.Join(src.dir, filepath.FromSlash(file)), printJSON(frozen)); failure != "" {
 		t.Error(failure)
 	}
-	return published, recorded
+	return published, events, recorded
 }
 
 // compareReadOnly holds the frozen answer to a golden master of a module,
@@ -466,6 +512,16 @@ func eventNames(names []string) []string {
 	out := slices.Clone(names)
 	sort.Strings(out)
 	return slices.Compact(out)
+}
+
+func countTrue(conditions ...bool) int {
+	n := 0
+	for _, c := range conditions {
+		if c {
+			n++
+		}
+	}
+	return n
 }
 
 // withoutKeys is m without the named keys.

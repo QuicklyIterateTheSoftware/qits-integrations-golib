@@ -104,6 +104,9 @@ type ConsumerPact struct {
 	Via *Via
 	// Rows are the interactions.
 	Rows []Row
+	// Messages are the events of the provider the consumer listens for
+	// (GoldenMasters.EventPact).
+	Messages []Message
 	// Listeners are the ConsumerIDs of the durable listeners whose catch-up
 	// reads the rows hold (EventsPact sets them). Guard compares them with the
 	// eventstream.Listener literals in the code.
@@ -120,7 +123,8 @@ func (p ConsumerPact) File() string {
 
 // Merge joins the pacts that write the same file (File(): one consumer,
 // one provider, one library) into one, so two kits, or a kit and rows of the
-// service's own, can share a pact. Rows and listeners keep the order given;
+// service's own, can share a pact. Rows, messages and listeners keep the order
+// given;
 // the merged pact sits where the first of them was. Pacts of one file must
 // name the same Via; Run still fails on two rows with one description and
 // state.
@@ -143,6 +147,7 @@ func mergePacts(pacts []ConsumerPact) ([]ConsumerPact, error) {
 		if !ok {
 			at[p.File()] = len(out)
 			p.Rows = append([]Row(nil), p.Rows...)
+			p.Messages = append([]Message(nil), p.Messages...)
 			p.Listeners = append([]string(nil), p.Listeners...)
 			out = append(out, p)
 			continue
@@ -152,6 +157,7 @@ func mergePacts(pacts []ConsumerPact) ([]ConsumerPact, error) {
 			return nil, fmt.Errorf("contracts: two pacts write %s through different libraries or versions (%+v, %+v); they cannot be merged", p.File(), first.Via, p.Via)
 		}
 		first.Rows = append(first.Rows, p.Rows...)
+		first.Messages = append(first.Messages, p.Messages...)
 		first.Listeners = append(first.Listeners, p.Listeners...)
 	}
 	return out, nil
@@ -178,16 +184,24 @@ func sharedFiles(pacts []ConsumerPact) []string {
 // was sent to the recorded path and params (checkSent). Then it compares the
 // pact the rows make with the committed pacts/<File()>, or writes it when
 // QITS_GOLDEN_UPDATE=true. The release publishes the committed file.
+// Each message goes to the consumer's real listener and into the same file.
 func (p ConsumerPact) Run(t *testing.T) {
 	t.Helper()
-	if p.Consumer == "" || p.Provider == "" || len(p.Rows) == 0 {
-		t.Fatalf("contracts: a consumer pact needs a consumer, a provider and rows: %+v", p)
+	if p.Consumer == "" || p.Provider == "" || len(p.Rows)+len(p.Messages) == 0 {
+		t.Fatalf("contracts: a consumer pact needs a consumer, a provider and rows or messages: %+v", p)
 	}
 	seen := map[string]bool{}
 	for _, r := range p.Rows {
 		key := r.Description() + "\x00" + r.State
 		if seen[key] {
 			t.Fatalf("contracts: two rows share the description and state %q [%s]", r.Description(), r.State)
+		}
+		seen[key] = true
+	}
+	for _, m := range p.Messages {
+		key := m.Description() + "\x00" + m.State
+		if seen[key] {
+			t.Fatalf("contracts: two interactions share the description and state %q [%s]", m.Description(), m.State)
 		}
 		seen[key] = true
 	}
@@ -235,6 +249,9 @@ func (p ConsumerPact) Run(t *testing.T) {
 			}
 			checkSent(t, written, row, sent.requests())
 		})
+	}
+	for _, m := range p.Messages {
+		t.Run(m.Description(), func(t *testing.T) { p.runMessage(t, dir, m) })
 	}
 	if t.Failed() {
 		return

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,8 +31,12 @@ type Interaction struct {
 	// Description is the interaction's description, which the verifier filters on.
 	Description string
 	// OperationID is the provider operation the interaction calls, from its
-	// comments.references.qits-call.operationId; empty when it names none.
+	// comments.references.qits-call.operationId; for an event interaction the
+	// one that publishes the event; empty when it names none.
 	OperationID string
+	// Event is set for an event interaction (GoldenMasters.EventPact): its
+	// comments.references.qits-event and provider state.
+	Event *EventReference
 	// Raw is the interaction exactly as the pact file holds it.
 	Raw json.RawMessage
 }
@@ -112,8 +117,11 @@ func ReadPact(file string) (Pact, error) {
 	pact := Pact{File: file, Consumer: doc.Consumer.Name}
 	for _, r := range append(doc.Interactions, doc.Messages...) {
 		var i struct {
-			Description string `json:"description"`
-			Comments    struct {
+			Description    string `json:"description"`
+			ProviderStates []struct {
+				Name string `json:"name"`
+			} `json:"providerStates"`
+			Comments struct {
 				References map[string]map[string]any `json:"references"`
 			} `json:"comments"`
 		}
@@ -121,7 +129,23 @@ func ReadPact(file string) (Pact, error) {
 			return Pact{}, fmt.Errorf("contracts: an interaction in %s is not an object: %w", file, err)
 		}
 		op, _ := i.Comments.References["qits-call"]["operationId"].(string)
-		pact.Interactions = append(pact.Interactions, Interaction{Description: i.Description, OperationID: op, Raw: r})
+		interaction := Interaction{Description: i.Description, OperationID: op, Raw: r}
+		if ref, ok := i.Comments.References[eventReference]; ok {
+			event := &EventReference{Occurrence: 1}
+			event.Event, _ = ref["event"].(string)
+			event.OperationID, _ = ref["operationId"].(string)
+			if n, err := strconv.Atoi(fmt.Sprint(ref["occurrence"])); err == nil {
+				event.Occurrence = n
+			}
+			if len(i.ProviderStates) > 0 {
+				event.State = i.ProviderStates[0].Name
+			}
+			interaction.Event = event
+			if op == "" {
+				interaction.OperationID = event.OperationID
+			}
+		}
+		pact.Interactions = append(pact.Interactions, interaction)
 	}
 	return pact, nil
 }

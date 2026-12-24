@@ -93,6 +93,11 @@ test runs or fails (owner ruling).
   `comments.references`, normalisation, the freeze rules, `QITS_GOLDEN_UPDATE`.
   A library call gets a kit here (`kits.go`), a probe in the library that
   runs its real request code, and an entry in `Libraries` (`guard.go`).
+- **Recorded payloads are additive.** `events` and `payloadsRecorded` in the
+  golden-masters index (qits-5152) are Go-only for now: the Java and JS readers
+  ignore them. Keep `formatVersion` 1 and `publishes` a list of names, which
+  qits-maintenance reads. A message pact is verified against what the provider
+  publishes in the test, never against its recording.
 - **`x-qits-action` stays small.** A field needs several commands that use it;
   a single odd command stays hand-written in the CLI. Change the reader, the
   check, the lock file and the README section "actions" together.

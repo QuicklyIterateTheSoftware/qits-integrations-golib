@@ -48,10 +48,17 @@ type Options struct {
 	ReportDir string
 
 	// Operations, when set, are the operations the provider serves: only the
-	// interactions whose qits-call reference names one of them are verified.
+	// interactions whose qits-call or qits-event reference names one of them are verified.
 	// The others are not run and not reported, only counted. An interaction
 	// that names no operation fails, since it cannot be told apart.
 	Operations []string
+
+	// Golden is how the provider's golden masters are replayed, the options
+	// CheckGoldenMasters gets, PublishedEvents included. A consumer's pact of a
+	// published event needs it: Verify sets the state up, sends the recorded
+	// request that publishes the event, and holds the payload the provider's
+	// code published, never the recorded one, to the pact.
+	Golden GoldenOptions
 }
 
 // VerifyFunc verifies one request in a test, as pact-go's
@@ -131,7 +138,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 			result := ResultFailed
 			t.Run(pact.Consumer+"/"+interaction.Description, func(t *testing.T) {
 				if len(opts.Operations) > 0 && interaction.OperationID == "" {
-					t.Errorf("contracts: the interaction %q in %s names no qits-call operationId, so Options.Operations cannot tell whether it is served", interaction.Description, file)
+					t.Errorf("contracts: the interaction %q in %s names no operationId (qits-call or qits-event), so Options.Operations cannot tell whether it is served", interaction.Description, file)
 					return
 				}
 				if interaction.Description == "" {
@@ -164,6 +171,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 				// it belongs to.
 				var setUps *setUpWatch
 				request.StateHandlers, setUps = watchSetUps(request.StateHandlers, request.RequestTimeout)
+				withPublished(t, opts, &request, interaction)
 				err = verify(t, request)
 				if err != nil && !t.Failed() {
 					t.Error(err)

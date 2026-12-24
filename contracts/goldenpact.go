@@ -40,9 +40,10 @@ type GoldenMasters struct {
 }
 
 type gmIndex struct {
-	FormatVersion int       `json:"formatVersion"`
-	Provider      string    `json:"provider"`
-	States        []gmState `json:"states"`
+	FormatVersion    int       `json:"formatVersion"`
+	Provider         string    `json:"provider"`
+	PayloadsRecorded bool      `json:"payloadsRecorded"`
+	States           []gmState `json:"states"`
 }
 
 type gmState struct {
@@ -62,6 +63,7 @@ type gmOperation struct {
 	Status          int               `json:"status"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
 	File            string            `json:"file"`
+	Events          []goldenEvent     `json:"events"`
 	Frozen          struct {
 		IDs            []string `json:"ids"`
 		Instants       []string `json:"instants"`
@@ -128,6 +130,7 @@ type Operation struct {
 	ids, instants   map[string]bool
 	keys            map[string]bool
 	listFilteredTo  string
+	events          []goldenEvent
 }
 
 var paramPattern = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
@@ -211,7 +214,7 @@ func (g *GoldenMasters) Operation(state, operationID string) (Operation, error) 
 func toOperation(s *gmState, op gmOperation) (Operation, error) {
 	o := Operation{
 		State: s.Name, Params: s.Params, OperationID: op.OperationID, Method: op.Method, Path: op.Path,
-		Query: map[string][]string{}, Body: op.Body, Status: op.Status, File: op.File,
+		Query: map[string][]string{}, Body: op.Body, Status: op.Status, File: op.File, events: op.Events,
 		ResponseHeaders: op.ResponseHeaders, ids: map[string]bool{}, instants: map[string]bool{}, keys: map[string]bool{},
 	}
 	if o.Params == nil {

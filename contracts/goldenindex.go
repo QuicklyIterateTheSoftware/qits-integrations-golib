@@ -17,12 +17,17 @@ import (
 // included. Under QITS_GOLDEN_UPDATE=true the index is rewritten; otherwise an
 // index that does not record publishes yet fails as stale, and one that does
 // was held to them per interaction already.
-func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bool, published map[string][]string) {
+//
+// events, not nil when the payloads are recorded too, are each replayed
+// request's recorded events, by the same key: "payloadsRecorded": true goes
+// after "publishesRecorded", and per operation an "events" list, one entry
+// {name, file, frozen} per event, last among its keys.
+func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bool, published map[string][]string, events map[string][]goldenEvent) {
 	t.Helper()
 	if recordedBefore && !Updating() {
 		return
 	}
-	actual, err := indexWithPublishes(raw, published)
+	actual, err := indexWithPublishes(raw, published, events)
 	if err != nil {
 		t.Fatalf("contracts: the golden-masters index: %v", err)
 	}
@@ -31,8 +36,9 @@ func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bo
 	}
 }
 
-// indexWithPublishes is the index raw with the publishes recorded, printed.
-func indexWithPublishes(raw []byte, published map[string][]string) (string, error) {
+// indexWithPublishes is the index raw with the publishes, and with events the
+// payloads' entries, recorded, printed.
+func indexWithPublishes(raw []byte, published map[string][]string, events map[string][]goldenEvent) (string, error) {
 	v, err := parseJSON(raw)
 	if err != nil {
 		return "", err
@@ -42,6 +48,9 @@ func indexWithPublishes(raw []byte, published map[string][]string) (string, erro
 		return "", errors.New("it is no JSON object")
 	}
 	putAfter(index, "publishesRecorded", true, "provider", "formatVersion")
+	if events != nil {
+		putAfter(index, "payloadsRecorded", true, "publishesRecorded")
+	}
 	states, _ := index.vals["states"].([]any)
 	for _, s := range states {
 		state, ok := s.(*object)
@@ -63,13 +72,26 @@ func indexWithPublishes(raw []byte, published map[string][]string) (string, erro
 			names = eventNames(names)
 			if len(names) == 0 {
 				op.del("publishes")
+			} else {
+				list := make([]any, len(names))
+				for i, name := range names {
+					list[i] = name
+				}
+				op.set("publishes", list)
+			}
+			recorded, ok := events[slug+"/"+id]
+			if !ok {
 				continue
 			}
-			list := make([]any, len(names))
-			for i, name := range names {
-				list[i] = name
+			if len(recorded) == 0 {
+				op.del("events")
+				continue
 			}
-			op.set("publishes", list)
+			entries := make([]any, len(recorded))
+			for i, e := range recorded {
+				entries[i] = e.object()
+			}
+			op.set("events", entries)
 		}
 	}
 	return printJSON(index), nil

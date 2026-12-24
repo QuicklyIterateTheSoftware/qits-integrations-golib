@@ -955,6 +955,10 @@ and commits `golden-masters/index.json`, which now says `"publishesRecorded":
 true` and names each operation's `publishes`. From then on the replay fails
 when a request publishes other events than the index records.
 
+A Recorder keeps names only. To record what the events contain too, give
+`CheckGoldenMasters` the events themselves (`GoldenOptions.PublishedEvents`
+instead of `Publishes`; see "contracts", "Payloads of published events").
+
 A test that publishes through a real qits-eventstream-golib `Bus` needs the
 same hook on the bus (an observer option, not there yet).
 
@@ -1200,6 +1204,53 @@ the package from one test package; it keeps no contract logic of its own.
   `"stale": true`, `where: []` and `count: 0`, and does not fail the test:
   remove it. Entries sort by kind, then name; the file is indented by two with
   a trailing newline. With `Report` empty, `Guard` builds no report.
+- **Payloads of published events (`GoldenOptions.PublishedEvents`, `EventPact`,
+  `Options.Golden`).** Opt-in; a repository that does not set it keeps its files.
+  - *The provider records.* It hands `CheckGoldenMasters` the events its test bus
+    got, instead of their names:
+
+    ```go
+    func golden() contracts.GoldenOptions {
+    	return contracts.GoldenOptions{BaseURL: srv.URL, Setup: setUp, Prepare: bearer,
+    		PublishedEvents: func() []contracts.PublishedEvent { // and forgets them
+    			var out []contracts.PublishedEvent
+    			for _, e := range bus.Take() {
+    				out = append(out, contracts.PublishedEvent{Name: e.Name, Payload: e.Payload})
+    			}
+    			return out
+    		}}
+    }
+    ```
+
+    The payload is read as the bus sends it (keys sorted, null members left out)
+    and frozen as an answer is, by the same freezer, so an id in both is the same
+    id. Each is a file, `<state slug>/<operationId>.<Event>.json`; a second event
+    of one name is `<operationId>.<Event>.2.json`. The index keeps `publishes`,
+    the names, says `"payloadsRecorded": true` and gains per operation:
+
+    ```json
+    "events": [{"name": "PeerLinked", "file": "two-peers/link.PeerLinked.json",
+                "frozen": {"ids": ["$.peerId"], "instants": ["$.at"], "strings": []}}]
+    ```
+
+    `frozen` is worked out from the payload, not written by hand. Leave out of
+    `PublishedEvents` what is published off the request's thread, as with
+    `Published`. An index that records payloads fails without `PublishedEvents`.
+  - *The consumer builds its pact.* `GoldenMasters.EventPact` takes `GoldenEvent`s:
+    the event, the state and operation that publish it, the payload paths the
+    listener reads (`Consumes`, `Exact`, `AnyLength` as in `GoldenRow`) and
+    `Handle`, which gives the payload to the real listener. The payload holds the
+    consumed fields and nothing else. The interaction goes into
+    `pacts/<consumer>_<provider>.json`, beside the consumer's calls to that
+    provider: `Merge` the two. It is described `<Event> published by
+    <operationId>` and carries a `qits-event` reference (`app`, `event`,
+    `operationId`), no `qits-call`.
+  - *The provider verifies.* It sets `Options.Golden` to the same options, and
+    `Verify` sets the state up, sends the recorded request, and holds the payload
+    the code just published to the pact, never the recorded one: a field the
+    consumer reads that is renamed or gone fails. Without `Options.Golden` such a
+    pact fails and says so. A handler of the provider's own in
+    `Request.MessageHandlers`, by the interaction's description, comes first.
 - **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
   every recorded interaction (state, request and its headers, status, response
   headers, answer file, publishes). Each is replayed with the provider's own
@@ -1224,7 +1275,8 @@ the package from one test package; it keeps no contract logic of its own.
     in the index changes. Without the update, an index that does not record
     publishes yet is stale. With `FS` they are only compared, and only when
     the index records them. `Published` is the older drain form (a function
-    returning what was published since its last call); set one of the two.
+    returning what was published since its last call), and `PublishedEvents` that
+    form with the payloads (below); set one of the three.
   - `Setup` returns a state's params; `State` returns them with the state's
     unique tokens (`GoldenState`) and, optionally, the provider started for it.
     Set one.

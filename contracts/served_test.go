@@ -318,7 +318,7 @@ func TestAnInteractionNamingNoOperationFailsWhenOperationsAreSet(t *testing.T) {
 	write(t, filepath.Join(dir, "pacts", "qits-a-app_qits-x-service.json"), unnamed)
 	out, err := runChild(t, "TestAnInteractionNamingNoOperationFailsWhenOperationsAreSet",
 		"CHILD_PACTS="+filepath.Join(dir, "pacts"), "CHILD_REPORTS="+dir, DeployedPactsDirEnv+"=")
-	if err == nil || !strings.Contains(out, `the interaction "get a thing" in `) || !strings.Contains(out, "names no qits-call operationId") {
+	if err == nil || !strings.Contains(out, `the interaction "get a thing" in `) || !strings.Contains(out, "names no operationId (qits-call or qits-event)") {
 		t.Fatalf("an interaction naming no operation passed:\n%s", out)
 	}
 	if !strings.Contains(out, "contracts: 1 interactions left out: their operations are not in Options.Operations") {

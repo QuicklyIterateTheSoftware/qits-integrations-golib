@@ -218,7 +218,7 @@ var failures = map[string]failure{
 		opts := publishingProvider(t, &testWindow{})
 		opts.Published = func() []string { return nil }
 		CheckGoldenMasters(t, opts)
-	}, "contracts: GoldenOptions.Publishes and GoldenOptions.Published both record the publishes; set one"},
+	}, "contracts: GoldenOptions.Publishes, Published and PublishedEvents each record the publishes; set one"},
 	"golden: a recorded header the state does not return": {func(t *testing.T) {
 		moduleCheck(t, oneOperation(`{"operationId":"a","method":"GET","path":"/a","status":204,"headers":{"Authorization":"{auth}"}}`), nil, answer(204, ""), nil)
 	}, `contracts: {auth} names {auth}, which the state "s" does not return`},
