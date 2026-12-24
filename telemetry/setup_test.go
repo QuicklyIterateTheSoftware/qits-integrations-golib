@@ -98,6 +98,42 @@ func TestSetupUsesTheCallersClientWithoutChangingIt(t *testing.T) {
 	}
 }
 
+// Timeout ends an export whose receiver never answers, whatever the signal, also
+// with a client of the caller's.
+func TestAnExportEndsAfterTheTimeout(t *testing.T) {
+	for _, path := range []string{"/v1/traces", "/v1/logs", "/v1/metrics"} {
+		for name, client := range map[string]*http.Client{"own client": nil, "the caller's client": {Transport: &http.Transport{}}} {
+			t.Run(path+" "+name, func(t *testing.T) {
+				quietErrors(t)
+				release := make(chan struct{})
+				var hung atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if r.URL.Path == path {
+						hung.Add(1)
+						<-release
+					}
+				}))
+				defer srv.Close()
+				defer close(release)
+				shutdown, err := Setup(context.Background(), Options{Endpoint: srv.URL, Client: client, Timeout: 200 * time.Millisecond})
+				if err != nil {
+					t.Fatal(err)
+				}
+				useAll(context.Background())
+				start := time.Now()
+				_ = shutdown(context.Background())
+				if d := time.Since(start); d < 100*time.Millisecond || d > 5*time.Second {
+					t.Errorf("the export took %s", d)
+				}
+				if hung.Load() == 0 {
+					t.Error("nothing was exported to " + path)
+				}
+			})
+		}
+	}
+}
+
 func TestSetupFailsWithACancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

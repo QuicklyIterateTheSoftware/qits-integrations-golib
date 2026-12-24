@@ -57,7 +57,7 @@ type Options struct {
 	Endpoint string
 	// Tokens supplies the bearer. With nil, exports go without one.
 	Tokens TokenSource
-	// Timeout of one export; 10 seconds when zero.
+	// Timeout of one export with its repeated requests; 10 seconds when zero.
 	Timeout time.Duration
 	// MetricInterval between metric exports; 60 seconds when zero.
 	MetricInterval time.Duration
@@ -152,15 +152,13 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(endpoint+"/v1/traces"),
-		otlptracehttp.WithHTTPClient(client),
-		otlptracehttp.WithTimeout(timeout))
+		otlptracehttp.WithHTTPClient(client))
 	if err != nil {
 		return noop, fmt.Errorf("telemetry: trace exporter: %w", err)
 	}
 	logExp, err := otlploghttp.New(ctx,
 		otlploghttp.WithEndpointURL(endpoint+"/v1/logs"),
-		otlploghttp.WithHTTPClient(client),
-		otlploghttp.WithTimeout(timeout))
+		otlploghttp.WithHTTPClient(client))
 	if err != nil {
 		return noop, fmt.Errorf("telemetry: log exporter: %w", err)
 	}
@@ -169,13 +167,12 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 	if !opts.NoMetrics {
 		metricExp, err := otlpmetrichttp.New(ctx,
 			otlpmetrichttp.WithEndpointURL(endpoint+"/v1/metrics"),
-			otlpmetrichttp.WithHTTPClient(client),
-			otlpmetrichttp.WithTimeout(timeout))
+			otlpmetrichttp.WithHTTPClient(client))
 		if err != nil {
 			return noop, fmt.Errorf("telemetry: metric exporter: %w", err)
 		}
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
-			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
+			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval), sdkmetric.WithTimeout(timeout),
 				sdkmetric.WithProducer(runtime.NewProducer()))))
 		if err := startServiceMetrics(mp); err != nil {
 			return noop, errors.Join(err, mp.Shutdown(ctx))
@@ -185,8 +182,12 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		otel.SetMeterProvider(mp)
 		stopMetrics = mp.Shutdown
 	}
-	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
-	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)))
+	// The limit is the processors', here and above: an exporter ignores its own
+	// WithTimeout once it is given a client, and tries a failed request again.
+	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res),
+		sdktrace.WithBatcher(traceExp, sdktrace.WithExportTimeout(timeout)))
+	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp, sdklog.WithExportTimeout(timeout))))
 
 	otel.SetTracerProvider(tp)
 	global.SetLoggerProvider(lp)
