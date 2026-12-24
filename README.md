@@ -1067,6 +1067,42 @@ the package from one test package; it keeps no contract logic of its own.
 6. A service with a database also publishes its entity docs: see
    [entitydocs](#entitydocs).
 
+### Against a repository that is not released yet
+
+CI builds a consumer's pacts from released golden masters and verifies the pacts
+of deployed consumers. Locally, name the other checkout instead (qits-5150);
+nothing is written into it, and nothing that could be committed into yours.
+
+In the consumer's checkout, write its pacts from the provider's golden masters:
+
+    work=$(go run qits.$QITS_DOMAIN/qits-integrations-golib/contracts/localmasters@latest <provider checkout>...) &&
+      GOWORK=$work QITS_GOLDEN_UPDATE=true go test -run '^TestOwnPacts$' ./internal/contracts
+
+`localmasters` makes the Go module that a release would publish from the
+provider's `golden-masters/`, and a `go.work` that uses it and the consumer,
+below the directory for temporary files. It is needed because the checkout has
+no `go.mod` there, so a `go.work` or `replace` cannot name it. The provider need
+not have had a release, nor the consumer's `go.mod` require it: the command says
+when a release still needs that. The module is a copy, so run both lines again
+after the provider recorded again. Every other command (`go vet`,
+`TestEveryCallHasAPact`) takes the same `GOWORK`.
+
+In the provider's checkout, verify the pacts the consumer wrote. The path is
+absolute; it stands in for the deployed consumers' pacts:
+
+    QITS_DEPLOYED_PACTS_DIR=<consumer checkout>/pacts go test -run '^TestConsumerPacts$' ./internal/contracts
+
+An npm consumer reads the recordings from
+`node_modules/@qits/<provider>-golden-masters/golden-masters`: replace that
+directory by a link to the provider's. `npm ci` puts the released one back.
+
+None of this reaches a release: `localmasters` refuses to run in CI, the release
+sets `QITS_DEPLOYED_PACTS_DIR` itself, and qits-release refuses a `go.work`,
+`replace` or npm lockfile that leaves the checkout, and golden masters copied
+into it ("check go module origins", "check lockfile origins"). The release writes
+the pacts again from released recordings, so a committed one from others is stale
+there ("check pacts-go").
+
 ### What each part does
 
 - **One file per pair (`Merge`).** A pact file is per consumer, provider and
@@ -1356,8 +1392,9 @@ the package from one test package; it keeps no contract logic of its own.
   `contracts.RoleFindingsFail = false` makes them warnings, while a service is
   brought in line.
 - **pact-go v2.9.1** and the ci-slot image both pin libpact_ffi 0.5.12.
-- **libpact_ffi.** The package links it, so its tests need it: the ci-slot
-  image has it in `/usr/local/lib`. Elsewhere download
+- **libpact_ffi.** The package links it, so its tests need it, and a C
+  compiler: the ci-slot image and the agents' workspace image have both.
+  Elsewhere download
   `pact_ffi-x86_64-unknown-linux-gnu.tar.xz` of
   [pact_ffi-v0.5.12](https://github.com/pact-foundation/pact-reference/releases/tag/pact_ffi-v0.5.12)
   and run with `CGO_LDFLAGS=-L<dir> LD_LIBRARY_PATH=<dir>`.
