@@ -15,6 +15,10 @@
 // the Java services: the Go runtime, the process, the container's cgroup v2
 // (so child processes count) and the SDK's own otel.sdk.* metrics. metrics.go
 // and host_linux.go list the names.
+//
+// A sender that is not a service, such as a daemon that starts other people's
+// programs, sets Options.NoMetrics, ResourceAttributes and OnRefused, and
+// bounds the shutdown with its context.
 package telemetry
 
 import (
@@ -30,6 +34,7 @@ import (
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -63,6 +68,17 @@ type Options struct {
 	// BearerAllowed. By default only https hosts under qits.$QITS_DOMAIN get
 	// it, so an endpoint elsewhere receives exports without the bearer.
 	AllowedHosts []string
+	// ResourceAttributes join those of OTEL_SERVICE_NAME and
+	// OTEL_RESOURCE_ATTRIBUTES and win over them.
+	ResourceAttributes map[string]string
+	// NoMetrics exports no metrics. Setup then leaves the process environment
+	// alone, which it otherwise writes to turn on the SDK's own metrics.
+	NoMetrics bool
+	// OnRefused, when set, makes a 401 or 403 pause every export for
+	// RefusalPause. What would be sent meanwhile is dropped. It is called with
+	// the status, and again only for a refusal after an accepted export. It
+	// runs inside an export: it may log, but must not wait for the shutdown.
+	OnRefused func(status int)
 }
 
 // ErrNoEndpoint means neither QITS_TELEMETRY_ENDPOINT nor QITS_DOMAIN is set.
@@ -112,16 +128,27 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 			client.CheckRedirect = keepBearerOnRedirect("", opts.AllowedHosts)
 		}
 	}
+	if opts.OnRefused != nil {
+		client.Transport = &refusalTransport{base: client.Transport, onRefused: opts.OnRefused}
+	}
+
+	var attrs []attribute.KeyValue
+	for k, v := range opts.ResourceAttributes {
+		attrs = append(attrs, attribute.String(k, v))
+	}
 
 	res, err := resource.New(ctx,
 		resource.WithFromEnv(), // OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES
+		resource.WithAttributes(attrs...),
 		resource.WithTelemetrySDK(),
 	)
 	if err != nil && res == nil {
 		return noop, fmt.Errorf("telemetry: resource: %w", err)
 	}
 
-	enableSDKObservability()
+	if !opts.NoMetrics {
+		enableSDKObservability()
+	}
 
 	traceExp, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(endpoint+"/v1/traces"),
@@ -129,13 +156,6 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		otlptracehttp.WithTimeout(timeout))
 	if err != nil {
 		return noop, fmt.Errorf("telemetry: trace exporter: %w", err)
-	}
-	metricExp, err := otlpmetrichttp.New(ctx,
-		otlpmetrichttp.WithEndpointURL(endpoint+"/v1/metrics"),
-		otlpmetrichttp.WithHTTPClient(client),
-		otlpmetrichttp.WithTimeout(timeout))
-	if err != nil {
-		return noop, fmt.Errorf("telemetry: metric exporter: %w", err)
 	}
 	logExp, err := otlploghttp.New(ctx,
 		otlploghttp.WithEndpointURL(endpoint+"/v1/logs"),
@@ -145,15 +165,26 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 		return noop, fmt.Errorf("telemetry: log exporter: %w", err)
 	}
 
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
-			sdkmetric.WithProducer(runtime.NewProducer()))))
-	if err := startServiceMetrics(mp); err != nil {
-		return noop, errors.Join(err, mp.Shutdown(ctx))
+	stopMetrics := noop
+	if !opts.NoMetrics {
+		metricExp, err := otlpmetrichttp.New(ctx,
+			otlpmetrichttp.WithEndpointURL(endpoint+"/v1/metrics"),
+			otlpmetrichttp.WithHTTPClient(client),
+			otlpmetrichttp.WithTimeout(timeout))
+		if err != nil {
+			return noop, fmt.Errorf("telemetry: metric exporter: %w", err)
+		}
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
+			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(interval),
+				sdkmetric.WithProducer(runtime.NewProducer()))))
+		if err := startServiceMetrics(mp); err != nil {
+			return noop, errors.Join(err, mp.Shutdown(ctx))
+		}
+		// The meter provider is global before the trace and log providers are
+		// built, so their own otel.sdk.* instruments land on it.
+		otel.SetMeterProvider(mp)
+		stopMetrics = mp.Shutdown
 	}
-	// The meter provider is global before the trace and log providers are
-	// built, so their own otel.sdk.* instruments land on it.
-	otel.SetMeterProvider(mp)
 	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
 	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)))
 
@@ -162,7 +193,7 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 
 	return func(ctx context.Context) error {
-		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx), lp.Shutdown(ctx))
+		return errors.Join(tp.Shutdown(ctx), stopMetrics(ctx), lp.Shutdown(ctx))
 	}, nil
 }
 

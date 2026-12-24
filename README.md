@@ -686,6 +686,45 @@ and returns a shutdown function that flushes. Without an endpoint it returns
 `ErrNoEndpoint` and the service runs without export. `telemetry.Logger(name)`
 is a `*slog.Logger` whose records are exported as OTLP logs.
 
+**A sender that is not a service** (a daemon that starts other people's
+programs, qits-5124) uses these; a service needs none of them:
+
+```go
+shutdown, err := telemetry.Setup(ctx, telemetry.Options{
+	Tokens:             tokens, // asked for every request, so a renewed token is used at once
+	ResourceAttributes: map[string]string{"service.name": "qits-workspace-godaemon", "service.version": version},
+	NoMetrics:          true,
+	OnRefused:          func(status int) { stdout.Warn("telemetry is refused", "status", status) },
+})
+defer func() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = shutdown(ctx)
+}()
+```
+
+- `ResourceAttributes` win over `OTEL_SERVICE_NAME` and
+  `OTEL_RESOURCE_ATTRIBUTES`.
+- `NoMetrics` sends no metrics request and leaves the process environment
+  alone: `Setup` writes to it only for the SDK's own metrics.
+- `OnRefused` makes a 401 or 403 pause every export for `RefusalPause` (10
+  minutes); what falls into the pause is dropped. It is told once, and again
+  only for a refusal after an accepted export. Without it, every batch is sent
+  and refused.
+- Spans and records never wait for the collector: each kind has a queue of
+  2048, and what is too much is dropped. The shutdown waits as long as its
+  context allows, so give it a deadline: with none, a collector that does not
+  answer can hold it for 30 seconds per batch.
+- Other failures (a collector that is away, 429, 5xx) go to otel's error
+  handler, by default a line on stderr. A handler set with
+  `otel.SetErrorHandler` must not log through the exported logger: each failed
+  export would make the next one.
+- To keep log attributes inside the process, wrap `Logger(name).Handler()` in a
+  handler that passes only listed keys, next to an unfiltered one for stdout
+  (`slog.NewMultiHandler`). The list and the redaction are the caller's, so the
+  library has no option for it; `telemetry/example_test.go` has a tested handler
+  to copy.
+
 `Setup` also starts the metrics every service exports, the Go counterpart of
 the JVM metrics Quarkus exports. Nothing to call or configure:
 
