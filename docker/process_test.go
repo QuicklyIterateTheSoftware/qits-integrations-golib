@@ -2,10 +2,12 @@ package docker
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -90,43 +92,110 @@ func TestRunABinaryThatCannotStartIsExitMinusOneWithItsReason(t *testing.T) {
 // Java: ContainerProcessTest.interruptedMidCallForceKillsTheChildAndStillReportsInterrupted
 func TestRunInterruptedMidCallForceKillsTheChildAndStillReportsInterrupted(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(500*time.Millisecond, cancel)
+	defer cancel()
 	result := returnsPromptly(t, func() Result {
-		return Run(ctx, "", []string{"bash", "-c", "sleep 3; touch " + marker}, nil, 30*time.Second, 1024)
+		cameUp := tree.cancelWhenUp(cancel)
+		result := Run(ctx, "", tree.argv, nil, 30*time.Second, 1024)
+		cameUp(t)
+		return result
 	})
-	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, tree)
 }
 
 // Java: ContainerProcessTest.alreadyInterruptedBeforeTheCallForceKillsTheChildAndReportsInterrupted
 func TestRunAlreadyInterruptedBeforeTheCallForceKillsTheChildAndReportsInterrupted(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker-already")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result := returnsPromptly(t, func() Result {
-		return Run(ctx, "", []string{"bash", "-c", "sleep 3; touch " + marker}, nil, 30*time.Second, 1024)
+		return Run(ctx, "", tree.argv, nil, 30*time.Second, 1024)
 	})
-	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, tree)
 }
 
-// returnsPromptly runs call and fails unless it returns well before the child's sleep 3 would end.
+// returnsPromptly runs call and fails unless it returns well before the child's sleep 30 would end.
 func returnsPromptly[T any](t *testing.T, call func() T) T {
 	t.Helper()
 	started := time.Now()
 	out := call()
 	if elapsed := time.Since(started); elapsed > 2500*time.Millisecond {
-		t.Fatalf("the interrupted call must return returnsPromptly, not after sleep 3: took %s", elapsed)
+		t.Fatalf("the interrupted call must return promptly, not after sleep 30: took %s", elapsed)
 	}
 	return out
 }
 
+// procTree is a child with a child of its own, both holding the write end of a
+// fifo: the read end reports EOF exactly when the last of them is gone.
+type procTree struct {
+	argv []string
+	r    *os.File
+}
+
+func newProcTree(t *testing.T) procTree {
+	t.Helper()
+	fifo := filepath.Join(t.TempDir(), "alive")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Non-blocking, so that the open does not wait for a writer.
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return procTree{argv: []string{"bash", "-c", `exec 3>"$0"; sleep 30 & echo up >&3; wait`, fifo}, r: r}
+}
+
+// cancelWhenUp calls cancel once the child says it is up. The caller runs the
+// returned func after the call: it ends the reader and fails a child that never
+// came up.
+func (p procTree) cancelWhenUp(cancel context.CancelFunc) func(*testing.T) {
+	returned := make(chan struct{})
+	done := make(chan struct{})
+	up := false
+	go func() {
+		defer close(done)
+		said := make([]byte, len("up\n"))
+		for {
+			_, err := io.ReadFull(p.r, said)
+			if err == nil {
+				up = string(said) == "up\n"
+				cancel()
+				return
+			}
+			// EOF: the child has not opened the fifo yet.
+			if err != io.EOF {
+				return
+			}
+			select {
+			case <-returned:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	return func(t *testing.T) {
+		t.Helper()
+		close(returned)
+		// Ends a read that is still waiting.
+		if err := p.r.SetReadDeadline(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if !up {
+			t.Fatal("the child never came up")
+		}
+	}
+}
+
 // assertProcInterrupted holds what both interruption tests of every entry point
-// share: -1, "interrupted", not a timeout, and no surviving child. Java also
+// share: -1, "interrupted", not a timeout, and no surviving process. Java also
 // asserts the thread's interrupt flag is set again after the return; the Go
 // equivalent is the caller's ctx, which stays cancelled.
-func assertProcInterrupted(t *testing.T, exitCode int, output string, timedOut bool, ctx context.Context, marker string) {
+func assertProcInterrupted(t *testing.T, exitCode int, output string, timedOut bool, ctx context.Context, tree procTree) {
 	t.Helper()
 	if exitCode != -1 || !strings.Contains(output, "interrupted") || timedOut {
 		t.Fatalf("exit %d, output %q, timedOut %v", exitCode, output, timedOut)
@@ -134,32 +203,14 @@ func assertProcInterrupted(t *testing.T, exitCode int, output string, timedOut b
 	if ctx.Err() == nil {
 		t.Fatal("the caller's cancel must still be visible after return")
 	}
-	if procChildSurvives(marker) {
-		t.Fatal("the sleep/touch child carrying the marker must not survive")
+	// The 10 s only bounds a failure; it must stay below the sleep 30, or a
+	// survivor would exit by itself and pass.
+	if err := tree.r.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	// The child was killed well before its sleep 3 would have let it touch the marker.
-	time.Sleep(4 * time.Second)
-	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("a killed child must never have created the marker")
+	if _, err := io.Copy(io.Discard, tree.r); err != nil {
+		t.Fatalf("a process of the killed child is still alive: %v", err)
 	}
-}
-
-// procChildSurvives reports whether any process's command line names marker.
-func procChildSurvives(marker string) bool {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(cmdline), marker) {
-			return true
-		}
-	}
-	return false
 }
 
 // Not in Java: the tail's own arithmetic, in runes, on rune boundaries.

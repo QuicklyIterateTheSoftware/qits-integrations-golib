@@ -145,29 +145,32 @@ func TestStreamADeadlineIsMandatory(t *testing.T) {
 // Java: ContainerProcessStreamTest.interruptedMidCallForceKillsAndReapsTheChild
 func TestStreamInterruptedMidCallForceKillsAndReapsTheChild(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(500*time.Millisecond, cancel)
+	defer cancel()
 	result := returnsPromptly(t, func() Result {
-		return Stream(ctx, "", []string{"bash", "-c", "sleep 3; touch " + marker}, nil, nil, streamDeadline, nil)
+		cameUp := tree.cancelWhenUp(cancel)
+		result := Stream(ctx, "", tree.argv, nil, nil, streamDeadline, nil)
+		cameUp(t)
+		return result
 	})
 	if result.Output != "interrupted" {
 		t.Fatalf("%q", result.Output)
 	}
-	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, tree)
 }
 
 // Java: ContainerProcessStreamTest.alreadyInterruptedBeforeTheCallForceKillsAndReapsTheChild
 func TestStreamAlreadyInterruptedBeforeTheCallForceKillsAndReapsTheChild(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker-already")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result := returnsPromptly(t, func() Result {
-		return Stream(ctx, "", []string{"bash", "-c", "sleep 3; touch " + marker}, nil, nil, streamDeadline, nil)
+		return Stream(ctx, "", tree.argv, nil, nil, streamDeadline, nil)
 	})
 	if result.Output != "interrupted" {
 		t.Fatalf("%q", result.Output)
 	}
-	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.Output, result.TimedOut, ctx, tree)
 }

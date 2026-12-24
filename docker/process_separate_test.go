@@ -143,23 +143,26 @@ func TestSeparateABinaryThatIsNotThereIsAnExitOf127WithTheReasonOnStderr(t *test
 // Java: ContainerProcessSeparateStreamsTest.interruptedMidCallForceKillsTheChildAndStillReportsInterrupted
 func TestSeparateInterruptedMidCallForceKillsTheChildAndStillReportsInterrupted(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(500*time.Millisecond, cancel)
+	defer cancel()
 	result := returnsPromptly(t, func() Separated {
-		return RunSeparate(ctx, []string{"bash", "-c", "sleep 3; touch " + marker}, nil, nil, 30*time.Second, StdoutCap)
+		cameUp := tree.cancelWhenUp(cancel)
+		result := RunSeparate(ctx, tree.argv, nil, nil, 30*time.Second, StdoutCap)
+		cameUp(t)
+		return result
 	})
-	assertProcInterrupted(t, result.ExitCode, result.StderrTail, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.StderrTail, result.TimedOut, ctx, tree)
 }
 
 // Java: ContainerProcessSeparateStreamsTest.alreadyInterruptedBeforeTheCallForceKillsTheChildAndReportsInterrupted
 func TestSeparateAlreadyInterruptedBeforeTheCallForceKillsTheChildAndReportsInterrupted(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker-already")
+	tree := newProcTree(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result := returnsPromptly(t, func() Separated {
-		return RunSeparate(ctx, []string{"bash", "-c", "sleep 3; touch " + marker}, nil, nil, 30*time.Second, StdoutCap)
+		return RunSeparate(ctx, tree.argv, nil, nil, 30*time.Second, StdoutCap)
 	})
-	assertProcInterrupted(t, result.ExitCode, result.StderrTail, result.TimedOut, ctx, marker)
+	assertProcInterrupted(t, result.ExitCode, result.StderrTail, result.TimedOut, ctx, tree)
 }
