@@ -32,10 +32,11 @@ var errPublicHost = errors.New("a public host gets no Authorization")
 // request already has.
 //
 // The bearer is the service's qits:system credential, so it goes only where
-// BearerAllowed says: https hosts under qits.$QITS_DOMAIN and the origins in
-// AllowedHosts. A request to any other URL goes out without it, and so does
-// a request that follows a redirect to another host. Do not add outside
-// hosts to AllowedHosts; call outside URLs with a plain http.Client.
+// BearerAllowed says: https hosts under qits.$QITS_DOMAIN, exactly
+// https://nodes.$QITS_DOMAIN, and the origins in AllowedHosts. A request to any
+// other URL goes out without it, and so does a request that follows a redirect
+// to another host. Do not add outside hosts to AllowedHosts; call outside URLs
+// with a plain http.Client.
 //
 // A request to a public host (isPublicHost) that has an Authorization of the
 // caller's own fails and is not sent (qits-5079): the caller may have put a
@@ -164,6 +165,12 @@ func (t *Transport) authorize(ctx context.Context, req *http.Request) (bool, err
 		req.Header.Del("Authorization")
 		return false, nil
 	}
+	if req.Header.Get("Authorization") != "" && leftFirstHost(req) {
+		// The same copy, for a host that is not public: from nodes.<domain> to
+		// a node, whose own redirect is no cross-host one (qits-5014).
+		req.Header.Del("Authorization")
+		return false, nil
+	}
 	if t.Tokens == nil || req.Header.Get("Authorization") != "" || !BearerAllowed(req.URL, t.Domain, t.AllowedHosts) {
 		return false, nil
 	}
@@ -211,6 +218,16 @@ func crossHostRedirect(req *http.Request) bool {
 	}
 	from := req.Response.Request.URL
 	return normaliseOrigin(from.Scheme, from.Host) != normaliseOrigin(req.URL.Scheme, req.URL.Host)
+}
+
+// leftFirstHost reports whether req follows redirects that began at another
+// scheme or host. The caller's Authorization was meant for that one alone.
+func leftFirstHost(req *http.Request) bool {
+	first := req
+	for first.Response != nil && first.Response.Request != nil {
+		first = first.Response.Request
+	}
+	return normaliseOrigin(first.URL.Scheme, first.URL.Host) != normaliseOrigin(req.URL.Scheme, req.URL.Host)
 }
 
 func setIfAbsent(h http.Header, name, value string) {

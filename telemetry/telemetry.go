@@ -65,8 +65,8 @@ type Options struct {
 	// transport gets the bearer added.
 	Client *http.Client
 	// AllowedHosts are further origins that may get the bearer, as in
-	// BearerAllowed. By default only https hosts under qits.$QITS_DOMAIN get
-	// it, so an endpoint elsewhere receives exports without the bearer.
+	// BearerAllowed. By default only https hosts under qits.$QITS_DOMAIN and
+	// https://nodes.$QITS_DOMAIN get it, so an endpoint elsewhere receives exports without the bearer.
 	AllowedHosts []string
 	// ResourceAttributes join those of OTEL_SERVICE_NAME and
 	// OTEL_RESOURCE_ATTRIBUTES and win over them.

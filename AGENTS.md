@@ -40,8 +40,10 @@ test runs or fails (owner ruling).
 - **Identity comes from the bearer, never from request headers.** Never read or
   propagate `X-Qits-User` or `X-Qits-Roles` (qits-3699).
 - **The bearer goes only to platform hosts** (`BearerAllowed`: https under
-  `qits.$QITS_DOMAIN`, plus explicit `AllowedHosts` origins), and never across
-  a redirect to another host. Check before fetching a token, also on a retry.
+  `qits.$QITS_DOMAIN`, exactly `https://nodes.$QITS_DOMAIN` (qits-5014), plus
+  explicit `AllowedHosts` origins), never to a name below `nodes.$QITS_DOMAIN`
+  (a node, or what it serves), listed or not, and never across a redirect to
+  another host. Check before fetching a token, also on a retry.
   `bearerhost.go` is copied in httpx, telemetry, trust, tlscert and toggles; edit all five
   (`bearerhost_test.go` holds them equal). `pgtest/pgtest.go` is copied as
   `db/pgtest_test.go` and `entitydocs/pgtest_test.go` (`pgtestcopy_test.go`

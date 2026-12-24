@@ -142,6 +142,129 @@ func TestARedirectToAPublicHostLosesTheBearer(t *testing.T) {
 	}
 }
 
+// TestBearerToTheNodesHost: exactly https://nodes.<domain> gets the bearer, and
+// no name below it does, listed or not (qits-5014).
+func TestBearerToTheNodesHost(t *testing.T) {
+	below := []string{
+		"https://web1.nodes.example.org/x",
+		"https://WEB1.Nodes.example.org./x",
+		"https://web1.nodes.example.org:8443/x",
+		"http://web1.nodes.example.org/x",
+		"https://public.web1.nodes.example.org/x",
+		"https://acme.public.web1.nodes.example.org/x",
+		"https://public.nodes.example.org/x",
+		"https://nodes.nodes.example.org/x",
+	}
+	cases := map[string]bool{
+		"https://nodes.example.org":                    true,
+		"https://nodes.example.org/nodes/api/nodes?a=": true,
+		"https://nodes.example.org:443/x":              true,
+		"http://nodes.example.org/x":                   false,
+		"http://nodes.example.org:443/x":               false,
+		"https://nodes.example.org:8443/x":             false,
+		"https://nodes.example.org:0443/x":             false,
+		"https://nodes.example.org:/x":                 false,
+		"https://nodes.example.org./x":                 false,
+		"https://nodes.example.org.:443/x":             false,
+		"https://NODES.example.org/x":                  false,
+		"https://nodes.Example.org/x":                  false,
+		"https://user:pw@nodes.example.org/x":          false,
+		"https://@nodes.example.org/x":                 false,
+		"https://nodes.example.org@evil.test/x":        false,
+		"https://nodes.example.org.evil/x":             false,
+		"https://nodes.example.organic/x":              false,
+		"https://xnodes.example.org/x":                 false,
+		"https://x-nodes.example.org/x":                false,
+		"https://nodes-x.example.org/x":                false,
+		"https://node.example.org/x":                   false,
+		"https://nodes.example.com/x":                  false,
+		"https://nodes/x":                              false,
+		"https://ｎodes.example.org/x":                  false,
+		"https://nodes。example.org/x":                  false,
+		"https://example.org/x":                        false,
+		"https://nodes.public.example.org/x":           false,
+		"https://nodes.public.qits.example.org/x":      false,
+		"https://web1.nodes.qits.example.org/x":        false,
+		"https://nodes.qits.example.org/x":             true, // an application's host, as any other
+	}
+	for _, raw := range below {
+		cases[raw] = false
+	}
+	for raw, want := range cases {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := BearerAllowed(u, ".Example.org.", nil); got != want {
+			t.Errorf("BearerAllowed(%s) = %v, want %v", raw, got, want)
+		}
+	}
+	for _, raw := range below {
+		u, _ := url.Parse(raw)
+		if BearerAllowed(u, "example.org", []string{u.Scheme + "://" + u.Host, u.Host}) {
+			t.Errorf("%s gets the bearer when it is listed", raw)
+		}
+	}
+	t.Setenv("QITS_DOMAIN", "")
+	for _, raw := range []string{"https://nodes./x", "https://nodes/x", "https://nodes.example.org/x"} {
+		u, _ := url.Parse(raw)
+		if BearerAllowed(u, "", nil) {
+			t.Errorf("%s gets the bearer without a domain", raw)
+		}
+	}
+}
+
+// TestARedirectFromTheNodesHostLosesTheBearer: to a name below it, on the hop
+// after that, and to a look-alike. One on nodes.<domain> itself keeps it.
+func TestARedirectFromTheNodesHostLosesTheBearer(t *testing.T) {
+	next := map[string]string{
+		"https://nodes.example.org/":              "https://nodes.example.org/1",
+		"https://nodes.example.org/1":             "https://web1.nodes.example.org/2",
+		"https://web1.nodes.example.org/2":        "https://web1.nodes.example.org/3",
+		"https://web1.nodes.example.org/3":        "https://public.web1.nodes.example.org/4",
+		"https://public.web1.nodes.example.org/4": "https://nodes.example.org.evil/5",
+		"https://ci.qits.example.org/":            "https://nodes.example.org/from-ci",
+	}
+	seen := map[string]string{}
+	c := &http.Client{CheckRedirect: keepBearerOnRedirect("example.org", nil)}
+	c.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		seen[r.URL.String()] = r.Header.Get("Authorization")
+		res := &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody, Request: r}
+		if to := next[r.URL.String()]; to != "" {
+			res.StatusCode = http.StatusTemporaryRedirect
+			res.Header.Set("Location", to)
+		}
+		return res, nil
+	})
+	for _, start := range []string{"https://nodes.example.org/", "https://ci.qits.example.org/"} {
+		req, err := http.NewRequest(http.MethodGet, start, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer t")
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+	}
+	want := map[string]string{
+		"https://nodes.example.org/":              "Bearer t",
+		"https://nodes.example.org/1":             "Bearer t",
+		"https://web1.nodes.example.org/2":        "",
+		"https://web1.nodes.example.org/3":        "",
+		"https://public.web1.nodes.example.org/4": "",
+		"https://nodes.example.org.evil/5":        "",
+		"https://ci.qits.example.org/":            "Bearer t",
+		"https://nodes.example.org/from-ci":       "",
+	}
+	for u, sent := range want {
+		if got, ok := seen[u]; !ok || got != sent {
+			t.Errorf("%s: Authorization %q (requested %v), want %q", u, got, ok, sent)
+		}
+	}
+}
+
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -252,7 +252,7 @@ err = tlsserve.Serve(ctx, h, tlsserve.Options{Source: holder}) // runs holder.Ru
 - **Where:** the address is this library's concern, and a service sets none.
   `Options.URL`, else `QITS_CERTIFICATES_CLIENT_URL`, else the default above.
   The bearer goes only to https under `qits.$QITS_DOMAIN` (the default's
-  origin among them), `Options.AllowedHosts` and
+  origin among them), `https://nodes.$QITS_DOMAIN`, `Options.AllowedHosts` and
   `QITS_CERTIFICATES_CLIENT_ALLOWED_HOSTS` (comma-separated). A test points the
   holder at a fake with these two variables and `QITS_TRUST_ANCHORS`; a URL
   that is not allowed fails before a bearer is minted.
@@ -646,8 +646,13 @@ Content-Disposition, Link`.
 - **The bearer goes only to platform hosts.** It is the service's qits:system
   credential, so `Transport` attaches it only where `BearerAllowed` says: https
   on the default port to `qits.$QITS_DOMAIN` or `<app>.qits.$QITS_DOMAIN` with
-  one label, plus the origins in `Transport.AllowedHosts` (for
-  example `http://dev-qits-idp:8080`). **A public host never
+  one label, to exactly `https://nodes.$QITS_DOMAIN` (qits-5014), plus the
+  origins in `Transport.AllowedHosts` (for
+  example `http://dev-qits-idp:8080`). `nodes.$QITS_DOMAIN` must be written as
+  such: with user info, upper case, a trailing dot or another port it gets none.
+  A name below it (`<node>.nodes.$QITS_DOMAIN`,
+  `public.<node>.nodes.$QITS_DOMAIN`) never gets the bearer, even when listed.
+  It is no signed-in page: `cors` and the `SessionGate` do not admit it as an origin. **A public host never
   gets the bearer, even when listed:** `public.$QITS_DOMAIN` (approved public
   endpoints, qits-5005), `public.qits.$QITS_DOMAIN` (qits-public) and every name
   under them, in any case, with a trailing dot, on any port. A host name with a

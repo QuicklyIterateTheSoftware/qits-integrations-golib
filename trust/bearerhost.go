@@ -20,12 +20,17 @@ import (
 // the root test holds them equal).
 const publicHostLabel = "public"
 
+// nodesHostLabel is the label of nodes.<domain>, the host of the service that
+// manages the nodes (qits-5014). The names under it are the nodes themselves.
+const nodesHostLabel = "nodes"
+
 // BearerAllowed reports whether the service's own bearer may be sent to u.
 //
 // Allowed are https URLs on the default port whose host is qits.<domain> or
-// <app>.qits.<domain> with one label (domain is QITS_DOMAIN when empty), and the origins
-// listed in allowedHosts. A public host (isPublicHost: public.<domain>,
-// public.qits.<domain> and every name under them) never gets the bearer, not
+// <app>.qits.<domain> with one label (domain is QITS_DOMAIN when empty), exactly
+// https://nodes.<domain> (isNodesHost), and the origins listed in allowedHosts.
+// A public host (isPublicHost: public.<domain>, public.qits.<domain> and every
+// name under them) and a name under nodes.<domain> never get the bearer, not
 // even when listed. An allowedHosts entry is an origin,
 // "scheme://host[:port]", or a bare host, which means https on the default
 // port; it matches exactly. Everything else gets no bearer: another host, a
@@ -39,7 +44,7 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	}
 	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if isPublicHost(u.Hostname(), domain) {
+	if isPublicHost(u.Hostname(), domain) || isBelowNodesHost(u.Hostname(), domain) {
 		return false
 	}
 	origin := normaliseOrigin(u.Scheme, u.Host)
@@ -55,6 +60,9 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	if domain == "" || !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
+	if isNodesHost(u, domain) {
+		return true
+	}
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
@@ -65,6 +73,22 @@ func BearerAllowed(u *url.URL, domain string, allowedHosts []string) bool {
 	// One label under qits.<domain>, not qits-public's (tenth review).
 	app, ok := strings.CutSuffix(host, "."+platform)
 	return ok && app != publicHostLabel && bearerLabel(app)
+}
+
+// isNodesHost reports whether u is on https://nodes.<domain>, on the default
+// port. It compares as written: user info, upper case, a trailing dot or
+// another port is no match. domain is lower case, without outer dots.
+func isNodesHost(u *url.URL, domain string) bool {
+	host := nodesHostLabel + "." + domain
+	return domain != "" && u.Scheme == "https" && u.User == nil && (u.Host == host || u.Host == host+":443")
+}
+
+// isBelowNodesHost reports whether host (no port) is a name under
+// nodes.<domain>: a node, <node>.nodes.<domain>, or what it serves, such as
+// public.<node>.nodes.<domain>.
+func isBelowNodesHost(host, domain string) bool {
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	return domain != "" && strings.HasSuffix(host, "."+nodesHostLabel+"."+domain)
 }
 
 // isPublicHost reports whether host (no port) serves the public internet:

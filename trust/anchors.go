@@ -54,8 +54,8 @@ func AnchorsURL() string {
 // Anchors holds the platform's CA bundle. Create it with NewAnchors.
 //
 // The bearer goes only where BearerAllowed admits the anchors URL (https
-// under qits.$QITS_DOMAIN, or an origin in AllowedHosts), and never across a
-// redirect to another host.
+// under qits.$QITS_DOMAIN, https://nodes.$QITS_DOMAIN, or an origin in
+// AllowedHosts), and never across a redirect to another host.
 type Anchors struct {
 	// AllowedHosts are further origins that may get the bearer, such as a
 	// test's fake (https://127.0.0.1:<port>). Set before the first Poll.
