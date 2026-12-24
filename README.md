@@ -1067,6 +1067,33 @@ the package from one test package; it keeps no contract logic of its own.
 6. A service with a database also publishes its entity docs: see
    [entitydocs](#entitydocs).
 
+### A provider of another project (qits-5163)
+
+A repository of the project `qits` names no module or package that another
+project releases (for example `nodes-control-golden-masters` of the project
+`nodes`), in any `go.mod`, `go.sum`, `package.json` or `package-lock.json`. A
+new platform bootstraps and releases with only its own project:
+qits-bootstrap-gocli's seed reads every `go.mod` (nested modules too) and every
+`package-lock.json`, and refuses a module it does not clone. Its
+`TestSeedSiblings` fails the bootstrap's release on it, so a nested `go.mod` is
+no way out. The other direction is open: another project may depend on the
+platform's modules.
+
+- Declare the contract as usual, in `contracts.pacts.<provider>` of
+  `.config/qits/release.yml`, so the pact package is published.
+- The consumer writes its pact from a committed copy of the provider's golden
+  masters, under `internal/contracts/foreign/<provider>/golden-masters/`. In Go
+  a small package there embeds it (`//go:embed all:golden-masters`,
+  `var FS embed.FS`), and the test passes that FS to
+  `contracts.MustReadGoldenMasters`, exactly as with a released module. In npm
+  the test reads the directory by path; there is no
+  `@qits/<provider>-golden-masters` dependency.
+- The provider verifies the consumer's published pact in its own release,
+  through `fetch deployed pacts`. That verification holds the contract.
+- The copy is refreshed by hand, from the provider's released golden-masters
+  module, when the consumer's calls change. No bump moves it. Example:
+  `qits-projects-goservice/internal/contracts/foreign/nodescontrol`.
+
 ### Against a repository that is not released yet
 
 CI builds a consumer's pacts from released golden masters and verifies the pacts
