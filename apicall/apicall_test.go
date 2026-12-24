@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -312,6 +313,31 @@ func TestAServiceHasOneOptions(t *testing.T) {
 		}
 	}()
 	Handler(nil, nil, Options{}, Options{})
+}
+
+func TestAStoredWordTheDocumentLacksIsLogged(t *testing.T) {
+	type stored string
+	parse := func(s string) (int, error) {
+		if s == "KNOWN" {
+			return 7, nil
+		}
+		return 0, &EnumError{Enum: "JobState", Value: s}
+	}
+	var log strings.Builder
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(before)
+
+	if got := Stored(parse, stored("KNOWN")); got != 7 || log.Len() > 0 {
+		t.Errorf("a known word is %d, and logs %q", got, log.String())
+	}
+	if got := StoredOrNil[int, string](parse, nil); got != nil || log.Len() > 0 {
+		t.Errorf("no word is %v, and logs %q", got, log.String())
+	}
+	word := "GONE"
+	if got := StoredOrNil(parse, &word); *got != 0 || !strings.Contains(log.String(), "GONE") || !strings.Contains(log.String(), "JobState") {
+		t.Errorf("an unknown word is %d, and logs %q", *got, log.String())
+	}
 }
 
 func TestAnyCase(t *testing.T) {

@@ -104,6 +104,41 @@
 // registers, or a file another build tag or system needs. Of a struct it does
 // not see what "var x T", new, decoding or a conversion leaves empty.
 //
+// # Words of enums
+//
+// A text the service stores and answers as an enum has to be one of the enum's.
+// The compiler holds Go code to that only behind the Parse function; a stored
+// word the document lacks is an HTTP 500 when it is read (qits-5146). "check"
+// follows each text that a Parse function gets, itself or through a function
+// that is handed it (apicall.Stored), back to every place that names a word:
+//
+//   - through the Go code: variables, fields, parameters, results, function
+//     values and the methods behind an interface;
+//   - through the database: the n-th column of a constant query to the n-th
+//     target of its Scan, and an INSERT's or UPDATE's words and arguments to the
+//     column, in queries and in migrations/*.sql;
+//   - a CHECK that lists the words of a column ends the search: no other word is
+//     ever in it, whoever wrote it and when.
+//
+// It fails for each word the enum lacks. One that never gets there, as the query
+// leaves it out in a way the check does not read, is named in openapigen.yaml:
+//
+//	words:
+//	  - enum: PreparerCommandState
+//	    word: QUEUED
+//	    reason: the query reads finished steps only
+//
+// A word nothing writes any more fails there.
+//
+// It cannot see
+//
+//   - what comes from outside: another service's answer, a request's body, JSON
+//     in a column, the configuration. "words" names each such place;
+//   - rows older than the code in a column without a CHECK, and what a person or
+//     another program writes there. "words" names each such column;
+//   - SQL that is put together at run time, DO blocks, functions and triggers;
+//   - an enum that is no text here: a number, or JSON handed on (x-qits-raw).
+//
 // # Technical ids
 //
 // An answer names a project, repository, work item, idea, release request,

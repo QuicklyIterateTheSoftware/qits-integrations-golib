@@ -26,6 +26,7 @@ type source struct {
 	fset     *token.FileSet
 	packages map[string]*listed
 	importer types.Importer
+	order    []string // the packages, each after what it imports
 }
 
 type listed struct {
@@ -82,6 +83,7 @@ func load(root string, patterns ...string) (*source, error) {
 			own++
 		}
 		s.packages[p.ImportPath] = &p
+		s.order = append(s.order, p.ImportPath)
 	}
 	if len(broken) > 0 {
 		return nil, errors.Join(broken...)
@@ -98,9 +100,13 @@ func load(root string, patterns ...string) (*source, error) {
 	return s, nil
 }
 
+func newInfo() *types.Info {
+	return &types.Info{Uses: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}}
+}
+
 // typecheck reads files as the package path.
 func (s *source) typecheck(path string, files []*ast.File) (*types.Info, *types.Package, error) {
-	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}}
+	info := newInfo()
 	conf := types.Config{Importer: s.importer, FakeImportC: true}
 	pkg, err := conf.Check(path, s.fset, files, info)
 	return info, pkg, err
@@ -128,12 +134,8 @@ type sight struct {
 	literals []literal
 }
 
-// look reads the code the repository's programs are made of, the generated
-// code aside. A package no program imports (a test kit) serves nothing.
-// registers are the generated Register functions, and required the fields the
-// document requires of each generated struct.
-func (s *source) look(registers []string, required map[string][]string) (*sight, error) {
-	seen := &sight{used: map[string]bool{}}
+// reached are the packages the repository's programs are made of.
+func (s *source) reached() map[string]bool {
 	reached := map[string]bool{}
 	for path, p := range s.packages {
 		if p.Name == "main" && s.own(p) {
@@ -143,6 +145,16 @@ func (s *source) look(registers []string, required map[string][]string) (*sight,
 			}
 		}
 	}
+	return reached
+}
+
+// look reads the code the repository's programs are made of, the generated
+// code aside. A package no program imports (a test kit) serves nothing.
+// registers are the generated Register functions, and required the fields the
+// document requires of each generated struct.
+func (s *source) look(registers []string, required map[string][]string) (*sight, error) {
+	seen := &sight{used: map[string]bool{}}
+	reached := s.reached()
 	for path, p := range s.packages {
 		if !reached[path] || !s.own(p) || p.Dir == filepath.Join(s.root, generatedDir) {
 			continue

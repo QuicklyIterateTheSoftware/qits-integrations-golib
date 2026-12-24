@@ -1719,6 +1719,21 @@ The compiler itself holds two forms to every field: a literal without keys, and 
 struct of the service's own, `apigen.Thing(row)`. The conversion is the better one where such a
 struct exists anyway.
 
+### Stored words that become an enum
+
+A stored word that the document's enum lacks is a 500 when it is read. `apicall.Stored(apigen.ParseState,
+row.State)` turns one into the enum's value and logs the word and the enum when it cannot
+(`apicall.StoredOrNil` for a pointer). `check` finds such a word before that: it follows each text
+that becomes an enum back through the Go code, the queries and the migrations, and refuses a word the
+enum lacks. A word that never gets there is an exception with a reason, `words:` in `openapigen.yaml`.
+
+```sh
+go run <module path>/openapigen words   # each such text, and how far it could be followed
+```
+
+A CHECK on the column proves the most: it holds for old rows and for every writer. `openapigen/doc.go`
+says what the check follows and what it cannot see.
+
 ### Technical ids in answers
 
 An answer names a project, repository, work item, idea, release request, target, application or

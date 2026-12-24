@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -98,6 +99,28 @@ type EnumError struct{ Enum, Value string }
 
 func (e *EnumError) Error() string {
 	return fmt.Sprintf("%q is no value of the enum %s", e.Value, e.Enum)
+}
+
+// Stored is the value of the document's enum that word, a text the service
+// stores or another service gave it, names: apicall.Stored(apigen.ParseState,
+// row.State). One the document lacks is no value, and an answer with it is an
+// HTTP 500, not a word the document does not have. The log names the word and the
+// enum: the 500 does not.
+func Stored[E any, T ~string](parse func(string) (E, error), word T) E {
+	e, err := parse(string(word))
+	if err != nil {
+		slog.Error("a stored word is not in the API document", "error", err)
+	}
+	return e
+}
+
+// StoredOrNil is Stored, nil for nil.
+func StoredOrNil[E any, T ~string](parse func(string) (E, error), word *T) *E {
+	if word == nil {
+		return nil
+	}
+	e := Stored(parse, *word)
+	return &e
 }
 
 // AnyCase takes an enum's parameter in any case: v and err are what the call

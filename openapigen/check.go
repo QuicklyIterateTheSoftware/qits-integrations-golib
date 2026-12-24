@@ -166,6 +166,7 @@ func check(root, leftOut string) error {
 			refuse("%s excepts %s, which no code registers; remove it", exceptionsFile, e.Route+e.File)
 		}
 	}
+	found = append(found, checkWords(code, listed.Words, os.Stderr))
 	return errors.Join(found...)
 }
 
@@ -202,8 +203,18 @@ func isLeftOut(root, list string) (bool, error) {
 
 // exceptions is the file openapigen.yaml.
 type exceptions struct {
-	Routes       []exception   `yaml:"exceptions"`
-	TechnicalIDs []idException `yaml:"technicalIds"`
+	Routes       []exception     `yaml:"exceptions"`
+	TechnicalIDs []idException   `yaml:"technicalIds"`
+	Words        []wordException `yaml:"words"`
+}
+
+// wordException is a word that is written where an enum without it is read, and
+// why it never gets there.
+type wordException struct {
+	Enum   string `yaml:"enum"`
+	Word   string `yaml:"word"`
+	Reason string `yaml:"reason"`
+	used   bool
 }
 
 func readExceptions(root string) (c exceptions, err error) {
@@ -222,6 +233,11 @@ func readExceptions(root string) (c exceptions, err error) {
 	for _, e := range c.Routes {
 		if (e.Route == "") == (e.File == "") || strings.TrimSpace(e.Reason) == "" {
 			return c, fmt.Errorf("openapigen: %s: an exception needs a route or a file, and a reason: %q", exceptionsFile, e.Route+e.File)
+		}
+	}
+	for _, e := range c.Words {
+		if e.Enum == "" || e.Word == "" || strings.TrimSpace(e.Reason) == "" {
+			return c, fmt.Errorf("openapigen: %s: a word needs its enum and a reason: %q", exceptionsFile, e.Word)
 		}
 	}
 	for _, e := range c.TechnicalIDs {
