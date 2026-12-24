@@ -25,7 +25,7 @@ const TokenPath = "/token"
 //
 // The answer is {token, access_token, expires_in, issued_at}, never cached.
 // No credential: 401 with a Basic challenge only (this endpoint sells
-// bearers). idp refused: 401. idp out of reach: 502. Route GET and POST
+// bearers). idp refused: 401. No verdict from idp (see Normalizer): 502. Route GET and POST
 // TokenPath to it, outside the Normalizer, and set Normalizer.Realm.
 type DockerRealm struct {
 	// Normalizer holds the idp client, the validator and the caches. Required.
@@ -76,14 +76,14 @@ func (d *DockerRealm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		realmChallenge(w, r, "client credentials required")
 		return
 	}
-	status, issued, expiresIn, err := grantCall(r.Context(), n.idp, n.base(), credential)
-	if err != nil {
-		n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "the realm could not reach the idp", "error", err)
-		dockerError(w, http.StatusBadGateway, "UNAVAILABLE", "the identity provider could not be reached")
+	issued, expiresIn, err := grantCall(r.Context(), n.idp, n.base(), credential)
+	if IsRefusal(err) {
+		dockerError(w, http.StatusUnauthorized, "UNAUTHORIZED", "the identity provider refused these credentials")
 		return
 	}
-	if status != http.StatusOK || issued == "" {
-		dockerError(w, http.StatusUnauthorized, "UNAUTHORIZED", "the identity provider refused these credentials")
+	if err != nil {
+		n.log().Log(r.Context(), failureLevel(r.Context(), err, slog.LevelWarn), "the realm could not check a client with the idp", "error", err)
+		dockerError(w, http.StatusBadGateway, "UNAVAILABLE", "the identity provider could not be reached")
 		return
 	}
 	issue(w, issued, expiresIn)

@@ -74,13 +74,13 @@ func newMockIdp(t *testing.T) *mockIdp {
 	mux.HandleFunc("POST /idp/api/tokens/introspect", func(w http.ResponseWriter, r *http.Request) {
 		m.tokenIntrospections.Add(1)
 		if r.Header.Get("Authorization") != own {
-			http.Error(w, "not your API", 401)
+			http.Error(w, `{"error":"invalid_client"}`, 401)
 			return
 		}
 		var in struct{ Token string }
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if in.Token != "qits_tok_good" {
-			http.Error(w, "unknown token", 404)
+			http.Error(w, `{"error":"not_found"}`, 404)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": m.mint(t, []string{RoleSystem}, time.Hour), "expiresIn": 3600})
@@ -88,13 +88,13 @@ func newMockIdp(t *testing.T) *mockIdp {
 	mux.HandleFunc("POST /idp/api/sessions/introspect", func(w http.ResponseWriter, r *http.Request) {
 		m.sessionIntrospections.Add(1)
 		if r.Header.Get("Authorization") != own {
-			http.Error(w, "not your API", 401)
+			http.Error(w, `{"error":"invalid_client"}`, 401)
 			return
 		}
 		var in struct{ Token string }
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if in.Token != "live-session" {
-			http.Error(w, "no such session", 404)
+			http.Error(w, `{"error":"not_found"}`, 404)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"userId": "u1", "username": "ann", "roles": []string{"qits:admin"},

@@ -148,6 +148,15 @@ func (c *ClientCredentials) mint(ctx context.Context) (string, time.Time, error)
 // oauthError returns ": <error>" from an OAuth error body, and nothing else
 // of the body: an error answer is never printed whole.
 func oauthError(body []byte) string {
+	if code := oauthCode(body); code != "" {
+		return ": " + code
+	}
+	return ""
+}
+
+// oauthCode returns the error of an OAuth error body, or "" when the body is
+// none.
+func oauthCode(body []byte) string {
 	var e struct {
 		Error string `json:"error"`
 	}
@@ -159,7 +168,7 @@ func oauthError(body []byte) string {
 			return ""
 		}
 	}
-	return ": " + e.Error
+	return e.Error
 }
 
 // redactURL prints a URL without its user information.

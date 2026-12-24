@@ -50,8 +50,11 @@ const (
 //     for BasicTTL by a SHA-256 of the credential; a refusal is not cached.
 //
 // Only the qits-platform audience is accepted. A refused credential gets 401
-// with a Bearer and a Basic challenge; idp out of reach gets 503 with
-// Retry-After, never 401. A request with no credential gets 401, except on
+// with a Bearer and a Basic challenge. Only idp's own refusal counts: 404
+// not_found for a token, invalid_client for a client. Anything else gets 503
+// with Retry-After, never 401: idp out of reach (repeated for RetryWindow), an
+// idp that answers 5xx or 429 (repeated for 4 s at most), a refusal of this
+// service's own client, and an answer that is not idp's. A request with no credential gets 401, except on
 // HealthPaths (exact), AnonymousPaths (prefixes) and pages a SessionGate
 // admitted. A path with an encoded slash or a dot segment is never anonymous.
 //
@@ -227,7 +230,7 @@ func (n *Normalizer) anonymous(r *http.Request) bool {
 
 // Check judges one Authorization value and returns the JWT it stands for and
 // its claims. A refused credential is an error for which IsRefusal is true;
-// any other error means idp could not be asked.
+// any other error means idp gave no verdict about it.
 func (n *Normalizer) Check(ctx context.Context, authorization string) (string, *Claims, error) {
 	n.init()
 	scheme, value, _ := strings.Cut(strings.TrimSpace(authorization), " ")
@@ -280,16 +283,11 @@ func (n *Normalizer) checkBasic(ctx context.Context, credential string) (string,
 		}
 		n.basics.remove(key)
 	}
-	status, issued, _, err := grantCall(ctx, n.idp, n.base(), credential)
+	issued, _, err := grantCall(ctx, n.idp, n.base(), credential)
 	if err != nil {
+		// A refusal is not cached: a rotated secret must work the moment it
+		// is right.
 		return "", nil, err
-	}
-	if status != http.StatusOK {
-		// Not cached: a rotated secret must work the moment it is right.
-		return "", nil, refusedBecause("the identity provider refused these credentials")
-	}
-	if issued == "" {
-		return "", nil, refusedBecause("the identity provider issued no usable token")
 	}
 	jwt, claims, err := n.checkJWT(ctx, issued)
 	if err != nil {
@@ -313,7 +311,8 @@ func (n *Normalizer) checkToken(ctx context.Context, token string) (string, *Cla
 // introspectToken asks idp what a token stands for, cached. idp's refusal is
 // cached as long as an acceptance: a token is never fixed in place, and a
 // revoked one left in a CI config would otherwise cost an idp call per
-// request. A 200 whose JWT does not hold up is refused and not cached.
+// request. A 200 whose JWT does not hold up is refused and not cached. An
+// error is no verdict and is not cached either.
 func (n *Normalizer) introspectToken(ctx context.Context, token string) (introspected, error) {
 	key := fingerprint(token)
 	if known, ok := n.tokens.get(key); ok {
@@ -326,18 +325,15 @@ func (n *Normalizer) introspectToken(ctx context.Context, token string) (introsp
 	if own == "" {
 		return introspected{refusal: "this service cannot introspect tokens"}, nil
 	}
-	status, issued, expiresIn, err := tokenIntrospectCall(ctx, n.idp, n.base(), own, token)
-	if err != nil {
-		return introspected{}, err
-	}
 	ttl := n.ttl(n.TokenTTL, DefaultTokenTTL)
-	if status != http.StatusOK {
-		refused := introspected{refusal: "the identity provider refused this token", until: n.now().Add(ttl)}
+	issued, expiresIn, err := tokenIntrospectCall(ctx, n.idp, n.base(), own, token)
+	if IsRefusal(err) {
+		refused := introspected{refusal: err.Error(), until: n.now().Add(ttl)}
 		n.tokens.put(key, refused)
 		return refused, nil
 	}
-	if issued == "" {
-		return introspected{refusal: "the identity provider issued no usable token"}, nil
+	if err != nil {
+		return introspected{}, err
 	}
 	jwt, claims, err := n.checkJWT(ctx, issued)
 	if IsRefusal(err) {

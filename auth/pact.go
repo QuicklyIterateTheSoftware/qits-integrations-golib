@@ -59,8 +59,8 @@ func PactGrant(ctx context.Context, client *http.Client, idpURL, authorization s
 	if !ok {
 		return fmt.Errorf("auth: %q is no HTTP Basic credential", authorization)
 	}
-	status, token, _, err := grantCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), credential)
-	return pactAnswer("grant", status, token != "", err)
+	_, _, err := grantCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), credential)
+	return err
 }
 
 // PactIntrospectToken asks <idpURL>/api/tokens/introspect about token with
@@ -68,8 +68,8 @@ func PactGrant(ctx context.Context, client *http.Client, idpURL, authorization s
 // It fails unless idp answered the JWT the token stands for.
 func PactIntrospectToken(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, token string) error {
 	own := basicOf(&ClientCredentials{ClientID: clientID, ClientSecret: clientSecret})
-	status, jwt, _, err := tokenIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, token)
-	return pactAnswer("token introspection", status, jwt != "", err)
+	_, _, err := tokenIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, token)
+	return err
 }
 
 // PactIntrospectSession asks <idpURL>/api/sessions/introspect about a
@@ -77,18 +77,6 @@ func PactIntrospectToken(ctx context.Context, client *http.Client, idpURL, clien
 // fails unless idp answered a session naming a user.
 func PactIntrospectSession(ctx context.Context, client *http.Client, idpURL, clientID, clientSecret, cookie string) error {
 	own := basicOf(&ClientCredentials{ClientID: clientID, ClientSecret: clientSecret})
-	status, s, err := sessionIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, cookie)
-	return pactAnswer("session introspection", status, s != nil, err)
-}
-
-func pactAnswer(call string, status int, held bool, err error) error {
-	switch {
-	case err != nil:
-		return err
-	case status != http.StatusOK:
-		return refusedBecause(fmt.Sprintf("auth: the idp refused the %s with %d", call, status))
-	case !held:
-		return fmt.Errorf("auth: the idp's %s answer holds nothing usable", call)
-	}
-	return nil
+	_, err := sessionIntrospectCall(ctx, newIdpCaller(client, time.Millisecond), strings.TrimRight(idpURL, "/"), own, cookie)
+	return err
 }

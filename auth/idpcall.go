@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,18 +22,43 @@ const (
 	// DefaultIdpRetryWindow is how long a call that did not reach idp is
 	// repeated before the caller gets 503: an idp redeploy takes this long.
 	DefaultIdpRetryWindow = 45 * time.Second
+	// faultRetryWindow is how long a call idp answers with an error (5xx, 429)
+	// is repeated, counted from the first such answer: at most five calls. It
+	// is short because an error may be about one credential and last, and
+	// because every repeat is more work for an idp in trouble.
+	faultRetryWindow = 4 * time.Second
 )
 
-// errIdpUnreachable means idp could not be asked: the network, not a verdict.
-// It is answered 503, never 401: git's credential helper erases a stored
-// credential on a 401.
-var errIdpUnreachable = errors.New("auth: the identity provider could not be reached")
+// The failures to judge a credential. None is a verdict about it, so all are
+// answered 503, never 401: git's credential helper erases a stored credential
+// on a 401.
+var (
+	// errIdpUnreachable: the network, or idp answered 5xx or 429 (idpFault).
+	errIdpUnreachable = errors.New("auth: the identity provider could not be reached")
+	// errNoVerdict: an answer that neither accepts nor refuses, such as a
+	// proxy's 404.
+	errNoVerdict = errors.New("auth: the identity provider gave no verdict")
+	// errOwnClientRefused: idp refused who asks, not what was asked about.
+	errOwnClientRefused = errors.New("auth: the identity provider refused this service's own idp client (QITS_RESOURCE_IDP_CLIENT_ID and _SECRET)")
+)
+
+// idpFault is an answer that says idp could not work: 5xx or 429.
+type idpFault struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func (f *idpFault) Error() string { return fmt.Sprintf("answered %d", f.status) }
 
 // failureLevel is the level a failure to ask idp is logged at for the request
-// whose context is ctx: debug when its caller went away, else level.
+// whose context is ctx: debug when its caller went away, error when only a
+// change to this service's client ends it, else level.
 func failureLevel(ctx context.Context, err error, level slog.Level) slog.Level {
 	if callerGone(ctx, err) {
 		return slog.LevelDebug
+	}
+	if errors.Is(err, errOwnClientRefused) {
+		return slog.LevelError
 	}
 	return level
 }
@@ -83,28 +109,40 @@ func newIdpCaller(client *http.Client, window time.Duration) idpCaller {
 }
 
 // post returns idp's status and body, or an error wrapping errIdpUnreachable
-// when idp did not answer within the window.
+// when idp did not answer within the window, or only with errors (idpFault)
+// for faultRetryWindow. An idpFault stays the reason once there was one.
 func (c idpCaller) post(ctx context.Context, url, authorization, contentType string, body []byte) (int, []byte, error) {
 	deadline := time.Now().Add(c.window)
 	backoff := 200 * time.Millisecond
 	var failed error // why idp did not answer
+	var faultDeadline time.Time
 	for {
 		status, answer, err := c.once(ctx, url, authorization, contentType, body)
 		if err == nil {
 			return status, answer, nil
 		}
-		// A caller who leaves while idp is away does not hide that it is.
-		if failed == nil || ctx.Err() == nil {
+		until, wait := deadline, backoff
+		if fault := (*idpFault)(nil); errors.As(err, &fault) {
+			if faultDeadline.IsZero() {
+				faultDeadline = time.Now().Add(faultRetryWindow)
+			}
+			if faultDeadline.Before(until) {
+				until = faultDeadline
+			}
+			wait = max(wait, fault.retryAfter)
+			failed = err
+		} else if failed == nil || faultDeadline.IsZero() && ctx.Err() == nil {
+			// A caller who leaves while idp is away does not hide that it is.
 			failed = err
 		}
 		unreachable := fmt.Errorf("%w: POST %s: %w", errIdpUnreachable, redactURL(url), failed)
-		if ctx.Err() != nil || errors.Is(err, errPublicHost) || time.Now().Add(backoff).After(deadline) {
+		if ctx.Err() != nil || errors.Is(err, errPublicHost) || time.Now().Add(wait).After(until) {
 			return 0, nil, unreachable
 		}
 		select {
 		case <-ctx.Done():
 			return 0, nil, unreachable
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		backoff = min(backoff*2, 2*time.Second)
 	}
@@ -123,6 +161,10 @@ func (c idpCaller) once(ctx context.Context, url, authorization, contentType str
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests {
+		seconds, _ := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 16)
+		return 0, nil, &idpFault{res.StatusCode, time.Duration(seconds) * time.Second}
+	}
 	answer, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return 0, nil, err
@@ -157,49 +199,92 @@ func validatorIdp(v *Validator) string {
 	return v.IdpURL
 }
 
+// noVerdict is errNoVerdict with what idp answered, never with its body.
+func noVerdict(url string, status int, body []byte) error {
+	if status == http.StatusOK {
+		return fmt.Errorf("%w: the answer of POST %s holds nothing usable", errNoVerdict, redactURL(url))
+	}
+	return fmt.Errorf("%w: POST %s answered %d%s", errNoVerdict, redactURL(url), status, oauthError(body))
+}
+
 // grantCall spends a Basic client id and secret at <base>/token, as the
 // caller sent it, with no audience: idp grants the client's own list, and the
-// audience is checked on the token. It returns idp's status and, on 200, the
-// access token and expires_in ("" when the answer holds none).
-func grantCall(ctx context.Context, idp idpCaller, base, credential string) (int, string, any, error) {
-	status, body, err := idp.post(ctx, base+"/token", "Basic "+credential,
+// audience is checked on the token. It returns the access token and
+// expires_in. The error is a refusal only when idp answers invalid_client
+// (a wrong secret, an unknown client), as 401 or, as RFC 6749 allows, 400.
+func grantCall(ctx context.Context, idp idpCaller, base, credential string) (string, any, error) {
+	url := base + "/token"
+	status, body, err := idp.post(ctx, url, "Basic "+credential,
 		"application/x-www-form-urlencoded", []byte("grant_type=client_credentials"))
-	if err != nil || status != http.StatusOK {
-		return status, "", nil, err
+	if err != nil {
+		return "", nil, err
+	}
+	if (status == http.StatusUnauthorized || status == http.StatusBadRequest) && oauthCode(body) == "invalid_client" {
+		return "", nil, refusedBecause("the identity provider refused these credentials")
 	}
 	var answer struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   any    `json:"expires_in"`
 	}
-	_ = json.Unmarshal(body, &answer)
-	return status, answer.AccessToken, answer.ExpiresIn, nil
+	if status == http.StatusOK {
+		_ = json.Unmarshal(body, &answer)
+	}
+	if answer.AccessToken == "" {
+		return "", nil, noVerdict(url, status, body)
+	}
+	return answer.AccessToken, answer.ExpiresIn, nil
 }
 
-// tokenIntrospectCall asks <base>/api/tokens/introspect what an opaque token
-// stands for, with this service's own client (own). It returns idp's status
-// and, on 200, the JWT and its expiresIn in seconds.
-func tokenIntrospectCall(ctx context.Context, idp idpCaller, base, own, token string) (int, string, int64, error) {
-	body, _ := json.Marshal(map[string]string{"token": token})
-	status, answer, err := idp.post(ctx, base+"/api/tokens/introspect", own, "application/json", body)
-	if err != nil || status != http.StatusOK {
-		return status, "", 0, err
+// introspectCall asks idp at url what value stands for, with this service's
+// own client (own), and returns the body of its 200. The error is a refusal
+// only for idp's own 404, whose body says not_found: a proxy or a wrong
+// address answers 404 too.
+func introspectCall(ctx context.Context, idp idpCaller, url, own, value string) ([]byte, error) {
+	asked, _ := json.Marshal(map[string]string{"token": value})
+	status, body, err := idp.post(ctx, url, own, "application/json", asked)
+	switch {
+	case err != nil:
+		return nil, err
+	case status == http.StatusOK:
+		return body, nil
+	case status == http.StatusNotFound && oauthCode(body) == "not_found":
+		return nil, refusedBecause("the identity provider refused this token")
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return nil, fmt.Errorf("%w: POST %s answered %d%s", errOwnClientRefused, redactURL(url), status, oauthError(body))
+	}
+	return nil, noVerdict(url, status, body)
+}
+
+// tokenIntrospectCall asks <base>/api/tokens/introspect about an opaque token
+// and returns the JWT it stands for and its expiresIn in seconds.
+func tokenIntrospectCall(ctx context.Context, idp idpCaller, base, own, token string) (string, int64, error) {
+	url := base + "/api/tokens/introspect"
+	body, err := introspectCall(ctx, idp, url, own, token)
+	if err != nil {
+		return "", 0, err
 	}
 	var got struct {
 		AccessToken string `json:"accessToken"`
 		ExpiresIn   int64  `json:"expiresIn"`
 	}
-	_ = json.Unmarshal(answer, &got)
-	return status, got.AccessToken, got.ExpiresIn, nil
+	_ = json.Unmarshal(body, &got)
+	if got.AccessToken == "" {
+		return "", 0, noVerdict(url, http.StatusOK, nil)
+	}
+	return got.AccessToken, got.ExpiresIn, nil
 }
 
 // sessionIntrospectCall asks <base>/api/sessions/introspect about a session
-// cookie, with this service's own client (own). It returns idp's status and,
-// on 200, the session (nil when the answer names nobody usable).
-func sessionIntrospectCall(ctx context.Context, idp idpCaller, base, own, cookie string) (int, *Session, error) {
-	body, _ := json.Marshal(map[string]string{"token": cookie})
-	status, answer, err := idp.post(ctx, base+"/api/sessions/introspect", own, "application/json", body)
-	if err != nil || status != http.StatusOK {
-		return status, nil, err
+// cookie and returns the session.
+func sessionIntrospectCall(ctx context.Context, idp idpCaller, base, own, cookie string) (*Session, error) {
+	url := base + "/api/sessions/introspect"
+	body, err := introspectCall(ctx, idp, url, own, cookie)
+	if err != nil {
+		return nil, err
 	}
-	return status, readSession(answer), nil
+	s := readSession(body)
+	if s == nil {
+		return nil, noVerdict(url, http.StatusOK, nil)
+	}
+	return s, nil
 }

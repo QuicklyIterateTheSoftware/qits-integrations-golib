@@ -70,6 +70,11 @@ test runs or fails (owner ruling).
 - **No secret in an error or log line**: no token, client secret, key, or
   database URL with its password. Print `Redact`ed or `Redacted()` URLs, and
   never wrap a `url.Error` from parsing a secret-bearing URL.
+- **Only idp's own refusal is a 401** (qits-5110). An error, a proxy's answer
+  or a refusal of the service's own client is no verdict about the caller: 503,
+  not cached, and never a reason to let a request through. README.md, "auth",
+  lists the answers; change it, `auth/idpcall.go` and `auth/idpanswers_test.go`
+  together.
 - **`qits:system` passes every role check** (owner ruling, qits-3092).
 - **Patience is only for "not there yet".** `db.Retryable` admits SQLState
   class 08, 57P03 and connection failures. Widening it makes a wrong password

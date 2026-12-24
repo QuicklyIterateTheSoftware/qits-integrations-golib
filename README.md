@@ -134,8 +134,21 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
     at `<idp>/token`; an acceptance is cached up to 300 s by a SHA-256 of the
     credential, a refusal is not cached.
   - Only audience `qits-platform`. A refusal is 401 with a Bearer and a Basic
-    challenge; an idp out of reach is 503 with `Retry-After: 1`, never 401
-    (git's credential helper erases a credential on 401).
+    challenge; no verdict from idp is 503 with `Retry-After: 1`, never 401
+    (git's credential helper erases a credential on 401), and never cached.
+    idp's answers are read like this (`DockerRealm` too, with 502 for 503):
+
+    | idp answers | the caller gets |
+    |---|---|
+    | `invalid_client` (401 or 400) to a client id and secret | 401 |
+    | 404 with `{"error":"not_found"}` to a token | 401, cached 15 s |
+    | nothing (network, timeout) | repeated for `RetryWindow` (45 s), then 503 |
+    | 5xx or 429 | repeated for 4 s at most (five calls; a `Retry-After` in seconds is honoured, one beyond the 4 s ends it at once), then 503 |
+    | 401 or 403 to a token: this service's own client is refused | 503 at once, logged as an error |
+    | anything else, such as a 404 without that body or a 200 without a token | 503 at once |
+
+    A fake idp in a test must therefore answer an unknown token with idp's own
+    404 and body; a bare 404 or 401 is a 503.
   - No credential: 401, except on `HealthPaths` (exact match),
     `AnonymousPaths` (prefixes) and pages a `SessionGate` admitted. Nothing is
     anonymous by default. A path with an encoded character (`%2F`), an empty,
@@ -159,7 +172,7 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
   `public.qits.<domain>`) has no session, whatever cookie it carries, so a
   configured `CookieName` needs no entry in `publicclaim`'s `PlatformCookies`
   for the gate's sake. It is introspected at `<idp>/api/sessions/introspect` with the service's
-  own client (cached 30 s, 60 s more while idp is away), is a gate only. With no
+  own client (cached 30 s, 60 s more while idp does not answer at all; an error answer keeps no session), is a gate only. With no
   session a navigation gets 302 to `https://idp.qits.<domain>/idp/login?return_host=…&return_path=…`,
   anything else 401. A WebSocket upgrade, or a method other than GET, HEAD and
   OPTIONS, that relies on the cookie alone gets 403 unless its `Origin`

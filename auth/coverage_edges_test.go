@@ -211,17 +211,14 @@ func TestCachedCredentialsAreAskedAgainOnceTheirTimeIsUp(t *testing.T) {
 	}
 }
 
-func TestAnIdpThatIssuesNothingUsableIsARefusal(t *testing.T) {
+func TestAnIssuedTokenThatDoesNotHoldUpIsARefusal(t *testing.T) {
 	idp := newMockIdp(t)
 	ctx := context.Background()
-	for name, body := range map[string]string{"empty": `{}`, "not a JWT": `{"access_token":"x.y.z","accessToken":"x.y.z"}`} {
-		n := idp.normalizer()
-		n.IdpURL = constIdp(t, http.StatusOK, body).URL
-		if _, _, err := n.Check(ctx, basic(mavenID, mavenPW)); !IsRefusal(err) {
-			t.Errorf("%s grant: %v", name, err)
-		}
-		if _, _, err := n.Check(ctx, "Bearer qits_tok_good"); !IsRefusal(err) {
-			t.Errorf("%s introspection: %v", name, err)
+	n := idp.normalizer()
+	n.IdpURL = constIdp(t, http.StatusOK, `{"access_token":"x.y.z","accessToken":"x.y.z"}`).URL
+	for _, authorization := range []string{basic(mavenID, mavenPW), "Bearer qits_tok_good"} {
+		if _, _, err := n.Check(ctx, authorization); !IsRefusal(err) {
+			t.Errorf("%s: %v", authorization, err)
 		}
 	}
 }

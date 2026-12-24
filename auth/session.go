@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -52,7 +53,8 @@ func SessionFrom(ctx context.Context) *Session {
 //     WebSocket bearer, passes on untouched: the Normalizer judges it.
 //   - A live session passes, with SessionFrom(ctx) set and no identity
 //     header written. idp's answer is cached for CacheTTL; while idp cannot
-//     be reached a cached session answers for StaleGrace more.
+//     be reached a cached session answers for StaleGrace more; an idp that
+//     answers with an error vouches for nobody.
 //   - Without one, a navigation gets 302 to
 //     <LoginOrigin><LoginPath>?return_host=…&return_path=…; anything else
 //     gets 401 with a Bearer challenge and {"error","login"}.
@@ -221,7 +223,18 @@ func (g *SessionGate) introspect(ctx context.Context, cookie string) *Session {
 	if cached && now.Before(known.freshUntil) && now.Before(known.session.ExpiresAt) {
 		return known.session
 	}
-	status, s, err := sessionIntrospectCall(ctx, g.idp, idpBase(g.IdpURL, nil), basicOf(g.Client), cookie)
+	s, err := sessionIntrospectCall(ctx, g.idp, idpBase(g.IdpURL, nil), basicOf(g.Client), cookie)
+	var fault *idpFault
+	if err != nil && (!errors.Is(err, errIdpUnreachable) || errors.As(err, &fault)) {
+		// idp answered, and not that the session lives: a refusal (logout,
+		// revocation, expiry), or an error, which vouches for nobody. The
+		// belief goes now.
+		g.sessions.remove(key)
+		if !IsRefusal(err) {
+			g.log().Log(ctx, failureLevel(ctx, err, slog.LevelError), "could not introspect a session", "error", err)
+		}
+		return nil
+	}
 	if err != nil {
 		// Not an answer: idp is away, as a redeploy looks.
 		moment := g.now()
@@ -230,11 +243,6 @@ func (g *SessionGate) introspect(ctx context.Context, cookie string) *Session {
 			return known.session
 		}
 		g.log().Log(ctx, failureLevel(ctx, err, slog.LevelError), "could not introspect a session", "error", err)
-		return nil
-	}
-	if status != http.StatusOK || s == nil {
-		// idp decided: logout, revocation, expiry. The belief goes now.
-		g.sessions.remove(key)
 		return nil
 	}
 	g.sessions.put(key, cachedSession{s, g.now().Add(g.CacheTTL)})
