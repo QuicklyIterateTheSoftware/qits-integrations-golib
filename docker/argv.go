@@ -532,17 +532,7 @@ func (a Argv) Pull(image string) ([]string, error) {
 // global option, before the subcommand; "" renders Pull.
 // Java: DockerArgv.pull(String, String, String).
 func (a Argv) PullWithConfig(configDir, image string) ([]string, error) {
-	argv := a.with()
-	if configDir != "" {
-		if _, err := requireHostPath("docker config directory", configDir); err != nil {
-			return nil, err
-		}
-		argv = append(argv, "--config", configDir)
-	}
-	if _, err := RequireImage(image); err != nil {
-		return nil, err
-	}
-	return append(argv, "pull", image), nil
+	return a.withConfig(configDir, "pull", image)
 }
 
 // VolumeCreate creates the named volume, labelled (sorted); creating one that

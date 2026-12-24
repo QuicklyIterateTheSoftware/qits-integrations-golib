@@ -1,16 +1,17 @@
 // Package docker drives the docker CLI the way qits-containers-javalib's
-// driver does, for the Go system runner (qits-4294): the same command lines
-// element for element, the same belts on every value that reaches one, the
-// same process discipline (a mandatory deadline, a bounded capture, no
-// shell). It ports what the system runner and its toolkit use and nothing
-// more; the rest of the Java library comes with its own ports.
+// driver does, for the Go system runner (qits-4294) and the Go bootstrap CLI
+// (qits-4295): the same command lines element for element, the same belts on
+// every value that reaches one, the same process discipline (a mandatory
+// deadline, a bounded capture, no shell). It ports what those two use and
+// nothing more; the rest of the Java library comes with its own ports.
 //
 // Layers, bottom up:
 //
 //	refuse.go, identifiers.go, belts.go  the belts; a refusal is a *RefusedError (errors.Is ErrRefused)
 //	labels.go, spec.go                   LabelNamespace, ContainerSpec, VolumeSpec, VolumeView,
 //	                                     LifecyclePolicy, UserNamespaces (+ the embedded seccomp profile)
-//	argv.go, swarm.go, hostrun.go        pure argv builders on Argv{Binary}; no I/O
+//	argv.go, argv_bootstrap.go,          pure argv builders on Argv{Binary}; no I/O
+//	  swarm.go, compose.go, hostrun.go
 //	process.go, timeouts.go              Run, Stream, RunSeparate; the deadlines and bounds
 //	gcreads.go, imagekeep.go             reads of docker's answers; the image keep rules
 //	driver.go                            Driver (ContainersDriver) over a Runner seam; DockerSocketGroup
@@ -66,6 +67,16 @@
 //	DockerArgv.builderPrune / buildxDu                Argv.BuilderPrune / Argv.BuildxDu
 //	DockerArgv.buildctlPrune / buildctlDu             Argv.BuildctlPrune / Argv.BuildctlDu
 //	DockerArgv.buildxEnvironment                      BuildxEnvironment
+//	DockerArgv.startAttached / rmStopped              Argv.StartAttached / Argv.RmStopped
+//	DockerArgv.logsTailByReference                    Argv.LogsTailByReference
+//	DockerArgv.push(bin, cfg, img) / tag / load       Argv.Push / Argv.Tag / Argv.Load
+//	DockerArgv.build                                  Argv.Build
+//	DockerArgv.cpIn / cpOut                           Argv.CpIn / Argv.CpOut
+//	DockerArgv.networkInspect(bin, net, fmt)          Argv.NetworkInspect (-f, belted)
+//	DockerArgv.networkDisconnect                      Argv.NetworkDisconnect
+//	DockerArgv.images / rmiForce                      Argv.Images / Argv.RmiForce
+//	DockerArgv.volumeLsDanglingShort                  Argv.VolumeLsDanglingShort
+//	DockerArgv.buildxLs / buildxRm                    Argv.BuildxLs / Argv.BuildxRm
 //	DockerArgv.DOCKER_SOCKET, DISK_USAGE_FORMAT,      DockerSocket, DiskUsageFormat,
 //	  VOLUME_USAGE_FORMAT, IMAGE_FORMAT,                VolumeUsageFormat, ImageFormat,
 //	  VOLUME_DETAIL_FORMAT, BUILDX_CONFIG_DIR           VolumeDetailFormat, BuildxConfigDir
@@ -74,6 +85,15 @@
 //	SwarmArgv.serviceInspect(bin, service, format)    Argv.ServiceInspect
 //	SwarmArgv.serviceLsQuiet                          Argv.ServiceLsQuiet
 //	SwarmArgv.containerInspect                        Argv.SwarmContainerInspect
+//	SwarmArgv.serviceForceUpdate / serviceEnvAdd      Argv.ServiceForceUpdate / Argv.ServiceEnvAdd
+//	SwarmArgv.serviceLogsTail / serviceLs             Argv.ServiceLogsTail / Argv.ServiceLs
+//	SwarmArgv.serviceRmReferences                     Argv.ServiceRmReferences
+//	SwarmArgv.swarmInit / stackDeploy / stackRm       Argv.SwarmInit / Argv.StackDeploy / Argv.StackRm
+//	SwarmArgv.secretInspect(bin, name)                Argv.SecretInspect
+//	SwarmArgv.secretCreateFromStdin                   Argv.SecretCreateFromStdin
+//	SwarmArgv.overlayNetworkCreate                    Argv.OverlayNetworkCreate (subnet "" for null)
+//	SwarmArgv.networkLs                               Argv.NetworkLs
+//	ComposeArgv.version / down                        Argv.ComposeVersion / Argv.ComposeDown
 //	ExecArgv.exec                                     Argv.Exec
 //	HostRunArgv.render                                Argv.HostRun
 //	HostRunSpec.detached / removed / created          HostRunDetachedSpec / HostRunRemovedSpec / HostRunCreatedSpec
@@ -110,10 +130,14 @@
 //	                                                    ImageKeepInputs
 //	DockerSocketGroup (ctors, value, groupOf)         NewDockerSocketGroup / NewDockerSocketGroupAt, Value, groupOf
 //
-// Not ported (no runner use): VolumeClassifier, InteractiveArgv,
-// ComposeArgv, the buildkitd builders (runBuildkitd, inspectBuildkitdStamp),
-// the builders only qits-bootstrap-cli or qits-platform-access call (cp,
-// load, build, tag, push, wait, startAttached, the remaining inspect and
-// listing shapes, the rest of SwarmArgv) and the driver's run, inspect,
-// listing, GC and cache methods.
+// Not ported (neither the runner nor the bootstrap calls them):
+// VolumeClassifier, InteractiveArgv, the buildkitd builders (runBuildkitd,
+// buildkitdStampLabel, inspectBuildkitdStamp; the bootstrap runs its
+// buildkitd through HostRun), DockerArgv.wait, inspectState,
+// inspectStartedAt, inspectObservation, networkInspect(bin, net),
+// volumeLsByName, volumeInspectLabels, volumeLsDangling, psByVolume; the
+// rest of SwarmArgv (serviceCreate, serviceUpdate, serviceScale, servicePs,
+// serviceInspect(bin, ref) and its list form, serviceRm, the node, config
+// and secret listings, secretInspect's list form, networkRm, psQuiet,
+// goDuration); and the driver's run, inspect, listing, GC and cache methods.
 package docker

@@ -428,7 +428,7 @@ func TestAnImplausibleReferenceNeverReachesAnArgv(t *testing.T) {
 	refused(t)(dockerArgv.ContainerInspect("--privileged", ""))
 }
 
-// Java: DockerArgvTest.theBootstrapReadsAreTheClisElementForElement (the builders the runner shares)
+// Java: DockerArgvTest.theBootstrapReadsAreTheClisElementForElement
 func TestTheBootstrapReadsAreTheClisElementForElement(t *testing.T) {
 	eqArgv(t, []string{"docker", "version"}, dockerArgv.Version(""))
 	eqArgv(t, []string{"docker", "info", "--format", "{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}"},
@@ -440,57 +440,113 @@ func TestTheBootstrapReadsAreTheClisElementForElement(t *testing.T) {
 	networks := "{{range $net, $_ := .NetworkSettings.Networks}}{{$net}} {{end}}"
 	eqArgv(t, []string{"docker", "inspect", "-f", networks, "qits-bootstrap-progress"},
 		must(t)(dockerArgv.Inspect("qits-bootstrap-progress", networks)))
+	eqArgv(t, []string{"docker", "network", "inspect", "-f", "{{.Driver}}", "qits-net"},
+		must(t)(dockerArgv.NetworkInspect("qits-net", "{{.Driver}}")))
 	eqArgv(t, []string{"docker", "ps", "-a", "--format", "{{.Names}}"}, dockerArgv.Ps(true, false, "{{.Names}}"))
 	eqArgv(t, []string{"docker", "ps", "-a", "--filter", "label=qits.system.runner.process=7c1d2f0e",
 		"--format", "{{.Names}} {{.State}}"},
 		must(t)(dockerArgv.PsFiltered(true, []string{"label=qits.system.runner.process=7c1d2f0e"}, "{{.Names}} {{.State}}")))
 	eqArgv(t, []string{"docker", "logs", "--timestamps", "--since", "2026-11-16T10:00:00Z", "qits_qits-ci.1.x"},
 		must(t)(dockerArgv.LogsSince("qits_qits-ci.1.x", "2026-11-16T10:00:00Z")))
+	eqArgv(t, []string{"docker", "images", "--format", "{{.Repository}}:{{.Tag}}"},
+		dockerArgv.Images("{{.Repository}}:{{.Tag}}"))
+	eqArgv(t, []string{"docker", "buildx", "ls"}, dockerArgv.BuildxLs())
+	eqArgv(t, []string{"docker", "volume", "ls", "-q", "-f", "dangling=true"}, dockerArgv.VolumeLsDanglingShort())
 	eqArgv(t, []string{"docker", "volume", "ls", "-q"}, dockerArgv.VolumeLsByLabels(nil))
 	eqArgv(t, []string{"docker", "volume", "inspect", "qits-system-runner-state-7c1d2f0e"},
 		must(t)(dockerArgv.VolumeInspect("qits-system-runner-state-7c1d2f0e")))
 }
 
-// Java: DockerArgvTest.theBootstrapContainerLifecycleIsTheClisElementForElement (the builders the runner shares)
+// Java: DockerArgvTest.theBootstrapContainerLifecycleIsTheClisElementForElement
 func TestTheBootstrapContainerLifecycleIsTheClisElementForElement(t *testing.T) {
 	cid := "4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b"
+	eqArgv(t, []string{"docker", "cp", "/src/.exports/qits-runner@1/.", cid + ":/src@1"},
+		must(t)(dockerArgv.CpIn("/src/.exports/qits-runner@1/.", cid, "/src@1")))
+	eqArgv(t, []string{"docker", "cp", cid + ":/qits", "/w/.qits-bootstrap/qits"},
+		must(t)(dockerArgv.CpOut(cid, "/qits", "/w/.qits-bootstrap/qits")))
+	eqArgv(t, []string{"docker", "start", "-a", cid}, must(t)(dockerArgv.StartAttached(cid)))
+	eqArgv(t, []string{"docker", "rm", cid}, must(t)(dockerArgv.RmStopped(cid)))
 	eqArgv(t, []string{"docker", "rm", "-f", cid}, must(t)(dockerArgv.RmReferences([]string{cid})))
 	eqArgv(t, []string{"docker", "start", "qits-system-runner-7c1d2f0e-2026.1023.112622"},
 		must(t)(dockerArgv.StartByReference("qits-system-runner-7c1d2f0e-2026.1023.112622")))
 	eqArgv(t, []string{"docker", "start", "qits-buildkitd"}, must(t)(dockerArgv.Start("qits-buildkitd")))
+	eqArgv(t, []string{"docker", "logs", "--tail", "20", "qits-system-runner-7c1d2f0e-2026.1023.112622"},
+		must(t)(dockerArgv.LogsTailByReference("qits-system-runner-7c1d2f0e-2026.1023.112622", 20)))
 }
 
-// Java: DockerArgvTest.theBootstrapImageCommandsAreTheClisElementForElement (pull with --config)
+// Java: DockerArgvTest.theBootstrapImageCommandsAreTheClisElementForElement
 func TestTheBootstrapImageCommandsAreTheClisElementForElement(t *testing.T) {
+	eqArgv(t, []string{"docker", "load", "-i", "/tmp/qits-scratch/image-1/image.tar"},
+		must(t)(dockerArgv.Load("/tmp/qits-scratch/image-1/image.tar")))
+	eqArgv(t, []string{"docker", "build", "-f", "/src/cli/docker/Dockerfile", "-t", "qits-bootstrap:abc", "/src/cli"},
+		must(t)(dockerArgv.Build("/src/cli/docker/Dockerfile", "qits-bootstrap:abc", "/src/cli")))
+	eqArgv(t, []string{"docker", "tag", "qits/build-images/ci-slot:latest",
+		"registry.qits.qits-dev.eu/qits/build-images/ci-slot:latest"},
+		must(t)(dockerArgv.Tag("qits/build-images/ci-slot:latest",
+			"registry.qits.qits-dev.eu/qits/build-images/ci-slot:latest")))
+	// The global --config BEFORE the verb: docker --config <dir> push <ref>.
 	ref := "registry.qits.qits-dev.eu/qits/build-images/ci-base:latest"
+	eqArgv(t, []string{"docker", "--config", "/tmp/qits-push-1", "push", ref},
+		must(t)(dockerArgv.Push("/tmp/qits-push-1", ref)))
 	eqArgv(t, []string{"docker", "--config", "/tmp/qits-pull-1", "pull", ref},
 		must(t)(dockerArgv.PullWithConfig("/tmp/qits-pull-1", ref)))
+	eqArgv(t, []string{"docker", "push", ref}, must(t)(dockerArgv.Push("", ref)))
 	eqArgv(t, must(t)(dockerArgv.Pull(ref)), must(t)(dockerArgv.PullWithConfig("", ref)))
+	// Forced, one reference per call there.
+	eqArgv(t, []string{"docker", "rmi", "-f", "qits/ci:latest"}, must(t)(dockerArgv.RmiForce([]string{"qits/ci:latest"})))
+	eqArgv(t, []string{"docker", "buildx", "rm", "qits-bootstrap-builder-v4"},
+		must(t)(dockerArgv.BuildxRm("qits-bootstrap-builder-v4")))
 }
 
-// Java: DockerArgvTest.theBootstrapVolumeAndNetworkCommandsAreTheClisElementForElement (the builders the runner shares)
+// Java: DockerArgvTest.theBootstrapVolumeAndNetworkCommandsAreTheClisElementForElement
 func TestTheBootstrapVolumeAndNetworkCommandsAreTheClisElementForElement(t *testing.T) {
 	eqArgv(t, []string{"docker", "volume", "create", "qits-buildkitd-state"},
 		must(t)(dockerArgv.VolumeCreateNamed("qits-buildkitd-state")))
 	eqArgv(t, []string{"docker", "volume", "rm", "qits_shared_m2"}, must(t)(dockerArgv.VolumeRm("qits_shared_m2")))
 	eqArgv(t, []string{"docker", "network", "connect", "qits-net", "0123456789ab"},
 		must(t)(dockerArgv.NetworkConnect("qits-net", "0123456789ab")))
+	eqArgv(t, []string{"docker", "network", "disconnect", "qits-net", "qits-bootstrap-progress"},
+		must(t)(dockerArgv.NetworkDisconnect("qits-net", "qits-bootstrap-progress")))
 	eqArgv(t, []string{"docker", "network", "rm", "qits_default"}, must(t)(dockerArgv.NetworkRm("qits_default")))
 }
 
-// Java: DockerArgvTest.theBootstrapCommandsBeltWhatTheyAreHanded (the builders the runner shares)
+// Java: DockerArgvTest.theBootstrapCommandsBeltWhatTheyAreHanded
 func TestTheBootstrapCommandsBeltWhatTheyAreHanded(t *testing.T) {
 	refused(t)(dockerArgv.ImageInspect("-x", "{{.Id}}"))
 	refused(t)(dockerArgv.InspectTypeContainer("a b", "{{.Id}}"))
 	refused(t)(dockerArgv.Inspect("--all", "{{.Id}}"))
+	refused(t)(dockerArgv.NetworkInspect("a:b", "x"))
 	refused(t)(dockerArgv.PsFiltered(true, []string{"a\nb"}, ""))
 	refused(t)(dockerArgv.LogsSince("x", "--follow"))
+	refused(t)(dockerArgv.StartAttached("-x"))
 	refused(t)(dockerArgv.StartByReference("a/b"))
+	refused(t)(dockerArgv.RmStopped("-f"))
+	refused(t)(dockerArgv.Tag("a", "-b"))
+	refused(t)(dockerArgv.Load("-i"))
+	refused(t)(dockerArgv.Load("evil:/x"))
+	refused(t)(dockerArgv.Build("f", "t", "-"))
+	refused(t)(dockerArgv.Push("--debug", "a/b:c"))
 	refused(t)(dockerArgv.PullWithConfig("/d", "a b"))
 	refused(t)(dockerArgv.PullWithConfig("--debug", "a/b:c"))
+	refused(t)(dockerArgv.CpIn("/h", "c", "rel"))
+	refused(t)(dockerArgv.CpIn("/h", "c", "/a:b"))
+	refused(t)(dockerArgv.CpOut("-c", "/a", "/h"))
+	refused(t)(dockerArgv.CpOut("c", "/a", ""))
+	refused(t)(dockerArgv.RmiForce(nil))
+	refused(t)(dockerArgv.RmiForce([]string{"-a"}))
+	refused(t)(dockerArgv.BuildxRm("-f"))
 	refused(t)(dockerArgv.VolumeCreateNamed("a/b"))
 	refused(t)(dockerArgv.VolumeInspect("-v"))
+	refused(t)(dockerArgv.NetworkDisconnect("net", "-f"))
 	refused(t)(dockerArgv.NetworkRm("-f"))
+	// A relative host path is fine where it carries no colon, and a colon is fine on an absolute or
+	// dot-relative path: docker's own rule for telling a local path from container:path.
+	for _, path := range []string{"./a:b", "/a:b", "image.tar"} {
+		argv := must(t)(dockerArgv.Load(path))
+		if argv[len(argv)-1] != path {
+			t.Fatalf("load %q rendered %q", path, argv)
+		}
+	}
 }
 
 // Java: DockerArgvTest.listingsRenderOneFilterPerLabelInASortedOrder
