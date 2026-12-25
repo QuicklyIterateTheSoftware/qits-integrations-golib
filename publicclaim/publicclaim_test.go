@@ -96,6 +96,10 @@ type fakePublic struct {
 	next          int
 	claims        atomic.Int32
 	releases      atomic.Int32
+	// lines is every control line the clients sent, in order, each session's
+	// marked with its number.
+	lines   []string
+	session int
 }
 
 type fakeSession struct {
@@ -190,8 +194,16 @@ func (f *fakePublic) handle(tc *tls.Conn) {
 		return
 	}
 	s := &fakeSession{ys: ys, control: control}
+	f.mu.Lock()
+	f.session++
+	n := f.session
+	f.mu.Unlock()
 	sc := bufio.NewScanner(control)
+	sc.Buffer(make([]byte, 4096), 64<<10)
 	for sc.Scan() {
+		f.mu.Lock()
+		f.lines = append(f.lines, fmt.Sprintf("%d %s", n, sc.Text()))
+		f.mu.Unlock()
 		var m Message
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			return

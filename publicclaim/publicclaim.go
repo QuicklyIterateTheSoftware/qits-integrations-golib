@@ -12,7 +12,9 @@
 //
 //   - The first stream the service opens is the control stream, JSON lines:
 //     the service sends claim and, on shutdown, release; qits-public answers
-//     claimed or refused, and sends goaway when its task stops.
+//     claimed or refused, and sends goaway when its task stops. An issuer of
+//     download keys (Options.Issuer) also sends ended and issuer-keys after
+//     the claim is granted (issuer.go).
 //   - Every stream qits-public opens is one public request. The client
 //     treats qits-public as hostile: it parses the request, checks it and
 //     hands Options.Handler only a request inside a claimed prefix, with the
@@ -146,6 +148,11 @@ type Options struct {
 	// auth.SessionGate sets CookieName must name it here: Handler would
 	// otherwise receive a session cookie the gate trusts.
 	PlatformCookies []string
+
+	// Issuer makes the service an issuer of download keys (issuer.go): each
+	// session sends its ended key ids and public keys to the entry after the
+	// claim is granted. nil, the default, sends neither.
+	Issuer *Issuer
 }
 
 // publicHostLabel is the label of the hosts that serve the public internet:
@@ -241,6 +248,11 @@ func newClaimerAt(to target, opts Options) (*claimer, error) {
 	}
 	if opts.Handler == nil || opts.Workload == nil {
 		return nil, errors.New("publicclaim: Handler and Workload are required")
+	}
+	if opts.Issuer != nil {
+		if err := opts.Issuer.check(); err != nil {
+			return nil, err
+		}
 	}
 	if opts.Address == "" {
 		opts.Address = DefaultAddress()
@@ -362,6 +374,10 @@ type Message struct {
 	Instance string `json:"instance,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Prefix   string `json:"prefix,omitempty"`
+	// Keys are the issuer's public keys (issuer-keys), base64url.
+	Keys []string `json:"keys,omitempty"`
+	// Ended are key ids the issuer ended (ended).
+	Ended []EndedID `json:"ended,omitempty"`
 }
 
 // RefusedError is a refused claim.
@@ -524,6 +540,17 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 	movedOn := early
 	if early {
 		goaway()
+	}
+	if c.opts.Issuer != nil {
+		// It ends with the session: the session's end cancels it, and a send
+		// on a closed control stream fails.
+		issuing, stopIssuing := context.WithCancel(ctx)
+		defer stopIssuing()
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.issue(issuing, ctl, log)
+		}()
 	}
 	revoked := &revokedLog{from: c.to.name}
 	for {
