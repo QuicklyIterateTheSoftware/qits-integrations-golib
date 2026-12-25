@@ -24,6 +24,8 @@
 //     events too; a consumer builds its message pact from them
 //     (GoldenMasters.EventPact), and Verify holds what the provider's code
 //     publishes to it (Options.Golden).
+//     With GoldenOptions.AnswersHeldElsewhere it records the events only,
+//     beside a test of the provider's own that holds the answers.
 //   - CheckOpenAPI: holds docs/openapi.yml to the routes, and fails on an
 //     operation that does not say who may call it. It also checks the
 //     operations that are commands of the qits CLI (x-qits-action) and holds

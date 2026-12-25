@@ -1364,6 +1364,38 @@ there ("check pacts-go").
   the pact; a scenario no longer declared, or one that did not publish the event,
   fails and says so. With `Options.Operations` set, a scenario's interaction is
   still verified: it is no route.
+- **A provider that replays its answers itself (`GoldenOptions.AnswersHeldElsewhere`,
+  qits-5244).** Opt-in, for a provider whose golden masters were recorded by
+  other freezing rules (random certificates, numbered rows, text answers) and
+  whose own test holds them. `CheckGoldenMasters` runs beside that test and
+  records the events:
+
+  ```go
+  contracts.GoldenOptions{BaseURL: srv.URL, State: setUp, Prepare: bearer,
+  	AnswersHeldElsewhere: true, PublishedEvents: take, Scenarios: scenarios}
+  ```
+
+  - *Held here:* every interaction the index records is set up, sent and held to
+    its status; its `publishes` and `events`, and the `Scenarios`, are compared,
+    and written under the update, as without the option. `Operations`, `Verify`
+    and `CheckRoles` take the same options.
+  - *Held by the provider's own test:* the answer, the recorded response headers
+    and the state's params, which are neither compared nor written
+    (`VolatileParams` has nothing left to excuse). An answer need not be JSON.
+  - *Files:* no answer file is written or removed, also under the update, which
+    writes `index.json` and the event files only. A file the index does not name
+    fails, and goes with the update, only where an event's payload would be:
+    `<state slug>/<operationId>.<Event>.json` of a recorded operation, or
+    `events/`. Any other is left to the provider's own test, which has to accept
+    the files the index names under `events` and `scenarios`.
+  - *Ids:* the freezer still sees the params, then a JSON answer (its
+    `listFilteredTo` applied) and the recorded headers, then the events. So an
+    event's ids are numbered as without the option, and taking it off later
+    changes no event file. They need not be the numbers in the answer's file,
+    which other rules gave.
+  - *Redirects* are not followed: a recorded `303` is the operation's own.
+    Without the option a redirect is followed, as before.
+  - It is for a `Dir`; with `FS` it is refused.
 - **A message bound to its listener (`GoldenEvent.Listener`).** Opt-in: the
   ConsumerID of the durable listener `Handle` gives the payload to. The
   description gains ` to <listener>` last, after the occurrence:
@@ -1406,8 +1438,12 @@ there ("check pacts-go").
   every recorded interaction (state, request and its headers, status, response
   headers, answer file, publishes). Each is replayed with the provider's own
   state handlers, the recorded headers set after `Prepare` (a recorded
-  `Authorization` replaces the default caller's). The answer is frozen as the
-  Java recorders freeze it and compared with the committed file, key order
+  `Authorization` replaces the default caller's). The body is sent as the
+  consumers' pacts of it have it: `bodyBase64` decoded, a string as text, else
+  JSON, with the recorded `contentType` (without one, `application/octet-stream`,
+  `text/plain` and `application/json`), each `{param}` expanded, inside longer
+  text too; an entry without a body sends no `Content-Type`. The answer is
+  frozen as the Java recorders freeze it and compared with the committed file, key order
   aside: UUIDs numbered by first sight (a param that is a UUID keeps the
   number the index gives it), shas, the state's unique tokens as an 8-digit
   hex counter (in values, member names and params), instants (inside text

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -557,7 +556,7 @@ func publishedPayload(t *testing.T, opts GoldenOptions, want EventReference) jso
 			base, params, _ := setUpState(t, opts, state)
 			req := goldenRequest(t, opts, base, params, state, op)
 			opts.PublishedEvents() // what the set-up published
-			res, err := http.DefaultClient.Do(req)
+			res, err := opts.client().Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -2,6 +2,7 @@ package contracts
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -74,6 +75,15 @@ type GoldenOptions struct {
 	// publishes (GoldenEvent.Scenario). They need PublishedEvents. The files are
 	// events/<scenario>.<Event>.json, the index records them under "scenarios".
 	Scenarios []EventScenario
+	// AnswersHeldElsewhere is for a provider whose own test replays the
+	// recorded answers, by freezing rules this package does not have. Every
+	// interaction is still set up, sent and held to its status, and what it
+	// publishes is recorded and compared as without the option; the answer, the
+	// response headers and the state's params are neither compared nor written,
+	// and an answer need not be JSON (answersheld.go). A redirect is not
+	// followed: the recorded status is the operation's own. It needs a Dir, not
+	// an FS.
+	AnswersHeldElsewhere bool
 }
 
 // PublishWindow is a recorder of published events, as the publishes
@@ -140,7 +150,9 @@ type goldenOperation struct {
 	Path            string            `json:"path"`
 	Query           map[string]any    `json:"query"`
 	Headers         map[string]string `json:"headers"`
+	ContentType     string            `json:"contentType"`
 	Body            json.RawMessage   `json:"body"`
+	BodyBase64      *string           `json:"bodyBase64"`
 	Status          int               `json:"status"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
 	File            *string           `json:"file"`
@@ -171,6 +183,9 @@ func readGoldenIndex(t *testing.T, opts GoldenOptions) (goldenIndex, goldenSourc
 	t.Helper()
 	if opts.FS != nil && opts.Dir != "" {
 		t.Fatal("contracts: GoldenOptions.FS and GoldenOptions.Dir both name the golden masters; set one")
+	}
+	if opts.FS != nil && opts.AnswersHeldElsewhere {
+		t.Fatal("contracts: GoldenOptions.AnswersHeldElsewhere is for the golden masters this provider records itself, in a Dir; GoldenOptions.FS is another's recording, whose answers nothing else holds")
 	}
 	src := goldenSource{fsys: opts.FS}
 	if src.fsys == nil {
@@ -228,6 +243,9 @@ func readGoldenIndex(t *testing.T, opts GoldenOptions) (goldenIndex, goldenSourc
 // "scenario/<name>": what each publishes is recorded as a request's events
 // are, in events/<scenario>.<Event>.json, and the index's "scenarios" lists
 // them (checkScenarios).
+//
+// With GoldenOptions.AnswersHeldElsewhere the answers are the provider's own
+// test's to hold: no answer file is compared, written or removed.
 //
 // The index is otherwise the declaration and is never rewritten here. A Go
 // provider that takes over a Java one starts from the Java index and files, so
@@ -319,7 +337,10 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 			return err
 		}
 		rel, _ := filepath.Rel(src.dir, file)
-		if !named[filepath.ToSlash(rel)] {
+		if rel = filepath.ToSlash(rel); !named[rel] {
+			if opts.AnswersHeldElsewhere && !index.holdsEvent(rel) {
+				return nil // the provider's own test holds the answer files
+			}
 			if Updating() {
 				return os.Remove(file)
 			}
@@ -383,7 +404,13 @@ func goldenRequest(t *testing.T, opts GoldenOptions, base string, params map[str
 	}
 	var body io.Reader
 	contentType := ""
-	if len(op.Body) > 0 && string(op.Body) != "null" {
+	if op.BodyBase64 != nil {
+		raw, err := base64.StdEncoding.DecodeString(*op.BodyBase64)
+		if err != nil {
+			t.Fatalf("contracts: %s in the state %q: bodyBase64: %v", op.OperationID, state.Name, err)
+		}
+		body, contentType = bytes.NewReader(raw), "application/octet-stream"
+	} else if len(op.Body) > 0 && string(op.Body) != "null" {
 		v, err := parseJSON(op.Body)
 		if err != nil {
 			t.Fatal(err)
@@ -398,7 +425,11 @@ func goldenRequest(t *testing.T, opts GoldenOptions, base string, params map[str
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contentType != "" {
+	if body != nil {
+		// The recorded media type is the body's: without a body it is not sent.
+		if op.ContentType != "" {
+			contentType = op.ContentType
+		}
 		req.Header.Set("Content-Type", contentType)
 	}
 	if opts.Prepare != nil {
@@ -422,7 +453,7 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 	for _, k := range sortedKeys(params) {
 		frozenParams[k] = freeze.param(params[k])
 	}
-	if !equalParams(withoutKeys(frozenParams, opts.VolatileParams), withoutKeys(state.Params, opts.VolatileParams)) {
+	if !opts.AnswersHeldElsewhere && !equalParams(withoutKeys(frozenParams, opts.VolatileParams), withoutKeys(state.Params, opts.VolatileParams)) {
 		t.Errorf("contracts: the state %q returns the params %v, frozen %v; the index records %v", state.Name, params, frozenParams, state.Params)
 	}
 
@@ -432,7 +463,7 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 	if window != nil {
 		window.Start()
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := opts.client().Do(req)
 	var answer []byte
 	if err == nil {
 		answer, err = io.ReadAll(res.Body)
@@ -454,6 +485,10 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 	recorded := window != nil
 
 	var frozen any
+	if opts.AnswersHeldElsewhere {
+		freeze.see(op, params, res.Header, answer)
+		op.File, op.ResponseHeaders = nil, nil
+	}
 	if op.File != nil {
 		var v any
 		if len(bytes.TrimSpace(answer)) > 0 {
@@ -570,18 +605,20 @@ func equalParams(a, b map[string]string) bool {
 	return true
 }
 
-// expandJSON replaces every string that is exactly "{param}" with the param:
-// a value, and a member name too, as the Java recorders write a body keyed by
-// a param (a map keyed by qualified id).
+// expandJSON replaces every "{param}" in a string with the param, inside
+// longer text too ("agent-{agentId}"), as the consumer's pact of the same
+// recording does: in a value, and in a member name, as the Java recorders write
+// a body keyed by a param (a map keyed by qualified id). Braces around anything
+// but a param of the state stay as they are.
 func expandJSON(v any, params map[string]string) any {
 	switch t := v.(type) {
 	case string:
-		if m := templateParam.FindStringSubmatch(t); m != nil && m[0] == t {
-			if p, ok := params[m[1]]; ok {
+		return templateParam.ReplaceAllStringFunc(t, func(m string) string {
+			if p, ok := params[m[1:len(m)-1]]; ok {
 				return p
 			}
-		}
-		return t
+			return m
+		})
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
@@ -603,6 +640,16 @@ func expandJSON(v any, params map[string]string) any {
 // JSON names one of the state's param values: the rows the state made, not the
 // ones other tests left behind.
 func filterList(t *testing.T, v any, path string, params map[string]string) any {
+	t.Helper()
+	kept, err := filteredTo(v, path, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kept
+}
+
+// filteredTo is filterList, with an error for a path that leads to no array.
+func filteredTo(v any, path string, params map[string]string) (any, error) {
 	values := make([]string, 0, len(params))
 	for _, p := range params {
 		if p != "" {
@@ -626,30 +673,30 @@ func filterList(t *testing.T, v any, path string, params map[string]string) any 
 	if path == "$" {
 		list, ok := v.([]any)
 		if !ok {
-			t.Fatalf("contracts: listFilteredTo %s is not an array", path)
+			return nil, fmt.Errorf("contracts: listFilteredTo %s is not an array", path)
 		}
-		return filter(list)
+		return filter(list), nil
 	}
 	if !strings.HasPrefix(path, "$.") {
-		t.Fatalf("contracts: listFilteredTo %s is not a $.a.b path", path)
+		return nil, fmt.Errorf("contracts: listFilteredTo %s is not a $.a.b path", path)
 	}
 	parts := strings.Split(path[2:], ".")
 	node := v
 	for _, p := range parts[:len(parts)-1] {
 		o, ok := node.(*object)
 		if !ok {
-			t.Fatalf("contracts: listFilteredTo %s does not lead to an array", path)
+			return nil, fmt.Errorf("contracts: listFilteredTo %s does not lead to an array", path)
 		}
 		node = o.vals[p]
 	}
 	o, ok := node.(*object)
 	if !ok {
-		t.Fatalf("contracts: listFilteredTo %s does not lead to an array", path)
+		return nil, fmt.Errorf("contracts: listFilteredTo %s does not lead to an array", path)
 	}
 	list, ok := o.vals[parts[len(parts)-1]].([]any)
 	if !ok {
-		t.Fatalf("contracts: listFilteredTo %s is not an array", path)
+		return nil, fmt.Errorf("contracts: listFilteredTo %s is not an array", path)
 	}
 	o.set(parts[len(parts)-1], filter(list))
-	return v
+	return v, nil
 }
