@@ -5,6 +5,7 @@
 //	           the edge's credential checks for a service reached directly
 //	tlsserve   HTTPS on 443 with a reloading certificate, plain 8080 beside it
 //	publicclaim paths of the public origin, claimed on qits-public
+//	publicgrant what a service may publish at the public ingress
 //	tlscert    the public certificate from qits-certificates, in memory
 //	cors       the edge's CORS rules
 //	httpx      traceparent and the X-Qits-* headers, in and out

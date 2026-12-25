@@ -10,6 +10,7 @@ std-lib-first packages.
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
 | `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. `ServeIngress` does the same at the public ingress, on the public host of the service's project. | none (yamux over mTLS on the public port) |
 | `downloadkey` | Issues and reads download keys, the key a request to a public host carries on a path not declared `access: open` (qits-5197): `qk1.<kid>.<payload>.<sig>`, Ed25519. | none (qits-5197) |
+| `publicgrant` | What a service may publish at the public ingress (qits-5263): the type, its rules, its JSON for the idp and the token, its URI names for the workload certificate. | none (qits-5263) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: the platform's private pages with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
@@ -594,6 +595,41 @@ id (16 random bytes) and the expiry (uint64 big endian, Unix seconds), `sig` Ed2
   the whole fixed part before the key (onboarding: `qits_onb_<k>_`).
 - The test vector (seed 0x00..0x1f, key id 0x10..0x1f, expiry 4102444800) is a literal in
   `downloadkey_test.go`; qits-public-service and public-ingress-goservice assert the same string.
+
+## publicgrant
+
+What a service may publish at the public ingress (qits-5263): paths of its project's public host,
+who may ask under each, the cookies it may set there, and whether it issues download keys. The
+deployer builds a `Grant`, the idp stores it and states it in the service's token (the claim
+`publicgrant.Claim`, `public_endpoints`), the CA copies it into the workload certificate, and the
+ingress reads it from there. All four use this package, so a rule is changed here only.
+
+```json
+{"host":"nodes.public.example.org","issuer":false,"paths":[{"path":"/join","access":"open","cookies":["state"]}]}
+```
+
+```
+urn:qits:public:nodes.public.example.org/join?access=open&cookie=state
+urn:qits:public-issuer:nodes.public.example.org
+```
+
+- `Parse(raw)` is strict: an unknown or duplicate member, trailing data, more than 4096 bytes or a
+  broken rule is an error. `Encode()` sorts, so equal grants give equal bytes.
+- **`Parse` and `FromURIs` do not compare the domain.** Call `Validate(domain)` with `QITS_DOMAIN`
+  after them.
+- `FromURIs(uris)` returns `stated`: whether a URI had one of the two prefixes. **An error means
+  "it states something, but nothing is granted"**, so never fall back to another source then. Only
+  `stated == false` is a certificate that says nothing. Other URIs, such as the principal's, are
+  ignored.
+- `Merge(a, b)` is what two releases of a service state together: the paths of both, `key` before
+  `open`, the cookies of both. Two valid grants can be over a limit together, which is an error.
+- The rules: the host is `<project>.public.<domain>`, at most 253 characters. At most 32 paths of
+  200 characters, `/seg(/seg)*` with segments `[a-z0-9][a-z0-9._-]*`, none twice, nested ones are
+  fine. `/`, `/q`, `/.well-known`, `/auth`, `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2`,
+  `/oidc` and all below them are reserved (`IsReserved`). `access` is `open` or `key`, with no
+  default. At most 4 different cookie names over all paths, `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`, none
+  of them a platform login cookie's. An issuer has a path.
+- A grant without paths is valid and grants nothing (`Empty`). It has no URIs.
 
 ## cors
 
