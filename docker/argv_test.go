@@ -170,6 +170,26 @@ func TestDevicesAndGroupsRenderRightAfterUserAndNothingElseMoves(t *testing.T) {
 	eqArgv(t, renderRun(t, ciStep(), Ephemeral(0)), without(argv, user+2, user+10))
 }
 
+// qits-5317: the shared memory's size right after the groups, only when set.
+func TestShmSizeRendersOnlyWhenSetAndIsBelted(t *testing.T) {
+	spec := ciStep()
+	spec.GroupAdd = []string{"kvm"}
+	spec.ShmSize = "1g"
+	argv := renderRun(t, spec, Ephemeral(0))
+	at := slices.Index(argv, "--shm-size")
+	if at < 0 || argv[at+1] != "1g" || argv[at-1] != "kvm" {
+		t.Fatal(argv)
+	}
+	spec.ShmSize = ""
+	eqArgv(t, renderRun(t, spec, Ephemeral(0)), without(argv, at, at+2))
+	for _, bad := range []string{"-1g", "1t", "1 g", " ", "g", "1g --privileged"} {
+		spec.ShmSize = bad
+		if err := spec.Validate(); !errors.Is(err, ErrRefused) {
+			t.Errorf("shm size %q: %v", bad, err)
+		}
+	}
+}
+
 // Java: DockerArgvTest.aSpecWithNoDevicesOrGroupsRendersNeitherFlag
 func TestASpecWithNoDevicesOrGroupsRendersNeitherFlag(t *testing.T) {
 	argv := renderRun(t, ciStep(), Ephemeral(0))

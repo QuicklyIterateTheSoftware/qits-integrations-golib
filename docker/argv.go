@@ -140,6 +140,9 @@ func (a Argv) render(leading []string, ns LabelNamespace, name string, spec Cont
 	for _, group := range spec.GroupAdd {
 		argv = append(argv, "--group-add", group)
 	}
+	if spec.ShmSize != "" {
+		argv = append(argv, "--shm-size", spec.ShmSize)
+	}
 	all, err := merged(ns, labels, spec.ExtraLabels)
 	if err != nil {
 		return nil, err

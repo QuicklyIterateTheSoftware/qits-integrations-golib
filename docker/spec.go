@@ -39,6 +39,10 @@ type ContainerSpec struct {
 	ExtraNetworks    []string
 	Devices          []string // qits-4169: --device <host path>, right after --user
 	GroupAdd         []string // qits-4169: --group-add, right after the devices
+	// ShmSize is how much /dev/shm may hold (qits-5317: --shm-size, right after
+	// the groups). It takes only what is used, which counts towards the memory
+	// limit. "" leaves docker's default, 64 MB.
+	ShmSize string
 }
 
 // VolumeMount is a named volume at a container path. Java: ContainerSpec.VolumeMount.
@@ -158,7 +162,14 @@ func (s ContainerSpec) Validate() error {
 	if err := each(s.Devices, RequireDevicePath); err != nil {
 		return err
 	}
-	return each(s.GroupAdd, RequireGroup)
+	if err := each(s.GroupAdd, RequireGroup); err != nil {
+		return err
+	}
+	if s.ShmSize == "" {
+		return nil
+	}
+	_, err := matching("shm size", s.ShmSize, memoryRe)
+	return err
 }
 
 // user is the spec's user, blank read as unset (Java normalised it so).

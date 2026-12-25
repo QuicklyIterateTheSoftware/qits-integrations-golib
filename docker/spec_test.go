@@ -112,6 +112,7 @@ var specFrozen = []string{
 	"image", "entrypoint", "args", "env", "extraLabels", "network", "aliases", "addHosts",
 	"volumeMounts", "sharedMounts", "hostDockerSocket", "security", "pullPolicy", "explicitName",
 	"user", "init", "dns", "extraNetworks", "devices", "groupAdd",
+	"shmSize",
 }
 
 // spJavaName maps a Go field name to the Java component it ports: the first
@@ -128,7 +129,8 @@ func spJavaName(field string) string {
 // The fields of ContainerSpec mirror Java's frozen components, so a spec
 // hash an embedder computes over either names the same properties in the
 // same order. A new field goes at the end, after the embedder's fingerprint
-// elides it (qits-1991 added dns and extraNetworks, qits-4169 devices and groupAdd).
+// elides it (qits-1991 added dns and extraNetworks, qits-4169 devices and groupAdd,
+// qits-5317 shmSize).
 func TestContainerSpecTheComponentsAreFrozenInNameAndOrder(t *testing.T) {
 	typ := reflect.TypeOf(ContainerSpec{})
 	var actual []string
