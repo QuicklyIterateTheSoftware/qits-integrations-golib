@@ -1302,7 +1302,8 @@ there ("check pacts-go").
   pact holding its operations; every `eventstream.Listener` literal needs its
   ConsumerID in `EventsCalls.Listeners`, and every listener passed there must be
   in the code, as the Java guard holds listener classes to the pact (so write
-  ConsumerID as a string literal or a string constant of the same package);
+  ConsumerID as a string literal or a string constant of the same package), and
+  every event it subscribes to needs a message pact bound to it (below);
   every pact's provider must be under
   `contracts.pacts`. A file importing `testing` is test support and not read.
   Exclusions need a reason. A library that gains a call adds its entry to
@@ -1488,19 +1489,47 @@ there ("check pacts-go").
   `NamesKnown`): a `[]string{...}` of string literals and string constants of the
   package, or a package-level variable of the package that is one. A call,
   another package's variable (`certificate.Events`), an `append` or a literal
-  without `Names` is not read, which is no error. Where both are known and
-  differ, as sets, `Guard` fails naming the listener, where it is, the code's
-  names and the test's; otherwise it takes the test's.
-- **The listener listing (`ListenerPactsFile`).** For every durable listener
-  (the pacts' `ListenerNames` first, then the code's) and every name it
-  subscribes to, `Guard` looks for a `Message` in any of `GuardOptions.Pacts`
-  bound to it (`Listener` the ConsumerID, `Event` the name), and logs one line
-  per name without one; a listener of `*` is logged as one whose pacts cannot be
-  listed. It never fails a test. `GuardOptions.Excluded` takes a listener off
-  with `"listener:<ConsumerID>": "<reason>"`: a blank reason is refused, a
-  listener the code does not declare fails, and the key is not in the
-  excluded-calls report. Every run writes `.qits-reports/listener-pacts.json`,
-  a CI report, never committed or compared:
+  without `Names` is not read. Where both are known and differ, as sets, `Guard`
+  fails naming the listener, where it is, the code's names and the test's;
+  otherwise it takes the test's. A listener whose names neither tells fails. Pass
+  the variable the code uses (`certificate.Events`), not a copy of its names:
+  where the code cannot be read, nothing holds a copy to it.
+- **Every event of a listener has a message pact (qits-5246).** For every durable
+  listener (the pacts' `ListenerNames` first, then the code's) and every name it
+  subscribes to, `Guard` wants a `Message` in any of `GuardOptions.Pacts` bound
+  to it (`Listener` the ConsumerID, `Event` the name), and fails for each name
+  without one, naming the listener, the event and `<file>:<line>`. A listener of
+  `*` fails too, since its message pacts cannot be listed. When none can be
+  written, exclude the listener or the one event, with a reason:
+
+  ```go
+  Excluded: map[string]string{
+  	"listener:audit":                  "it stores every event as it comes",  // every event of the listener
+  	"listener:builds/BuildSuccessful": "its provider records no events yet", // this one
+  },
+  ```
+
+  A blank reason is refused; a key whose listener the code does not declare, or
+  whose event the listener does not subscribe to, fails. These keys are not in
+  the excluded-calls report.
+
+  *`Guard` fails after a bump of this library.* Before qits-5246 such a
+  name was only logged. Per error, in this order:
+
+  1. The publishing service records the event (its golden masters' `events` or
+     `scenarios` name it): build its message with `EventPact`, `Listener` the
+     ConsumerID, `Handle` the real listener, `Merge` it with the other calls to
+     that service, and run the tests with `QITS_GOLDEN_UPDATE=true` to write the
+     pact. A provider the service had no pact with goes under `contracts.pacts`.
+     An `EventPact` that is there already and has no `Listener` only gains it.
+  2. It does not record it: add `PublishedEvents` or a scenario to its golden
+     masters and release it. Until then exclude the one event, the reason naming
+     the ticket that does it.
+  3. No service on the platform publishes it, or the listener takes every event:
+     exclude it, saying so.
+- **The listener listing (`ListenerPactsFile`).** Every run, passing or not,
+  writes the listeners, their names and those without a message pact to
+  `.qits-reports/listener-pacts.json`, a CI report, never committed or compared:
 
   ```json
   {"formatVersion": 1, "repository": "qits-foo-goservice",
@@ -1512,7 +1541,8 @@ there ("check pacts-go").
   Listeners sort by ConsumerID. `position` is where the code declares it (the
   first, repo-relative), `""` when it does not; `namesKnown` is false when
   neither the pacts nor the code tell the names; `missing` is empty for a
-  wildcard or an excluded listener, `excluded` its reason.
+  wildcard or an excluded listener, `excluded` its reason. An event excluded on
+  its own stays in `missing`.
 - **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
   every recorded interaction (state, request and its headers, status, response
   headers, answer file, publishes). Each is replayed with the provider's own

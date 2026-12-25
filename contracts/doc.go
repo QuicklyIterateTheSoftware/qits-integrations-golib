@@ -13,10 +13,13 @@
 //     GoldenRow and GoldenEvent name it in Exact (its values, in order),
 //     KeepsElements (each recorded element by its own shape) or AnyLength.
 //   - Guard: fails when an outbound call has no pact (the Java call-guard
-//     tests, the JS lint rule). With GuardOptions.Report set (conventionally
-//     ExcludedCallsFile, docs/excluded-calls.json) it also holds a committed
-//     report of the calls it lets through: each Excluded call site and library
-//     use and each used exempt Library, with its reason, the file:line of its
+//     tests, the JS lint rule), or an event a durable listener subscribes to
+//     has no message pact bound to the listener (GoldenEvent.Listener).
+//     GuardOptions.Excluded lets either pass, with a reason. With
+//     GuardOptions.Report set (conventionally ExcludedCallsFile,
+//     docs/excluded-calls.json) it also holds a committed report
+//     of the calls it lets through: each Excluded call site and library use and
+//     each used exempt Library, with its reason, the file:line of its
 //     call expressions and their count (net/http request-building calls in a
 //     call site, references to a library's entry points), an exclusion that
 //     matches nothing marked "stale". A copy goes to

@@ -177,6 +177,8 @@ func TestScanListenersReadsTheConsumerIDs(t *testing.T) {
 func childListenerGuard(t *testing.T) {
 	fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease, "internal/client/client.go": listenerCode})
 	calls := fakeEventsCalls
+	var messages ConsumerPact
+	var excluded map[string]string
 	switch os.Getenv("CHILD_CASE") {
 	case "one":
 		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}},
@@ -184,8 +186,15 @@ func childListenerGuard(t *testing.T) {
 	case "all":
 		calls = withListeners(CatchUpListener{ConsumerID: "facts", Names: []string{"SCMRelease"}},
 			CatchUpListener{ConsumerID: "audit", Names: []string{"*"}})
+		messages = ConsumerPact{Consumer: "qits-demo-service", Provider: "qits-events-service", Messages: []Message{
+			{Event: "SCMRelease", Scenario: "release", Listener: "facts"}}}
+		excluded = map[string]string{"listener:audit": "it stores every event as it comes"}
 	}
-	Guard(t, GuardOptions{Pacts: []ConsumerPact{EventsPact(t, eventsMasters, calls)}})
+	pacts := []ConsumerPact{EventsPact(t, eventsMasters, calls)}
+	if messages.Consumer != "" {
+		pacts = append(pacts, messages)
+	}
+	Guard(t, GuardOptions{Pacts: pacts, Excluded: excluded})
 }
 
 func TestGuardWantsTheCatchUpReadsOfEveryListener(t *testing.T) {

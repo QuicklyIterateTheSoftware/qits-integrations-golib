@@ -115,7 +115,7 @@ type ConsumerPact struct {
 	// ListenerNames are the event names each of those listeners subscribes
 	// to, by ConsumerID, as EventsCalls.Listeners passes them (EventsPact sets
 	// them): trimmed, sorted and distinct, or just "*". Guard holds them to the
-	// Names the code writes, where it can read them, and lists the names no
+	// Names the code writes, where it can read them, and fails on a name no
 	// Message is bound to (Message.Listener).
 	ListenerNames map[string][]string
 }

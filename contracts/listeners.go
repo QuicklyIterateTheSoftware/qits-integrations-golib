@@ -26,7 +26,8 @@ type ListenerSite struct {
 	// string literals and string constants of the package, or names a
 	// package-level variable of the package that is one. Anything else (a
 	// call, another package's variable, an append) leaves it false, which is
-	// no error: Guard then takes the names the test passes.
+	// no error in itself: Guard then takes the names the test passes, and fails
+	// when it passes none.
 	NamesKnown bool
 }
 

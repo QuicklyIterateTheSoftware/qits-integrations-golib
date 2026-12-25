@@ -2,7 +2,9 @@ package contracts
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -91,7 +93,26 @@ func busGuard(t *testing.T, calls EventsCalls, excluded map[string]string) {
 	Guard(t, GuardOptions{Pacts: []ConsumerPact{EventsPact(t, eventsMasters, calls), messages}, Excluded: excluded})
 }
 
-var busExcluded = map[string]string{"listener:computed": "its names are built at run time"}
+// busExcluded lets through what busGuard's messages leave open: whole
+// listeners, and single events of the others.
+var busExcluded = map[string]string{
+	"listener:bare":                      "its names are set by the operator",
+	"listener:computed":                  "its names are built at run time",
+	"listener:every":                     "it stores every event as it comes",
+	"listener:builds/BuildSuccessful":    "no provider records it yet",
+	"listener:certs/CertificateExpiring": "no provider records it yet",
+	"listener:renames/BuildSuccessful":   "no provider records it yet",
+	"listener:renames/RepositoryRenamed": "no provider records it yet",
+}
+
+// busExcept is busExcluded without the keys.
+func busExcept(keys ...string) map[string]string {
+	out := maps.Clone(busExcluded)
+	for _, k := range keys {
+		delete(out, k)
+	}
+	return out
+}
 
 const busListing = `{
   "formatVersion": 1,
@@ -104,7 +125,7 @@ const busListing = `{
       "namesKnown": true,
       "missing": [],
       "wildcard": false,
-      "excluded": ""
+      "excluded": "its names are set by the operator"
     },
     {
       "consumerId": "builds",
@@ -154,7 +175,7 @@ const busListing = `{
       "namesKnown": true,
       "missing": [],
       "wildcard": true,
-      "excluded": ""
+      "excluded": "it stores every event as it comes"
     },
     {
       "consumerId": "renames",
@@ -175,40 +196,136 @@ const busListing = `{
 }
 `
 
-// The listing never fails: the names without a message pact are logged and
-// written to the report, and the test passes.
-func TestGuardListsTheNamesNoMessagePactIsBoundTo(t *testing.T) {
-	if os.Getenv(childEnv) != "" {
-		busRepo(t)
-		busGuard(t, busListeners(nil), busExcluded)
-		return
-	}
-	// The child first: it starts where the parent is, and fakeRepo moves it.
-	out, err := runChild(t, "TestGuardListsTheNamesNoMessagePactIsBoundTo")
-	if err != nil {
-		t.Fatalf("the listing failed the test:\n%s", out)
-	}
-	for _, want := range []string{
-		"the listener builds subscribes to BuildSuccessful, and no message pact is bound to it (GoldenEvent.Listener); exclude listener:builds with a reason if none can be",
-		"the listener certs subscribes to CertificateExpiring, and no message pact",
-		"the listener renames subscribes to BuildSuccessful, and no message pact",
-		"the listener renames subscribes to RepositoryRenamed, and no message pact",
-		`the listener every takes every event ("*"): its message pacts cannot be listed`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("the guard did not log %q:\n%s", want, out)
-		}
-	}
-	for _, not := range []string{"listener builds subscribes to BuildFailed", "listener computed", "listener bare", "certs subscribes to CertificateIssued"} {
-		if strings.Contains(out, not) {
-			t.Errorf("the guard logged %q:\n%s", not, out)
-		}
-	}
+// An exclusion with a reason lets a listener, or one event of it, pass. The
+// listing still names an event excluded on its own as missing.
+func TestAnExclusionLetsAListenerWithoutAMessagePactPass(t *testing.T) {
 	root := busRepo(t)
 	busGuard(t, busListeners(nil), busExcluded)
 	if got := readFile(t, root, ListenerPactsFile); got != busListing {
 		t.Errorf("the listing:\n%s", diffLines(busListing, got))
 	}
+}
+
+// guardErrors are the errors a child's Guard reported, without their
+// "file:line: contracts: ".
+func guardErrors(out string) []string {
+	var errs []string
+	for _, line := range strings.Split(out, "\n") {
+		if _, e, ok := strings.Cut(line, ": contracts: "); ok {
+			errs = append(errs, e)
+		}
+	}
+	return errs
+}
+
+// messageErrors are the cases of TestGuardFailsOnAListenerEventWithoutAMessagePact:
+// what the test passes, and every error Guard answers, whole.
+var messageErrors = map[string]struct {
+	calls    func(map[string][]string)
+	excluded map[string]string
+	want     []string
+}{
+	"an event no message is bound to": {
+		excluded: busExcept("listener:builds/BuildSuccessful"),
+		want: []string{`internal/bus/bus.go:14 declares the durable listener builds, which subscribes to BuildSuccessful, and no message pact is bound to it; ` +
+			`build one with GoldenMasters.EventPact from the golden masters of the service that publishes it (GoldenEvent{Event: "BuildSuccessful", Listener: "builds", ...}) and pass it in GuardOptions.Pacts, ` +
+			`or exclude the event: GuardOptions.Excluded["listener:builds/BuildSuccessful"] = "<reason>" ("listener:builds" excludes every event of the listener)`},
+	},
+	"each event of a listener on its own": {
+		excluded: busExcept("listener:renames/BuildSuccessful", "listener:renames/RepositoryRenamed"),
+		want: []string{
+			`internal/bus/bus.go:15 declares the durable listener renames, which subscribes to BuildSuccessful, and no message pact is bound to it; ` +
+				`build one with GoldenMasters.EventPact from the golden masters of the service that publishes it (GoldenEvent{Event: "BuildSuccessful", Listener: "renames", ...}) and pass it in GuardOptions.Pacts, ` +
+				`or exclude the event: GuardOptions.Excluded["listener:renames/BuildSuccessful"] = "<reason>" ("listener:renames" excludes every event of the listener)`,
+			`internal/bus/bus.go:15 declares the durable listener renames, which subscribes to RepositoryRenamed, and no message pact is bound to it; ` +
+				`build one with GoldenMasters.EventPact from the golden masters of the service that publishes it (GoldenEvent{Event: "RepositoryRenamed", Listener: "renames", ...}) and pass it in GuardOptions.Pacts, ` +
+				`or exclude the event: GuardOptions.Excluded["listener:renames/RepositoryRenamed"] = "<reason>" ("listener:renames" excludes every event of the listener)`,
+		},
+	},
+	"names only the test tells": {
+		excluded: busExcept("listener:computed"),
+		want: []string{`internal/bus/bus.go:17 declares the durable listener computed, which subscribes to X, and no message pact is bound to it; ` +
+			`build one with GoldenMasters.EventPact from the golden masters of the service that publishes it (GoldenEvent{Event: "X", Listener: "computed", ...}) and pass it in GuardOptions.Pacts, ` +
+			`or exclude the event: GuardOptions.Excluded["listener:computed/X"] = "<reason>" ("listener:computed" excludes every event of the listener)`},
+	},
+	"names nobody tells": {
+		calls:    func(names map[string][]string) { names["computed"] = nil },
+		excluded: busExcept("listener:computed"),
+		want: []string{`internal/bus/bus.go:17 declares the durable listener computed, and neither the code nor the test tells which events it subscribes to, so the guard cannot hold them to message pacts; ` +
+			`write its Names as a []string{...} of strings and constants of its package, or pass them in EventsCalls.Listeners (CatchUpListener.Names), or exclude the listener: GuardOptions.Excluded["listener:computed"] = "<reason>"`},
+	},
+	"every event": {
+		excluded: busExcept("listener:every"),
+		want: []string{`internal/bus/bus.go:18 declares the durable listener every, which takes every event ("*"), so its message pacts cannot be listed; ` +
+			`subscribe to the events it reads by name, or exclude the listener: GuardOptions.Excluded["listener:every"] = "<reason>"`},
+	},
+	"an exclusion of an event the listener does not subscribe to": {
+		excluded: with(busExcluded, "listener:builds/BuildCancelled", "gone"),
+		want:     []string{`GuardOptions.Excluded names listener:builds/BuildCancelled, and the durable listener builds (internal/bus/bus.go:14) does not subscribe to BuildCancelled, only to [BuildFailed BuildSuccessful]`},
+	},
+	"an exclusion of an event of no listener": {
+		excluded: with(busExcluded, "listener:ghost/BuildFailed", "gone"),
+		want:     []string{`GuardOptions.Excluded names listener:ghost/BuildFailed, and the code declares no durable listener ghost`},
+	},
+	"an exclusion of an event without a reason": {
+		excluded: with(busExcluded, "listener:builds/BuildSuccessful", " "),
+		want:     []string{`the exclusion of listener:builds/BuildSuccessful has no reason`},
+	},
+}
+
+func with(excluded map[string]string, key, reason string) map[string]string {
+	out := maps.Clone(excluded)
+	out[key] = reason
+	return out
+}
+
+func TestGuardFailsOnAListenerEventWithoutAMessagePact(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		c := messageErrors[os.Getenv("CHILD_CASE")]
+		root := busRepo(t)
+		busGuard(t, busListeners(c.calls), c.excluded)
+		if err := os.WriteFile(os.Getenv("CHILD_LISTING"), []byte(readFile(t, root, ListenerPactsFile)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for _, name := range sortedKeys(messageErrors) {
+		t.Run(name, func(t *testing.T) {
+			listing := filepath.Join(t.TempDir(), "listing.json")
+			out, err := runChild(t, "TestGuardFailsOnAListenerEventWithoutAMessagePact", "CHILD_CASE="+name, "CHILD_LISTING="+listing)
+			if err == nil {
+				t.Errorf("the guard passed:\n%s", out)
+			}
+			if got, want := strings.Join(guardErrors(out), "\n"), strings.Join(messageErrors[name].want, "\n"); got != want {
+				t.Errorf("the guard said:\n%s\nwant:\n%s\n\n%s", got, want, out)
+			}
+			// A failing run leaves the listing too.
+			if raw, err := os.ReadFile(listing); err != nil || !strings.Contains(string(raw), `"consumerId": "renames"`) {
+				t.Errorf("the listing is %s, %v", raw, err)
+			}
+		})
+	}
+}
+
+// A ConsumerID may hold a slash: a declared listener's whole name comes before
+// "<ConsumerID>/<Event>".
+func TestAnExclusionOfAListenerWithASlashInItsName(t *testing.T) {
+	fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease, "internal/bus/bus.go": `package bus
+
+import es "example.test/qits-eventstream-golib"
+
+func Listeners() []es.Listener {
+	return []es.Listener{
+		{ConsumerID: "demo/all", Names: []string{"A", "B"}},
+		{ConsumerID: "demo/one", Names: []string{"A"}},
+	}
+}
+`})
+	Guard(t, GuardOptions{
+		Pacts: []ConsumerPact{EventsPact(t, eventsMasters, withListeners(
+			CatchUpListener{ConsumerID: "demo/all", Names: []string{"A", "B"}}, CatchUpListener{ConsumerID: "demo/one", Names: []string{"A"}}))},
+		Excluded: map[string]string{"listener:demo/all": "why", "listener:demo/one/A": "why"},
+	})
 }
 
 // A repository with no listener gets an empty listing, and an exclusion of a
