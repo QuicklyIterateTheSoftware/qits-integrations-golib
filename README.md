@@ -1314,6 +1314,94 @@ there ("check pacts-go").
     consumer reads that is renamed or gone fails. Without `Options.Golden` such a
     pact fails and says so. A handler of the provider's own in
     `Request.MessageHandlers`, by the interaction's description, comes first.
+- **Events no request publishes (`GoldenOptions.Scenarios`, qits-5156).** Opt-in.
+  A release step, a certificate's issuance or a deployer's loop publishes off
+  any request, so the recording of a request cannot hold it. A provider declares
+  a scenario per such recording:
+
+  ```go
+  Scenarios: []contracts.EventScenario{{Name: "renewal", Run: func(ctx context.Context) error {
+  	return issuer.Renew(ctx, "edge") // the service's own code, as high up as a test drives it
+  }}},
+  ```
+
+  `Run` drives the service's own publishing code, never a payload built by hand.
+  Scenarios need `PublishedEvents`; a name is spelled as an event's (letters,
+  digits, `_`, `.`, `-`) and unique. After the states, `CheckGoldenMasters` runs
+  each one in a subtest `scenario/<name>`: it drains `PublishedEvents`, runs it,
+  drains again, and records what it published as a request's events are
+  recorded (sorted by name, frozen by a freezer of its own, compared, or
+  rewritten under `QITS_GOLDEN_UPDATE=true`), in
+  `events/<scenario>.<Event>.json` (`.2.json` for the second of one name). A
+  `Run` error fails. The index gains a last member, written only when there are
+  scenarios, so an index without them stays byte for byte:
+
+  ```json
+  "scenarios": [{"name": "renewal",
+                 "events": [{"name": "CertificateIssued", "file": "events/renewal.CertificateIssued.json",
+                             "frozen": {"ids": ["$.certificateId"], "instants": ["$.notAfter"], "strings": []}}]}]
+  ```
+
+  Scenarios are sorted by name. One the options declare and the index does not
+  record, or the other way round, makes the index stale; the update rewrites it
+  and removes the files of a scenario no longer declared. With `FS` (released
+  recordings, read-only) a declared scenario is compared with the recording and
+  one the index does not record fails; one only the index records is logged and
+  not run. A consumer names the scenario instead of the state and operation:
+
+  ```go
+  gm.EventPact(t, "qits-foo-goservice", contracts.GoldenEvent{
+  	Event: "CertificateIssued", Scenario: "renewal", Listener: "cert-holder",
+  	Consumes: []string{"certificateId", "notAfter"}, Handle: handle})
+  ```
+
+  Exactly one of `Scenario` or `State` with `OperationID` is set. The
+  interaction is described `<Event> published by <scenario>`, its provider state
+  is `scenario <name>` (`contracts.ScenarioState`), with no params, and its
+  `qits-event` reference holds `scenario` instead of `operationId`. `Verify`
+  runs the scenario from `Options.Golden.Scenarios` (no `Setup` or `State` is
+  called; the state's handler is a no-op) and holds the payload it published to
+  the pact; a scenario no longer declared, or one that did not publish the event,
+  fails and says so. With `Options.Operations` set, a scenario's interaction is
+  still verified: it is no route.
+- **A message bound to its listener (`GoldenEvent.Listener`).** Opt-in: the
+  ConsumerID of the durable listener `Handle` gives the payload to. The
+  description gains ` to <listener>` last, after the occurrence:
+  `PeerLinked published by link (2) to peer-links`, and the `qits-event`
+  reference gains `listener`. Without it the interaction is as before, byte for
+  byte.
+- **Listener names (`ConsumerPact.ListenerNames`).** `EventsPact` keeps each
+  listener's names from `EventsCalls.Listeners` (trimmed, sorted, distinct, or
+  just `*`), by ConsumerID; `Merge` joins them. `Guard` reads the `Names` of each
+  `eventstream.Listener` literal when it can (`ListenerSite.Names`,
+  `NamesKnown`): a `[]string{...}` of string literals and string constants of the
+  package, or a package-level variable of the package that is one. A call,
+  another package's variable (`certificate.Events`), an `append` or a literal
+  without `Names` is not read, which is no error. Where both are known and
+  differ, as sets, `Guard` fails naming the listener, where it is, the code's
+  names and the test's; otherwise it takes the test's.
+- **The listener listing (`ListenerPactsFile`).** For every durable listener
+  (the pacts' `ListenerNames` first, then the code's) and every name it
+  subscribes to, `Guard` looks for a `Message` in any of `GuardOptions.Pacts`
+  bound to it (`Listener` the ConsumerID, `Event` the name), and logs one line
+  per name without one; a listener of `*` is logged as one whose pacts cannot be
+  listed. It never fails a test. `GuardOptions.Excluded` takes a listener off
+  with `"listener:<ConsumerID>": "<reason>"`: a blank reason is refused, a
+  listener the code does not declare fails, and the key is not in the
+  excluded-calls report. Every run writes `.qits-reports/listener-pacts.json`,
+  a CI report, never committed or compared:
+
+  ```json
+  {"formatVersion": 1, "repository": "qits-foo-goservice",
+   "listeners": [{"consumerId": "builds", "position": "internal/bus/bus.go:14",
+                  "names": ["BuildFailed", "BuildSuccessful"], "namesKnown": true,
+                  "missing": ["BuildSuccessful"], "wildcard": false, "excluded": ""}]}
+  ```
+
+  Listeners sort by ConsumerID. `position` is where the code declares it (the
+  first, repo-relative), `""` when it does not; `namesKnown` is false when
+  neither the pacts nor the code tell the names; `missing` is empty for a
+  wildcard or an excluded listener, `excluded` its reason.
 - **Golden masters (`CheckGoldenMasters`).** `golden-masters/index.json` declares
   every recorded interaction (state, request and its headers, status, response
   headers, answer file, publishes). Each is replayed with the provider's own
