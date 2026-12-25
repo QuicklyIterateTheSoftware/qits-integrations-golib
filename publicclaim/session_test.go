@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -289,5 +290,57 @@ func TestAGoawayIsReportedOnceAndTheSessionServesOn(t *testing.T) {
 	}
 	if goaways.Load() != 1 {
 		t.Fatalf("goaway reported %d times", goaways.Load())
+	}
+}
+
+// A goaway that comes before the answer is kept and reported once the claim
+// is granted, and a second one is not reported again.
+func TestAGoawayBeforeTheGrantIsReportedOnce(t *testing.T) {
+	p := newPKI(t)
+	reported := make(chan struct{}, 2)
+	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
+		_, _ = io.WriteString(ctl, `{"op":"goaway"}`+"\n")
+		_, _ = io.WriteString(ctl, `{"op":"claimed","prefixes":["/svc/api/public"],"task":"t1"}`+"\n")
+		// The early goaway itself is reported, before the task sends another.
+		select {
+		case <-reported:
+		case <-time.After(5 * time.Second):
+			t.Error("the goaway before the grant was not reported")
+		}
+		_, _ = io.WriteString(ctl, `{"op":"goaway"}`+"\n")
+		// A session closed at once may drop lines: end the control stream
+		// and let the claimer close the session.
+		_ = ctl.Close()
+		<-ys.CloseChan()
+	})
+	c := scriptedClaimer(t, p, port, nil, io.Discard)
+	var goaways atomic.Int32
+	claimed, err := c.session(context.Background(), c.log, func() {
+		if goaways.Add(1) == 1 {
+			reported <- struct{}{}
+		}
+	})
+	if !claimed || err == nil || !strings.Contains(err.Error(), "the session ended") {
+		t.Fatalf("claimed %v err %v", claimed, err)
+	}
+	if goaways.Load() != 1 {
+		t.Fatalf("goaway reported %d times", goaways.Load())
+	}
+}
+
+// A goaway before a refusal is not reported: the refusal is what the session
+// returns.
+func TestAGoawayBeforeARefusalIsNotReported(t *testing.T) {
+	p := newPKI(t)
+	port := scriptedTask(t, p, true, func(ys *yamux.Session, ctl net.Conn, _ *bufio.Scanner) {
+		_, _ = io.WriteString(ctl, `{"op":"goaway"}`+"\n")
+		_, _ = io.WriteString(ctl, `{"op":"refused","reason":"draining"}`+"\n")
+		<-ys.CloseChan() // the claimer closes on the refusal
+	})
+	c := scriptedClaimer(t, p, port, nil, io.Discard)
+	claimed, err := c.session(context.Background(), c.log, noGoaway(t))
+	var refused *RefusedError
+	if claimed || !errors.As(err, &refused) || refused.Reason != "draining" {
+		t.Fatalf("claimed %v err %v", claimed, err)
 	}
 }

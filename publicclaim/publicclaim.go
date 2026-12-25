@@ -398,7 +398,8 @@ func (c *control) send(m Message) error {
 
 // session runs one session until it ends or ctx ends (then it releases and
 // drains). claimed reports whether the claim was granted. goaway is called
-// once when the task says it is stopping; the session serves on.
+// once when the task says it is stopping; the session serves on. A goaway
+// before the answer is reported once the claim is granted.
 func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) (claimed bool, err error) {
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
@@ -490,6 +491,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 
 	timeout := time.NewTimer(answerTimeout)
 	defer timeout.Stop()
+	// A goaway before the answer is kept until the claim is granted: reported
+	// now, run() would move on and never log why the claim was then refused.
+	early := false
 	for !claimed {
 		select {
 		case <-ctx.Done():
@@ -505,6 +509,8 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 				return false, errors.New("publicclaim: the session ended before an answer to the claim")
 			}
 			switch m.Op {
+			case "goaway":
+				early = true
 			case "claimed":
 				claimed = true
 				log.Info("claimed public prefixes", c.to.key+"Task", cut(m.Task))
@@ -515,7 +521,10 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		}
 	}
 
-	movedOn := false
+	movedOn := early
+	if early {
+		goaway()
+	}
 	revoked := &revokedLog{from: c.to.name}
 	for {
 		select {
