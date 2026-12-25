@@ -329,6 +329,7 @@ func TestABurstThroughACorrectHostNeverEndsTheSession(t *testing.T) {
 		if ok.Load() < 2 {
 			t.Fatalf("only %d served", ok.Load())
 		}
+		h.slotsBack(t)
 		if s := status(h.send(t, rawGet("/svc/api/public/x"))); s != 200 {
 			t.Fatalf("after the burst: %d", s)
 		}

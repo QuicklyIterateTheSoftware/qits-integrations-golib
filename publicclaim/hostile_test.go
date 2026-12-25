@@ -31,6 +31,7 @@ type hostileHost struct {
 	mu     sync.Mutex
 	seen   []*http.Request
 	logged *lockedBuffer
+	gate   *gate // the client's stream slots
 }
 
 // startHostile runs a claimer against a task that grants the claim and hands
@@ -70,6 +71,7 @@ func startHostile(t *testing.T, handler http.Handler, tune func(*Options)) *host
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.gate = c.gate
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -126,6 +128,14 @@ func (h *hostileHost) reset(t *testing.T, raw string) bool {
 	_, _ = io.WriteString(st, raw)
 	_, err = http.ReadResponse(bufio.NewReader(st), nil)
 	return errors.Is(err, yamux.ErrConnectionReset)
+}
+
+// slotsBack waits until every slot is free. A slot comes back only after the
+// handler returned and the stream ended, which can be after the client has
+// read the answer.
+func (h *hostileHost) slotsBack(t *testing.T) {
+	t.Helper()
+	eventually(t, "every slot back", func() bool { return len(h.gate.slots) == 0 })
 }
 
 // control writes a line on the control stream.
@@ -627,7 +637,7 @@ func TestABurstOverTheCapDelaysNobody(t *testing.T) {
 		t.Fatalf("the held request: %v %v", res, err)
 	}
 	_ = st.Close()
-	time.Sleep(50 * time.Millisecond)
+	h.slotsBack(t)
 	begin := time.Now()
 	if s := status(h.send(t, rawGet("/svc/api/public/x"))); s != 200 {
 		t.Fatalf("after the burst: %d", s)
