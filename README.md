@@ -1233,7 +1233,7 @@ there ("check pacts-go").
   provider's golden-masters Go module (the dependency bumps move it) and reads
   it with `ReadGoldenMasters(<module>.FS, "<provider repository>")`. A
   `GoldenRow` names the trigger, the state, the operationId, the body paths the
-  consumer reads (`Consumes`, `keys[].kid`), the leaves bound by value
+  consumer reads (`Consumes`, `keys[].kid`), the leaves and lists bound by value
   (`Exact`), extra request headers (`{param}` is a provider-state expression)
   and the response headers it reads. The request, its params, the status and
   the matchers come from the recording: `frozen.ids` a UUID regex,
@@ -1242,7 +1242,41 @@ there ("check pacts-go").
   `AnyLength` (`pins[].shas`; same spelling as `Consumes`, `*` any one object
   key): matched by type with no length (min 0, no max), its template merged
   from every element recorded at that path, and refused when none is, as the
-  Java kit's `anyLength`. A library whose request is
+  Java kit's `anyLength`. Every element of a bound array is a copy of one
+  template, so the consumer sees the first recorded one repeated, and the pact
+  says nothing about which values the array holds. Two options do (qits-5252),
+  here with `mentions` recorded as `["developer", "desk"]` and `names` as two
+  sources:
+
+  ```go
+  Consumes:      []string{"mentions", "names[].application", "names[].path"},
+  Exact:         []string{"mentions", "names[].application"},
+  KeepsElements: []string{"names"},
+  ```
+
+  | A list named in | The consumer gets | The provider must answer |
+  | --- | --- | --- |
+  | none | the recorded number of copies of one template | that number of elements, each like the template by type |
+  | `AnyLength` | one element, the template | any number, none included, each like the template by type |
+  | `KeepsElements` | the recorded elements | that number of elements, each like the recorded one at its place, by type |
+  | `Exact` | the recorded elements | exactly these values, in this order |
+
+  - `Exact` takes a list of strings, numbers, booleans and nulls, mixed or not;
+    an empty one is bound as empty. Name the list (`mentions`, not
+    `mentions[]`). Use it when the consumer acts on a value in the list. A list
+    of objects or lists is refused, as is one with frozen elements.
+  - `KeepsElements` binds each element by its own shape, so the elements may
+    differ in their keys or hold a null, which a template cannot. Elements of one
+    shape may come in any order, since only types are compared. `Exact` may name
+    a field of a kept list (`names[].application`): each element's own value is
+    then bound at its place, and the order counts. A list inside another one is
+    kept only when that one is kept too, since pact binds no length and no value
+    below an array matched by type.
+  - Refused: one list in two of the options; the `listFilteredTo` list, of which
+    the provider may answer more; in `KeepsElements`, a path that names no
+    recorded list or one with no element recorded.
+
+  A library whose request is
   its own sets `Body`. A missing recording fails, naming the state it needs.
   `IdpPact` and `EventsPact` are the
   kits of the calls `auth` and qits-eventstream-golib make for a service; their
@@ -1345,7 +1379,8 @@ there ("check pacts-go").
     `Published`. An index that records payloads fails without `PublishedEvents`.
   - *The consumer builds its pact.* `GoldenMasters.EventPact` takes `GoldenEvent`s:
     the event, the state and operation that publish it, the payload paths the
-    listener reads (`Consumes`, `Exact`, `AnyLength` as in `GoldenRow`) and
+    listener reads (`Consumes`, `Exact`, `AnyLength`, `KeepsElements` as in
+    `GoldenRow`) and
     `Handle`, which gives the payload to the real listener. The payload holds the
     consumed fields and nothing else. The interaction goes into
     `pacts/<consumer>_<provider>.json`, beside the consumer's calls to that

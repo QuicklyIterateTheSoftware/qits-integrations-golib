@@ -58,12 +58,11 @@ func TestAMissingRecordingNamesTheStateItNeeds(t *testing.T) {
 func TestARowReadsOnlyWhatTheRecordingHolds(t *testing.T) {
 	g := MustReadGoldenMasters(t, idpMasters, "qits-idp-service")
 	for name, r := range map[string]GoldenRow{
-		"a path not recorded":    {Consumes: []string{"no_such_field"}},
-		"exact, not consumed":    {Consumes: []string{"jwks_uri"}, Exact: []string{"issuer"}},
-		"exact, the whole body":  {Consumes: []string{"$"}, Exact: []string{"$"}},
-		"exact across an array":  {Consumes: []string{"grant_types_supported"}, Exact: []string{"grant_types_supported[]"}},
-		"a header not recorded":  {ReadsHeaders: []string{"ETag"}},
-		"exact names a non-leaf": {Consumes: []string{"$"}, Exact: []string{"claims_supported"}},
+		"a path not recorded":   {Consumes: []string{"no_such_field"}},
+		"exact, not consumed":   {Consumes: []string{"jwks_uri"}, Exact: []string{"issuer"}},
+		"exact, the whole body": {Consumes: []string{"$"}, Exact: []string{"$"}},
+		"exact across an array": {Consumes: []string{"grant_types_supported"}, Exact: []string{"grant_types_supported[]"}},
+		"a header not recorded": {ReadsHeaders: []string{"ETag"}},
 	} {
 		r.State, r.OperationID = "a published signing key", "getOpenIdConfiguration"
 		if _, err := g.row(r); err == nil {
@@ -84,7 +83,7 @@ func TestTheAnswerIsMatchedAsTheIndexFreezesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := responseBody(op, recorded, []string{"event.id", "event.occurredAt", "event.name"}, []string{"event.name"}, nil)
+	body, err := responseBody(op, recorded, []string{"event.id", "event.occurredAt", "event.name"}, []string{"event.name"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +114,7 @@ func TestAnArrayIsItsRecordedLengthUnlessFilteredToTheState(t *testing.T) {
 	g := MustReadGoldenMasters(t, idpMasters, "qits-idp-service")
 	op, _ := g.Operation("a published signing key", "getOpenIdConfiguration")
 	recorded, _ := g.Answer(op.State, op.OperationID)
-	body, err := responseBody(op, recorded, []string{"grant_types_supported"}, nil, nil)
+	body, err := responseBody(op, recorded, []string{"grant_types_supported"}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +124,7 @@ func TestAnArrayIsItsRecordedLengthUnlessFilteredToTheState(t *testing.T) {
 	}
 	op, _ = g.Operation("a published signing key", "getJwks")
 	recorded, _ = g.Answer(op.State, op.OperationID)
-	body, err = responseBody(op, recorded, []string{"keys[].kid"}, nil, nil)
+	body, err = responseBody(op, recorded, []string{"keys[].kid"}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +145,7 @@ func TestTheArrayElementsMustAgree(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := Operation{State: "s", OperationID: "o", ids: map[string]bool{}, instants: map[string]bool{}, keys: map[string]bool{}}
-		if _, err := responseBody(op, v, []string{"l"}, nil, nil); err == nil || !strings.Contains(err.Error(), "cannot express") {
+		if _, err := responseBody(op, v, []string{"l"}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "cannot express") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

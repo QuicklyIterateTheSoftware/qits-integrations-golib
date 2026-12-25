@@ -297,9 +297,12 @@ type GoldenEvent struct {
 	// Consumes are the payload paths the consumer reads, and so the only ones
 	// the pact binds; spelled as GoldenRow.Consumes. At least one.
 	Consumes []string
-	// Exact and AnyLength are as in GoldenRow.
-	Exact     []string
-	AnyLength []string
+	// Exact, AnyLength and KeepsElements are as in GoldenRow: Exact binds a list
+	// of strings by value (mentions, for a listener that acts on "desk"),
+	// KeepsElements hands the listener each recorded element.
+	Exact         []string
+	AnyLength     []string
+	KeepsElements []string
 	// Handle gives the payload to the consumer's real listener and returns its
 	// error. The payload holds what Consumes names and nothing else, so a
 	// listener that reads more fails here.
@@ -388,7 +391,7 @@ func (g *GoldenMasters) message(e GoldenEvent) (Message, error) {
 		return Message{}, fmt.Errorf("contracts: the pact of %s needs Consumes and Handle", e.Event)
 	}
 	for _, p := range e.Exact {
-		if err := exactIsConsumed(p, e.Consumes); err != nil {
+		if err := exactIsConsumed(p, e.Consumes, e.KeepsElements); err != nil {
 			return Message{}, err
 		}
 	}
@@ -410,7 +413,8 @@ func (g *GoldenMasters) message(e GoldenEvent) (Message, error) {
 	}
 	// The payload's own frozen paths, not the answer's.
 	op.ids, op.instants, op.keys, op.listFilteredTo = frozenSet(recorded.Frozen.IDs), frozenSet(recorded.Frozen.Instants), frozenSet(recorded.Frozen.Keys), ""
-	content, err := responseBody(op, payload, e.Consumes, e.Exact, e.AnyLength)
+	op.strings = frozenSet(recorded.Frozen.Strings)
+	content, err := responseBody(op, payload, e.Consumes, e.Exact, e.AnyLength, e.KeepsElements)
 	if err != nil {
 		return Message{}, fmt.Errorf("contracts: the payload of %s: %w", e.Event, err)
 	}

@@ -130,8 +130,10 @@ type Operation struct {
 	ResponseHeaders map[string]string
 	ids, instants   map[string]bool
 	keys            map[string]bool
-	listFilteredTo  string
-	events          []goldenEvent
+	// strings are the paths whose text is frozen in part.
+	strings        map[string]bool
+	listFilteredTo string
+	events         []goldenEvent
 }
 
 var paramPattern = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
@@ -256,6 +258,7 @@ func toOperation(s *gmState, op gmOperation) (Operation, error) {
 		o.BinaryBody = b
 	}
 	strs := map[string]bool{}
+	o.strings = strs
 	for _, p := range op.Frozen.Strings {
 		strs[p] = true
 	}
@@ -314,8 +317,13 @@ type GoldenRow struct {
 	// the whole body, {param} in a key the state's example. Empty: the
 	// consumer reads the status only, and the answer has no body.
 	Consumes []string
-	// Exact are leaves whose recorded value the pact binds exactly; each at
-	// or beneath a consumed path, crossing no array.
+	// Exact are the leaves, and the lists of leaves, whose recorded value the
+	// pact binds exactly; each at or beneath a consumed path, crossing no array
+	// but those KeepsElements names (names[].application then binds each
+	// element's own value). A list (mentions, never mentions[]) is bound to the
+	// recorded elements in their order, no more and no fewer: strings, numbers,
+	// booleans and nulls, of one kind or mixed; an empty one stays empty. A list
+	// holding an object or another list is refused: name it in KeepsElements.
 	Exact []string
 	// AnyLength are arrays whose length the pact must not pin (pins[].shas:
 	// a provider that answers one or two versions per element). Same path
@@ -325,6 +333,20 @@ type GoldenRow struct {
 	// with no element recorded there the row fails. The Java kit's
 	// GoldenInteraction#anyLength.
 	AnyLength []string
+	// KeepsElements are lists whose recorded elements the consumer gets as they
+	// are, instead of copies of one template (names, where two recorded sources
+	// must not arrive as two equal ones). Same path spelling as AnyLength. Each
+	// element is bound by its own shape, so they may differ in their keys, hold
+	// a null, or be of different kinds. The provider then has to answer as many
+	// elements as recorded, each matching the recorded one at its place in the
+	// consumed fields: by type, a frozen id or instant by its form, a null as
+	// null, and by value only what Exact names. So elements of one shape may
+	// come in any order. A list inside another one can be kept only when that
+	// one is kept too. Refused: a list AnyLength or Exact names as well, the
+	// list the recording filtered to its state (listFilteredTo: the provider may
+	// answer more), a path that names no recorded list, and one with no element
+	// recorded.
+	KeepsElements []string
 	// RequestHeaders are headers the consumer sends that the recording does
 	// not hold (Authorization); {param} in a value is a provider-state expression.
 	RequestHeaders map[string]string
@@ -365,9 +387,12 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 		return Row{}, err
 	}
 	for _, p := range r.Exact {
-		if err := exactIsConsumed(p, r.Consumes); err != nil {
+		if err := exactIsConsumed(p, r.Consumes, r.KeepsElements); err != nil {
 			return Row{}, err
 		}
+	}
+	if len(r.Consumes) == 0 && len(r.KeepsElements) > 0 {
+		return Row{}, fmt.Errorf("contracts: golden master %s/%s: KeepsElements names '%s', but the row consumes nothing", op.State, op.OperationID, r.KeepsElements[0])
 	}
 	var answer any
 	if len(r.Consumes) > 0 {
@@ -375,7 +400,7 @@ func (g *GoldenMasters) row(r GoldenRow) (Row, error) {
 		if err != nil {
 			return Row{}, err
 		}
-		answer, err = responseBody(op, recorded, r.Consumes, r.Exact, r.AnyLength)
+		answer, err = responseBody(op, recorded, r.Consumes, r.Exact, r.AnyLength, r.KeepsElements)
 		if err != nil {
 			return Row{}, err
 		}
@@ -619,7 +644,9 @@ func internal(walk []string) string {
 	return b.String()
 }
 
-func exactIsConsumed(p string, consumes []string) error {
+// exactIsConsumed holds the Exact path p to the consumed paths and to the lists
+// KeepsElements names, the only ones it may cross.
+func exactIsConsumed(p string, consumes, keepsElements []string) error {
 	walk, err := steps(p)
 	if err != nil {
 		return err
@@ -627,9 +654,19 @@ func exactIsConsumed(p string, consumes []string) error {
 	if len(walk) == 0 {
 		return fmt.Errorf("contracts: exact '%s' names the whole body; exact binds one value", p)
 	}
-	for _, s := range walk {
-		if s == "[]" || s == "*" {
-			return fmt.Errorf("contracts: exact '%s' crosses an array or a keyed object, where one recorded value cannot stand for every element", p)
+	if walk[len(walk)-1] == "[]" {
+		return fmt.Errorf("contracts: exact '%s' crosses an array, naming each of its elements; name the list itself, which binds all of them", p)
+	}
+	kept, err := pathPatterns(keepsElements)
+	if err != nil {
+		return err
+	}
+	for i, s := range walk {
+		if s == "[]" && !anyMatches(kept, internal(walk[:i])) {
+			return fmt.Errorf("contracts: exact '%s' crosses the array %s, where one recorded value cannot stand for every element; name that list in KeepsElements to bind each element's own", p, internal(walk[:i]))
+		}
+		if s == "*" {
+			return fmt.Errorf("contracts: exact '%s' crosses a keyed object, where one recorded value cannot stand for every element", p)
 		}
 	}
 	for _, c := range consumes {
@@ -752,9 +789,13 @@ func project(v any, node *pick) any {
 // minimum length ("contains", never "equals"), an array named in AnyLength no
 // length (min 0), every other non-empty array its recorded length, its template
 // the merge of every recorded element. Exact
-// leaves are the recorded value with no rule. What the Java kit expresses and
-// this does not yet (a leaf null in some elements, a keyed object, an array
-// whose elements disagree) fails naming the path.
+// leaves and lists are the recorded value with no rule. An array named in
+// KeepsElements has no rule either, which binds its length, and its elements
+// carry theirs by index ($.names[0].path). Neither may be inside an array that
+// has a rule: pact compares everything below one by type and binds no length
+// there. What the Java kit expresses and this does not yet (a leaf null in some
+// elements, a keyed object, an array whose elements disagree) fails naming the
+// path.
 
 const (
 	isoInstant = `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$`
@@ -769,9 +810,33 @@ type answerContext struct {
 	// (nil: no element recorded at any path it names).
 	anyLength []*regexp.Regexp
 	templates map[*regexp.Regexp]any
+	// keeps are the KeepsElements patterns.
+	keeps []*regexp.Regexp
 }
 
-// anyLengthPattern is an AnyLength path as a pattern over internal paths
+// pathPatterns are the paths as patterns over internal paths.
+func pathPatterns(paths []string) ([]*regexp.Regexp, error) {
+	var out []*regexp.Regexp
+	for _, p := range paths {
+		re, err := anyLengthPattern(p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+func anyMatches(patterns []*regexp.Regexp, p string) bool {
+	for _, re := range patterns {
+		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyLengthPattern is an AnyLength or KeepsElements path as a pattern over internal paths
 // ($.pins[*].shas): [] any element, * any one object key.
 func anyLengthPattern(p string) (*regexp.Regexp, error) {
 	walk, err := steps(p)
@@ -827,26 +892,98 @@ func (c *answerContext) anyLengthTemplate(p string) (template any, ok bool, err 
 }
 
 func (c *answerContext) isAnyLength(p string) bool {
-	for _, re := range c.anyLength {
-		if re.MatchString(p) {
-			return true
-		}
-	}
-	return false
+	return anyMatches(c.anyLength, p)
 }
 
-func responseBody(op Operation, recorded any, consumes, exact, anyLength []string) (any, error) {
+// refuse is an error about the recording's operation.
+func (c *answerContext) refuse(format string, args ...any) error {
+	return fmt.Errorf("contracts: golden master %s/%s: "+format, append([]any{c.op.State, c.op.OperationID}, args...)...)
+}
+
+// checkLists refuses what KeepsElements (paths) and Exact ask of a list in
+// body that contradicts another option or the recording.
+func (c *answerContext) checkLists(body any, paths []string) error {
+	lists, elements := make([]int, len(paths)), make([]int, len(paths))
+	var walk func(v any, p, unkept string) error
+	walk = func(v any, p, unkept string) error {
+		switch v := v.(type) {
+		case *object:
+			for _, k := range v.keys {
+				if err := walk(v.vals[k], p+"."+k, unkept); err != nil {
+					return err
+				}
+			}
+		case []any:
+			kept := false
+			for i, re := range c.keeps {
+				if re.MatchString(p) {
+					kept = true
+					lists[i]++
+					elements[i] += len(v)
+				}
+			}
+			switch {
+			case c.exact[p] && c.isAnyLength(p):
+				return c.refuse("%s is named in Exact, which binds its length, and in AnyLength, which does not; name it in one", p)
+			case kept && c.isAnyLength(p):
+				return c.refuse("%s is named in KeepsElements, which binds its length, and in AnyLength, which does not; name it in one", p)
+			case kept && c.exact[p]:
+				return c.refuse("%s is named in KeepsElements and in Exact, which keeps the elements already; name it in one", p)
+			case kept && p == c.op.listFilteredTo:
+				return c.refuse("KeepsElements names %s, the list the recording filtered to its state; the provider may answer more, so no element has a place", p)
+			case kept && unkept != "":
+				return c.refuse("KeepsElements names %s, which is inside the list %s; name that one in KeepsElements too", p, unkept)
+			}
+			if !kept && unkept == "" {
+				unkept = p
+			}
+			for _, e := range v {
+				if err := walk(e, p+"[*]", unkept); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(body, "$", ""); err != nil {
+		return err
+	}
+	for i, p := range paths {
+		if lists[i] == 0 {
+			return c.refuse("KeepsElements names '%s', which is no list the consumed answer holds", p)
+		}
+		if elements[i] == 0 {
+			return c.refuse("KeepsElements names '%s', of which no element is recorded, so there is none to keep", p)
+		}
+	}
+	return nil
+}
+
+func responseBody(op Operation, recorded any, consumes, exact, anyLength, keepsElements []string) (any, error) {
 	body, err := consumed(op, recorded, consumes)
 	if err != nil {
 		return nil, err
 	}
 	ctx := &answerContext{op: op, exact: map[string]bool{}, bound: map[string]bool{}, templates: map[*regexp.Regexp]any{}}
-	for _, a := range anyLength {
-		re, err := anyLengthPattern(a)
+	if ctx.anyLength, err = pathPatterns(anyLength); err != nil {
+		return nil, err
+	}
+	kept := make([]string, len(keepsElements))
+	for i, k := range keepsElements {
+		kept[i] = op.Example(k)
+	}
+	if ctx.keeps, err = pathPatterns(kept); err != nil {
+		return nil, err
+	}
+	for _, e := range exact {
+		walk, err := steps(op.Example(e))
 		if err != nil {
 			return nil, err
 		}
-		ctx.anyLength = append(ctx.anyLength, re)
+		ctx.exact[internal(walk)] = true
+	}
+	if err := ctx.checkLists(body, kept); err != nil {
+		return nil, err
 	}
 	for _, re := range ctx.anyLength {
 		var elements []any
@@ -859,20 +996,13 @@ func responseBody(op Operation, recorded any, consumes, exact, anyLength []strin
 			ctx.templates[re] = t
 		}
 	}
-	for _, e := range exact {
-		walk, err := steps(op.Example(e))
-		if err != nil {
-			return nil, err
-		}
-		ctx.exact[internal(walk)] = true
-	}
 	out, err := ctx.value(body, "$")
 	if err != nil {
 		return nil, err
 	}
 	for p := range ctx.exact {
 		if !ctx.bound[p] {
-			return nil, fmt.Errorf("contracts: golden master %s/%s: exact names %s, which the answer does not hold as a leaf", op.State, op.OperationID, p)
+			return nil, fmt.Errorf("contracts: golden master %s/%s: exact names %s, which the answer does not hold as a leaf or a list of leaves", op.State, op.OperationID, p)
 		}
 	}
 	return out, nil
@@ -895,12 +1025,8 @@ func (c *answerContext) value(v any, p string) (any, error) {
 			child := p + "." + k
 			if c.exact[child] {
 				c.bound[child] = true
-				if c.op.ids[child] || c.op.instants[child] {
-					return nil, fmt.Errorf("contracts: golden master %s/%s: exact names %s, a frozen value that differs between runs", c.op.State, c.op.OperationID, child)
-				}
-				switch v.vals[k].(type) {
-				case *object, []any:
-					return nil, fmt.Errorf("contracts: golden master %s/%s: exact names %s, which is no single string, number or boolean", c.op.State, c.op.OperationID, child)
+				if err := c.exactValue(v.vals[k], child); err != nil {
+					return nil, err
 				}
 				out[k] = toPlain(v.vals[k])
 				continue
@@ -917,6 +1043,33 @@ func (c *answerContext) value(v any, p string) (any, error) {
 	default:
 		return c.leaf(v, p)
 	}
+}
+
+// exactValue refuses what Exact cannot bind at p.
+func (c *answerContext) exactValue(v any, p string) error {
+	if c.op.ids[p] || c.op.instants[p] || strings.Contains(p, "[*]") && c.op.strings[p] {
+		return c.refuse("exact names %s, a frozen value that differs between runs", p)
+	}
+	list, ok := v.([]any)
+	if !ok {
+		if _, ok := v.(*object); ok {
+			return c.refuse("exact names %s, which is no single string, number or boolean, nor a list of them", p)
+		}
+		return nil
+	}
+	if p == c.op.listFilteredTo {
+		return c.refuse("exact names %s, the list the recording filtered to its state; the provider may answer more, so its elements cannot be bound exactly", p)
+	}
+	if elem := p + "[*]"; c.op.ids[elem] || c.op.instants[elem] || c.op.strings[elem] {
+		return c.refuse("exact names %s, whose elements are frozen values that differ between runs", p)
+	}
+	for i, e := range list {
+		switch e.(type) {
+		case *object, []any:
+			return c.refuse("exact names %s, whose element %d is no single string, number or boolean; name the list in KeepsElements, and in Exact the fields to bind", p, i)
+		}
+	}
+	return nil
 }
 
 func (c *answerContext) leaf(v any, p string) (any, error) {
@@ -947,6 +1100,17 @@ func (c *answerContext) leaf(v any, p string) (any, error) {
 
 func (c *answerContext) array(list []any, p string) (any, error) {
 	elem := p + "[*]"
+	if anyMatches(c.keeps, p) {
+		// Each element by its own shape, in a list with no rule of its own.
+		out := make([]any, len(list))
+		for i, e := range list {
+			var err error
+			if out[i], err = c.value(e, elem); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
 	if t, ok, err := c.anyLengthTemplate(p); err != nil {
 		return nil, err
 	} else if ok {

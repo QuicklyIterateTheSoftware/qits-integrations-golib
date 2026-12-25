@@ -9,6 +9,9 @@
 //     from the providers' golden masters (GoldenMasters.Pact), written by tests
 //     to pacts/ and published by the release as the same maven packages a
 //     Java consumer publishes.
+//     A list the consumer reads is bound as copies of one template, unless
+//     GoldenRow and GoldenEvent name it in Exact (its values, in order),
+//     KeepsElements (each recorded element by its own shape) or AnyLength.
 //   - Guard: fails when an outbound call has no pact (the Java call-guard
 //     tests, the JS lint rule). With GuardOptions.Report set (conventionally
 //     ExcludedCallsFile, docs/excluded-calls.json) it also holds a committed

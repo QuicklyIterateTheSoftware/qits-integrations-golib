@@ -32,7 +32,7 @@ func pinsOp() Operation {
 
 func pinsAnswer(t *testing.T, recorded string, anyLength []string) any {
 	t.Helper()
-	body, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, anyLength)
+	body, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, anyLength, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,14 +64,14 @@ func TestAnyLengthTakesNestedArraysOfDifferentLengths(t *testing.T) {
 	if _, ok := rule["max"]; ok || rule["min"] != 0 {
 		t.Fatalf("rule = %v", rule)
 	}
-	if _, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, nil); err == nil {
+	if _, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, nil, nil); err == nil {
 		t.Fatal("without AnyLength, nested arrays of different lengths are still refused")
 	}
 }
 
 func TestAnyLengthWithNoRecordedElementFails(t *testing.T) {
 	recorded := `{"pins":[{"applicationName":"a","shas":[]}]}`
-	_, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, []string{"pins[].shas"})
+	_, err := responseBody(pinsOp(), pj(t, recorded), []string{"pins[].applicationName", "pins[].shas"}, nil, []string{"pins[].shas"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "no element recorded") {
 		t.Fatalf("err = %v", err)
 	}
@@ -79,7 +79,7 @@ func TestAnyLengthWithNoRecordedElementFails(t *testing.T) {
 
 func TestAnyLengthStarStandsForOneKey(t *testing.T) {
 	recorded := `{"byApp":{"a":{"shas":["s1"]},"b":{"shas":["s2","s3"]}}}`
-	body, err := responseBody(answerOp(nil, nil, nil), pj(t, recorded), []string{"byApp"}, nil, []string{"byApp.*.shas"})
+	body, err := responseBody(answerOp(nil, nil, nil), pj(t, recorded), []string{"byApp"}, nil, []string{"byApp.*.shas"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
