@@ -32,7 +32,8 @@ type Interaction struct {
 	Description string
 	// OperationID is the provider operation the interaction calls, from its
 	// comments.references.qits-call.operationId; for an event interaction the
-	// one that publishes the event; empty when it names none.
+	// one that publishes the event; empty when it names none, as for an event
+	// a scenario publishes (Event.Scenario).
 	OperationID string
 	// Event is set for an event interaction (GoldenMasters.EventPact): its
 	// comments.references.qits-event and provider state.
@@ -134,6 +135,8 @@ func ReadPact(file string) (Pact, error) {
 			event := &EventReference{Occurrence: 1}
 			event.Event, _ = ref["event"].(string)
 			event.OperationID, _ = ref["operationId"].(string)
+			event.Scenario, _ = ref["scenario"].(string)
+			event.Listener, _ = ref["listener"].(string)
 			if n, err := strconv.Atoi(fmt.Sprint(ref["occurrence"])); err == nil {
 				event.Occurrence = n
 			}

@@ -241,6 +241,12 @@ func EventsPact(t *testing.T, masters fs.FS, calls EventsCalls) ConsumerPact {
 	}
 	p := events.Pact(t, consumerName(t), ViaModule(t, "qits-eventstream-golib"), append(rows, catchUp...)...)
 	p.Listeners = listenerIDs(calls.Listeners)
+	if len(calls.Listeners) > 0 {
+		p.ListenerNames = map[string][]string{}
+		for _, l := range calls.Listeners {
+			p.ListenerNames[l.ConsumerID] = listenerNames(append(slices.Clone(p.ListenerNames[l.ConsumerID]), l.Names...))
+		}
+	}
 	return p
 }
 

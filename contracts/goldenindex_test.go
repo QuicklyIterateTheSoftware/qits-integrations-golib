@@ -79,7 +79,7 @@ func TestTheIndexRecordsPublishesAsTheJavaRecordersWriteThem(t *testing.T) {
 		"a-bug-ticket-in-detail/setWorkBlocked": {"WorkChanged", "EntityBlockChanged", "WorkChanged"},
 	}
 	for name, raw := range map[string]string{"without the keys": without, "with them": javaIndexWithPublishes} {
-		got, err := indexWithPublishes([]byte(raw), published, nil)
+		got, err := indexWithPublishes([]byte(raw), published, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,7 +90,7 @@ func TestTheIndexRecordsPublishesAsTheJavaRecordersWriteThem(t *testing.T) {
 }
 
 func TestAnOperationThatWasNotReplayedKeepsItsPublishes(t *testing.T) {
-	got, err := indexWithPublishes([]byte(javaIndexWithPublishes), map[string][]string{"a-bug-ticket-in-detail/getWork": nil}, nil)
+	got, err := indexWithPublishes([]byte(javaIndexWithPublishes), map[string][]string{"a-bug-ticket-in-detail/getWork": nil}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestAnOperationThatWasNotReplayedKeepsItsPublishes(t *testing.T) {
 }
 
 func TestAnOperationThatNoLongerPublishesLosesTheKey(t *testing.T) {
-	got, err := indexWithPublishes([]byte(javaIndexWithPublishes), map[string][]string{"a-bug-ticket-in-detail/setWorkBlocked": {}}, nil)
+	got, err := indexWithPublishes([]byte(javaIndexWithPublishes), map[string][]string{"a-bug-ticket-in-detail/setWorkBlocked": {}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestPublishesRecordedGoesAfterTheProvider(t *testing.T) {
 		`{"formatVersion":1,"states":[]}`:                "{\n  \"formatVersion\": 1,\n  \"publishesRecorded\": true,\n  \"states\": []\n}\n",
 		`{"states":[]}`:                                  "{\n  \"publishesRecorded\": true,\n  \"states\": []\n}\n",
 	} {
-		if got, err := indexWithPublishes([]byte(raw), nil, nil); err != nil || got != want {
+		if got, err := indexWithPublishes([]byte(raw), nil, nil, nil); err != nil || got != want {
 			t.Errorf("%s: got %q, %v; want %q", raw, got, err, want)
 		}
 	}

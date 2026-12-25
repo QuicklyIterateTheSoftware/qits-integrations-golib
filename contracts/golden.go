@@ -68,6 +68,12 @@ type GoldenOptions struct {
 	// VolatileParams are params left out of the check against the params the
 	// index records. They are still expanded and frozen.
 	VolatileParams []string
+	// Scenarios record the events no request publishes (a release step, a
+	// certificate's issuance, a deployer's loop), each under its name, so a
+	// consumer can build its message pact of them as of the events a request
+	// publishes (GoldenEvent.Scenario). They need PublishedEvents. The files are
+	// events/<scenario>.<Event>.json, the index records them under "scenarios".
+	Scenarios []EventScenario
 }
 
 // PublishWindow is a recorder of published events, as the publishes
@@ -113,11 +119,12 @@ type GoldenState struct {
 // The golden-masters index (golden-masters/index.json), as the Java recorders
 // write it and qits-ci packs it. Consumers write their pacts against it.
 type goldenIndex struct {
-	FormatVersion     int           `json:"formatVersion"`
-	Provider          string        `json:"provider"`
-	PublishesRecorded bool          `json:"publishesRecorded"`
-	PayloadsRecorded  bool          `json:"payloadsRecorded"`
-	States            []goldenState `json:"states"`
+	FormatVersion     int              `json:"formatVersion"`
+	Provider          string           `json:"provider"`
+	PublishesRecorded bool             `json:"publishesRecorded"`
+	PayloadsRecorded  bool             `json:"payloadsRecorded"`
+	States            []goldenState    `json:"states"`
+	Scenarios         []goldenScenario `json:"scenarios"`
 }
 
 type goldenState struct {
@@ -217,6 +224,11 @@ func readGoldenIndex(t *testing.T, opts GoldenOptions) (goldenIndex, goldenSourc
 // compared too, in <state slug>/<operationId>.<Event>.json, frozen by the same
 // rules. An index that records payloads needs PublishedEvents.
 //
+// GoldenOptions.Scenarios run after the states, each in a subtest
+// "scenario/<name>": what each publishes is recorded as a request's events
+// are, in events/<scenario>.<Event>.json, and the index's "scenarios" lists
+// them (checkScenarios).
+//
 // The index is otherwise the declaration and is never rewritten here. A Go
 // provider that takes over a Java one starts from the Java index and files, so
 // its consumers keep reading the same golden masters.
@@ -229,6 +241,7 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 	if countTrue(opts.Publishes != nil, opts.Published != nil, opts.PublishedEvents != nil) > 1 {
 		t.Fatal("contracts: GoldenOptions.Publishes, Published and PublishedEvents each record the publishes; set one")
 	}
+	validScenarios(t, opts)
 	if index.PayloadsRecorded && opts.PublishedEvents == nil && src.fsys == nil {
 		t.Fatal("contracts: the golden masters record the payloads of published events; set GoldenOptions.PublishedEvents, or nothing holds them to the code")
 	}
@@ -290,6 +303,7 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 		}
 		t.Logf("contracts: %d recorded interactions replayed, %d left out: their operations are not in GoldenOptions.Operations", replayed, leftOut)
 	}
+	scenarios := checkScenarios(t, opts, src, index, named)
 	if src.fsys != nil {
 		return
 	}
@@ -298,7 +312,7 @@ func CheckGoldenMasters(t *testing.T, opts GoldenOptions) {
 		if opts.PublishedEvents == nil {
 			events = nil
 		}
-		writeIndexPublishes(t, src.dir, raw, recordedBefore, published, events)
+		writeIndexPublishes(t, src.dir, raw, recordedBefore, published, events, scenarios)
 	}
 	_ = filepath.WalkDir(src.dir, func(file string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(file, ".json") {
@@ -492,8 +506,14 @@ func replay(t *testing.T, opts GoldenOptions, window PublishWindow, src goldenSo
 // compareReadOnly holds the frozen answer to a golden master of a module,
 // which this provider cannot rewrite: the recorder that owns it does.
 func compareReadOnly(t *testing.T, op goldenOperation, state goldenState, file string, committed []byte, err error, frozen any) {
+	compareReadOnlyAs(t, fmt.Sprintf("%s in the state %q", op.OperationID, state.Name), file, committed, err, frozen)
+}
+
+// compareReadOnlyAs is compareReadOnly for what made the file (a request, or
+// a scenario).
+func compareReadOnlyAs(t *testing.T, what, file string, committed []byte, err error, frozen any) {
 	if err != nil {
-		t.Errorf("contracts: %s in the state %q records golden-masters/%s, which the golden masters do not hold: %v", op.OperationID, state.Name, file, err)
+		t.Errorf("contracts: %s records golden-masters/%s, which the golden masters do not hold: %v", what, file, err)
 		return
 	}
 	want, err := parseJSON(committed)
@@ -502,8 +522,8 @@ func compareReadOnly(t *testing.T, op goldenOperation, state goldenState, file s
 		return
 	}
 	if !equalJSON(want, frozen) {
-		t.Errorf("contracts: %s in the state %q answers, frozen, not what golden-masters/%s records (read-only here: the recorder that owns it rewrites it).\n%s",
-			op.OperationID, state.Name, file, diffLines(printJSON(want), printJSON(frozen)))
+		t.Errorf("contracts: %s answers, frozen, not what golden-masters/%s records (read-only here: the recorder that owns it rewrites it).\n%s",
+			what, file, diffLines(printJSON(want), printJSON(frozen)))
 	}
 }
 

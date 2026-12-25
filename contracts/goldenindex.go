@@ -22,12 +22,17 @@ import (
 // request's recorded events, by the same key: "payloadsRecorded": true goes
 // after "publishesRecorded", and per operation an "events" list, one entry
 // {name, file, frozen} per event, last among its keys.
-func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bool, published map[string][]string, events map[string][]goldenEvent) {
+//
+// scenarios are the recorded GoldenOptions.Scenarios: with any, "scenarios"
+// is the index's last key, one {name, events} per scenario, sorted by name;
+// with none, an index that holds the key loses it, and one that does not is
+// untouched.
+func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bool, published map[string][]string, events map[string][]goldenEvent, scenarios []goldenScenario) {
 	t.Helper()
 	if recordedBefore && !Updating() {
 		return
 	}
-	actual, err := indexWithPublishes(raw, published, events)
+	actual, err := indexWithPublishes(raw, published, events, scenarios)
 	if err != nil {
 		t.Fatalf("contracts: the golden-masters index: %v", err)
 	}
@@ -38,7 +43,7 @@ func writeIndexPublishes(t *testing.T, dir string, raw []byte, recordedBefore bo
 
 // indexWithPublishes is the index raw with the publishes, and with events the
 // payloads' entries, recorded, printed.
-func indexWithPublishes(raw []byte, published map[string][]string, events map[string][]goldenEvent) (string, error) {
+func indexWithPublishes(raw []byte, published map[string][]string, events map[string][]goldenEvent, scenarios []goldenScenario) (string, error) {
 	v, err := parseJSON(raw)
 	if err != nil {
 		return "", err
@@ -93,6 +98,16 @@ func indexWithPublishes(raw []byte, published map[string][]string, events map[st
 			}
 			op.set("events", entries)
 		}
+	}
+	if len(scenarios) == 0 {
+		index.del("scenarios")
+	} else {
+		list := make([]any, len(scenarios))
+		for i, s := range scenarios {
+			list[i] = s.object()
+		}
+		index.del("scenarios")
+		index.set("scenarios", list)
 	}
 	return printJSON(index), nil
 }

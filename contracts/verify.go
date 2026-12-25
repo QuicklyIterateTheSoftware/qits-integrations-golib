@@ -50,7 +50,9 @@ type Options struct {
 	// Operations, when set, are the operations the provider serves: only the
 	// interactions whose qits-call or qits-event reference names one of them are verified.
 	// The others are not run and not reported, only counted. An interaction
-	// that names no operation fails, since it cannot be told apart.
+	// that names no operation fails, since it cannot be told apart, except an
+	// event a scenario publishes (GoldenOptions.Scenarios), which is always
+	// verified: it is the provider's own code, served by no route.
 	Operations []string
 
 	// Golden is how the provider's golden masters are replayed, the options
@@ -137,7 +139,7 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 			}
 			result := ResultFailed
 			t.Run(pact.Consumer+"/"+interaction.Description, func(t *testing.T) {
-				if len(opts.Operations) > 0 && interaction.OperationID == "" {
+				if len(opts.Operations) > 0 && interaction.OperationID == "" && !scenarioEvent(interaction) {
 					t.Errorf("contracts: the interaction %q in %s names no operationId (qits-call or qits-event), so Options.Operations cannot tell whether it is served", interaction.Description, file)
 					return
 				}
@@ -210,3 +212,6 @@ func VerifyWith(t *testing.T, opts Options, verify VerifyFunc) []Execution {
 func DescriptionFilter(description string) string {
 	return "^" + regexp.QuoteMeta(description) + "$"
 }
+
+// scenarioEvent tells whether i is an event a scenario publishes.
+func scenarioEvent(i Interaction) bool { return i.Event != nil && i.Event.Scenario != "" }

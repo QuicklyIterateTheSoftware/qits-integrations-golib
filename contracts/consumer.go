@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -111,6 +112,12 @@ type ConsumerPact struct {
 	// reads the rows hold (EventsPact sets them). Guard compares them with the
 	// eventstream.Listener literals in the code.
 	Listeners []string
+	// ListenerNames are the event names each of those listeners subscribes
+	// to, by ConsumerID, as EventsCalls.Listeners passes them (EventsPact sets
+	// them): trimmed, sorted and distinct, or just "*". Guard holds them to the
+	// Names the code writes, where it can read them, and lists the names no
+	// Message is bound to (Message.Listener).
+	ListenerNames map[string][]string
 }
 
 // File is the committed pact's file name.
@@ -124,7 +131,7 @@ func (p ConsumerPact) File() string {
 // Merge joins the pacts that write the same file (File(): one consumer,
 // one provider, one library) into one, so two kits, or a kit and rows of the
 // service's own, can share a pact. Rows, messages and listeners keep the order
-// given;
+// given, and the listeners' names are joined (copied, never shared);
 // the merged pact sits where the first of them was. Pacts of one file must
 // name the same Via; Run still fails on two rows with one description and
 // state.
@@ -149,6 +156,7 @@ func mergePacts(pacts []ConsumerPact) ([]ConsumerPact, error) {
 			p.Rows = append([]Row(nil), p.Rows...)
 			p.Messages = append([]Message(nil), p.Messages...)
 			p.Listeners = append([]string(nil), p.Listeners...)
+			p.ListenerNames = joinListenerNames(nil, p.ListenerNames)
 			out = append(out, p)
 			continue
 		}
@@ -159,8 +167,25 @@ func mergePacts(pacts []ConsumerPact) ([]ConsumerPact, error) {
 		first.Rows = append(first.Rows, p.Rows...)
 		first.Messages = append(first.Messages, p.Messages...)
 		first.Listeners = append(first.Listeners, p.Listeners...)
+		first.ListenerNames = joinListenerNames(first.ListenerNames, p.ListenerNames)
 	}
 	return out, nil
+}
+
+// joinListenerNames is a copy of into with the names of from added, each
+// listener's names normalised as EventsPact sends them; nil when both are
+// empty, so a pact without names stays without.
+func joinListenerNames(into, from map[string][]string) map[string][]string {
+	if len(into)+len(from) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(into)+len(from))
+	for _, m := range []map[string][]string{into, from} {
+		for id, names := range m {
+			out[id] = listenerNames(append(slices.Clone(out[id]), names...))
+		}
+	}
+	return out
 }
 
 // sharedFiles are the pact files more than one of pacts writes.

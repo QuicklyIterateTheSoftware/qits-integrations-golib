@@ -70,6 +70,9 @@ func buildExcludedReport(repository string, excluded map[string]string, sites, u
 	}
 	r := ExcludedReport{FormatVersion: 1, Repository: repository, Guard: "go", Excluded: []ExcludedCall{}}
 	for name, reason := range excluded {
+		if strings.HasPrefix(name, ExcludedListenerPrefix) {
+			continue // a listener's, on the listener listing (ListenerPactsFile)
+		}
 		e := ExcludedCall{Kind: ExcludedCallSite, Name: name, Reason: reason}
 		_, isSite := sites[name]
 		_, isLib := libraries[name]

@@ -19,6 +19,24 @@ type ListenerSite struct {
 	Where string
 	// Problem says why ConsumerID could not be read; "" when it was.
 	Problem string
+	// Names are the event names the literal's Names field holds, as written,
+	// when NamesKnown.
+	Names []string
+	// NamesKnown says whether Names could be read: Names is a []string{…} of
+	// string literals and string constants of the package, or names a
+	// package-level variable of the package that is one. Anything else (a
+	// call, another package's variable, an append) leaves it false, which is
+	// no error: Guard then takes the names the test passes.
+	NamesKnown bool
+}
+
+// namesExpr is the Names field of a listener literal as written: the elements
+// of a []string{…} (each a string literal or an identifier), or the identifier
+// of a package-level variable.
+type namesExpr struct {
+	elements []ast.Expr
+	variable string
+	readable bool
 }
 
 // ScanListeners reads the repository's non-test Go code and returns every
@@ -26,13 +44,17 @@ type ListenerSite struct {
 // or as an element of a []eventstream.Listener{…}. Its ConsumerID must be a
 // string literal or a string constant of the same package, so the guard can
 // match it to the pact's rows, as the Java guard matches listener classes.
+// Its Names are read when they can be (ListenerSite.NamesKnown); a literal
+// without a Names field leaves them unknown, since they may be set elsewhere.
 func ScanListeners(root string) ([]ListenerSite, error) {
 	type pending struct {
 		dir, ident string
+		names      namesExpr
 		site       ListenerSite
 	}
 	var found []pending
-	consts := map[string]map[string]string{} // package dir → const name → value
+	consts := map[string]map[string]string{}          // package dir → const name → value
+	vars := map[string]map[string]*ast.CompositeLit{} // package dir → var name → its []string{…}
 	err := walkGoFiles(root, func(f *ast.File, dir string, fset *token.FileSet) {
 		local := ""
 		for _, imp := range f.Imports {
@@ -48,6 +70,7 @@ func ScanListeners(root string) ([]ListenerSite, error) {
 			}
 		}
 		collectConsts(f, consts, dir)
+		collectNameLists(f, vars, dir)
 		if local == "" {
 			return
 		}
@@ -68,7 +91,12 @@ func ScanListeners(root string) ([]ListenerSite, error) {
 					p.site.Problem = "it is written without field names; name ConsumerID"
 					break
 				}
-				if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "ConsumerID" {
+				key, ok := kv.Key.(*ast.Ident)
+				if ok && key.Name == "Names" {
+					p.names = readNamesExpr(kv.Value)
+					continue
+				}
+				if !ok || key.Name != "ConsumerID" {
 					continue
 				}
 				switch v := kv.Value.(type) {
@@ -125,6 +153,7 @@ func ScanListeners(root string) ([]ListenerSite, error) {
 				p.site.Problem = fmt.Sprintf("its ConsumerID %s is not a string constant of its package", p.ident)
 			}
 		}
+		p.site.Names, p.site.NamesKnown = resolveNames(p.names, consts[p.dir], vars[p.dir])
 		sites = append(sites, p.site)
 	}
 	return sites, nil
@@ -153,6 +182,92 @@ func collectConsts(f *ast.File, consts map[string]map[string]string, dir string)
 					}
 					consts[dir][name.Name] = v
 				}
+			}
+		}
+	}
+}
+
+// isStringList tells whether lit is written []string{…}.
+func isStringList(lit *ast.CompositeLit) bool {
+	at, ok := lit.Type.(*ast.ArrayType)
+	if !ok || at.Len != nil {
+		return false
+	}
+	elt, ok := at.Elt.(*ast.Ident)
+	return ok && elt.Name == "string"
+}
+
+// readNamesExpr is a Names field's value as the guard can read it.
+func readNamesExpr(e ast.Expr) namesExpr {
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		if isStringList(v) {
+			return namesExpr{elements: v.Elts, readable: true}
+		}
+	case *ast.Ident:
+		return namesExpr{variable: v.Name, readable: true}
+	}
+	return namesExpr{}
+}
+
+// resolveNames reads the names: each element a string literal or a string
+// constant of the package, a variable one of the package's []string{…}.
+func resolveNames(n namesExpr, consts map[string]string, vars map[string]*ast.CompositeLit) ([]string, bool) {
+	if !n.readable {
+		return nil, false
+	}
+	elements := n.elements
+	if n.variable != "" {
+		lit, ok := vars[n.variable]
+		if !ok {
+			return nil, false
+		}
+		elements = lit.Elts
+	}
+	names := []string{}
+	for _, el := range elements {
+		switch v := el.(type) {
+		case *ast.BasicLit:
+			s, err := strconv.Unquote(v.Value)
+			if v.Kind != token.STRING || err != nil {
+				return nil, false
+			}
+			names = append(names, s)
+		case *ast.Ident:
+			s, ok := consts[v.Name]
+			if !ok {
+				return nil, false
+			}
+			names = append(names, s)
+		default:
+			return nil, false
+		}
+	}
+	return names, true
+}
+
+// collectNameLists records the package-level variables of f whose value is a
+// []string{…} literal.
+func collectNameLists(f *ast.File, vars map[string]map[string]*ast.CompositeLit, dir string) {
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != len(vs.Values) {
+				continue
+			}
+			for i, name := range vs.Names {
+				lit, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok || !isStringList(lit) {
+					continue
+				}
+				if vars[dir] == nil {
+					vars[dir] = map[string]*ast.CompositeLit{}
+				}
+				vars[dir][name.Name] = lit
 			}
 		}
 	}

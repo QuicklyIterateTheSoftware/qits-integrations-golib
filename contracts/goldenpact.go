@@ -40,10 +40,11 @@ type GoldenMasters struct {
 }
 
 type gmIndex struct {
-	FormatVersion    int       `json:"formatVersion"`
-	Provider         string    `json:"provider"`
-	PayloadsRecorded bool      `json:"payloadsRecorded"`
-	States           []gmState `json:"states"`
+	FormatVersion    int              `json:"formatVersion"`
+	Provider         string           `json:"provider"`
+	PayloadsRecorded bool             `json:"payloadsRecorded"`
+	States           []gmState        `json:"states"`
+	Scenarios        []goldenScenario `json:"scenarios"`
 }
 
 type gmState struct {

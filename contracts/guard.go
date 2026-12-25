@@ -23,6 +23,9 @@ type GuardOptions struct {
 	// Excluded names call sites and library uses that need no pact, each with
 	// its reason: "<package dir>.<Func>" for a call site, the library use's
 	// name (see Library) for a library. A blank reason is refused.
+	// "listener:<ConsumerID>" takes a durable listener off the listing of names
+	// no message pact is bound to (ExcludedListenerPrefix); it must name a
+	// listener the code declares, and is not in the excluded-calls report.
 	Excluded map[string]string
 	// Report, when set, is the repository-relative path of the committed
 	// excluded-calls report (conventionally ExcludedCallsFile,
@@ -105,10 +108,16 @@ var httpCalls = map[string]bool{
 //     some pact's Listeners (EventsPact with EventsCalls.Listeners), and every
 //     listener a pact names must be in the code, as the Java guard holds the
 //     listener classes to the pact;
+//   - a listener whose Names the guard can read (ListenerSite.NamesKnown) must
+//     subscribe to the names its pact passes (ConsumerPact.ListenerNames);
 //   - every pact's provider must be declared under contracts.pacts in
 //     .config/qits/release.yml, or the release would not publish it.
 //
 // GuardOptions.Excluded exempts a call site or a library use, with a reason.
+//
+// It also lists, without failing, every name a durable listener subscribes to
+// that no Message of the pacts is bound to (Message.Listener), one log line
+// each, and writes the listing to ListenerPactsFile (see ListenerReport).
 func Guard(t *testing.T, opts GuardOptions) {
 	t.Helper()
 	root := RepositoryRoot(".")
@@ -167,10 +176,12 @@ func Guard(t *testing.T, opts GuardOptions) {
 		}
 	}
 	guardListeners(t, listeners, opts.Pacts)
+	checkListenerNames(t, listeners, opts.Pacts)
 	d, err := ReadDeclaration(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	listListeners(t, root, d.Repository, listeners, opts)
 	declared := map[string]bool{}
 	for _, p := range d.Pacts {
 		declared[p] = true
