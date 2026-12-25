@@ -9,6 +9,7 @@ std-lib-first packages.
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
 | `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. `ServeIngress` does the same at the public ingress, on the public host of the service's project. | none (yamux over mTLS on the public port) |
+| `downloadkey` | Issues and reads download keys, the key a request to a public host carries on a path not declared `access: open` (qits-5197): `qk1.<kid>.<payload>.<sig>`, Ed25519. | none (qits-5197) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
 | `toggles` | Reads a boolean feature toggle from qits-toggles, with the service's bearer and a 5 s cache per slug and call chain. | the hand-rolled toggle clients (qits-maintenance's `GithostGoSwitch`) |
 | `cors` | The edge's CORS rules: the platform's private pages with credentials, loopback pages without, preflight before auth. | `qits-ingress-core` (CORS) |
@@ -438,6 +439,32 @@ It has the build tag `e2e`, because this repository alone cannot build them, so 
 
 It replaces only the check of the servers' egress lock, which needs a container.
 
+### An issuer of download keys
+
+A service whose `public.yml` or `endpoints.yml` says `issuer: true` signs download keys
+([downloadkey](#downloadkey)), and tells the entries how to check them, over its sessions:
+
+```go
+iss := &publicclaim.Issuer{PublicKeys: []ed25519.PublicKey{current}, Ended: endedFromTheDatabase}
+go func() { errs <- publicclaim.Serve(ctx, publicclaim.Options{..., Issuer: iss}) }()
+go func() { errs <- publicclaim.ServeIngress(ctx, publicclaim.Options{..., Issuer: iss}) }()
+...
+iss.End(downloadkey.IDText(id), expiry) // a token redeemed or revoked
+```
+
+- On each session, after the granted claim: the whole ended backlog first (`Ended`, every key id
+  whose until is still ahead, in `ended` lines of at most 256, possibly none), then `issuer-keys`
+  last, so a restarted entry knows every ended key before a key of the issuer verifies (desk ruling
+  2026-12-25). Then each `End` as it comes, to every open session of both clients.
+- While `Ended` fails, the session tries again with backoff (0.5 s to 30 s) and `issuer-keys`
+  waits. `End` never blocks; a session with more than 4096 waiting reads the backlog again.
+- `PublicKeys` holds 1 to 4 keys: the current one, and the one before it while keys it signed live.
+  Entries left out of a line: an until that has passed (one with fractions is rounded up), an id
+  that is not 22 base64url characters of 16 bytes. The lines are the entries' bounds
+  (`MaxIssuerKeys`, `MaxEndedPerLine`); a line past them is a strike there.
+- Without `Issuer` nothing changes. The signing key never goes into `Options`: keep it in the
+  issuer's own database, out of logs, recordings and answers.
+
 ### What reaches `Handler`
 
 qits-public sees public traffic in plain text, so the client treats it as
@@ -550,6 +577,23 @@ client parses each request itself and checks it before `Handler` sees it:
   WARN (`refused streams from qits-public over the cap`) is logged at
   most once a second with `refused`, `active` and `maxStreams`.
 - Check the caller as on any other route: qits-public authenticates nobody.
+
+## downloadkey
+
+A download key (qits-5197) is `qk1.<kid>.<payload>.<sig>`, 135 characters, every part unpadded
+base64url: `kid` the first 8 bytes of sha256 of the issuer's Ed25519 public key, `payload` the key
+id (16 random bytes) and the expiry (uint64 big endian, Unix seconds), `sig` Ed25519 over
+`"qits-download-key/1\n" + kid + "." + payload`.
+
+- `Issue(priv, id, expiry)` signs one; `NewID()` is a key id from crypto/rand; `KID(pub)`;
+  `IDText(id)` is the key id as an `ended` line names it (22 characters).
+- `Parse(key)` checks only the shape (`ErrMalformed` otherwise, canonical base64url only);
+  `Parsed.Verify(pub)` the kid and the signature; `Parsed.Live(now)` is `now` before the expiry,
+  so a key is dead at its expiry. Whether the issuer ended it is the entry's check.
+- `FromToken(token, prefix)` reads the key out of a join token `<prefix><key>~<secret>`; `prefix` is
+  the whole fixed part before the key (onboarding: `qits_onb_<k>_`).
+- The test vector (seed 0x00..0x1f, key id 0x10..0x1f, expiry 4102444800) is a literal in
+  `downloadkey_test.go`; qits-public-service and public-ingress-goservice assert the same string.
 
 ## cors
 
