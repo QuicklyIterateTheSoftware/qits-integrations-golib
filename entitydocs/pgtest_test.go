@@ -221,8 +221,9 @@ func stateDir() string {
 const memoryDir = "/dev/shm"
 
 // minMemory is the free space memoryDir must have to take a server's data:
-// more than docker's default 64 MiB, less than the 1 GiB a release step has.
-const minMemory = 768 << 20
+// maxData and what a run writes before it is measured. Docker's default of
+// 64 MiB has no room for it.
+const minMemory = 450 << 20
 
 // memoryData is where the server of dir keeps its data in memory. Its name
 // comes from dir alone, so any process finds what a crashed one left.
@@ -630,10 +631,10 @@ type watch struct {
 // dead server's data still fills the memory until a watcher removes it.
 const watchEvery = 100 * time.Millisecond
 
-// maxData is the most a server's data may take, on the disk too. No suite
-// needs it: the largest one here peaks at half of it. More is test data nobody
-// removes, and the server is stopped with a message that says so.
-const maxData = 512 << 20
+// maxData is the most a server's data may take, on the disk too (owner
+// ruling: 300 MB). More is test data nobody removes, and the server is stopped
+// with a message that says so.
+const maxData = 300 << 20
 
 // lowMemory is the free space in memoryDir below which a watcher warns.
 const lowMemory = 32 << 20

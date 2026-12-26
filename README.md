@@ -963,7 +963,7 @@ func TestSomething(t *testing.T) {
   no members, stops the orphaned server and starts a fresh one. A serial run
   (`-p 1`) starts one server per package, as before. Unix only.
 - **The data is in memory** (qits-5442): in `/dev/shm/qits-pgtest-<uid>-<hash>`
-  where `/dev/shm` has at least 768 MB free, else in the server's directory on
+  where `/dev/shm` has at least 450 MB free, else in the server's directory on
   the disk. `fsync=off` alone still writes everything to the disk, gigabytes in
   a run. The data counts as used memory of the container. Start a container
   with `--shm-size 1g`: docker's default of 64 MB means the disk.
@@ -973,7 +973,7 @@ func TestSomething(t *testing.T) {
   its tests, they remove its data, which frees the memory, and print the
   reason: `OUT OF MEMORY`, `NO SPACE LEFT` or neither, with what to do. The
   package fails with that reason.
-- **At most 512 MB of data**, on the disk too. Above it pgtest stops the
+- **At most 300 MB of data**, on the disk too. Above it pgtest stops the
   server with `TOO MUCH TEST DATA` and names the largest database: some test
   does not remove what it made.
 - **The server is frugal.** `fsync`, `synchronous_commit` and
