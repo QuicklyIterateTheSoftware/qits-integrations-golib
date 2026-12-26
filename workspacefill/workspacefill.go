@@ -20,6 +20,8 @@ const (
 	Workspaces = Root + "/workspaces"
 	// NotInMirror is the exit code for a wrapper that the mirror does not hold: another node may have it.
 	NotInMirror = 3
+	// Busy is the exit code when other workspaces were being filled for minutes: nothing is wrong, try again.
+	Busy = 4
 )
 
 //go:embed fill.sh

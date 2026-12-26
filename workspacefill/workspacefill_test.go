@@ -71,7 +71,8 @@ func (n node) fill(workspace string, env ...string) (string, int) {
 		n.t.Fatal(err)
 	}
 	c := exec.Command(argv[0], argv[1:]...)
-	c.Env = append(append(os.Environ(), "QITS_FILL_ROOT="+n.root, fmt.Sprintf("QITS_FILL_OWNER=%d:%d", os.Getuid(), os.Getgid())), env...)
+	// On a node the mirror belongs to another user than the one that fills.
+	c.Env = append(append(os.Environ(), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "QITS_FILL_ROOT="+n.root, fmt.Sprintf("QITS_FILL_OWNER=%d:%d", os.Getuid(), os.Getgid())), env...)
 	out, err := c.CombinedOutput()
 	if err != nil && c.ProcessState == nil {
 		n.t.Fatal(err)
@@ -184,10 +185,10 @@ func TestALinkingThatFailsIsRepeated(t *testing.T) {
 	}
 	path := "PATH=" + bin + ":" + os.Getenv("PATH")
 	flaky("1 2")
-	if out, code := n.fill("ws1", path); code != 0 || !strings.Contains(out, "attempt 2 of 3") {
+	if out, code := n.fill("ws1", path); code != 0 || !strings.Contains(out, "attempt 2 of 5") {
 		t.Errorf("exit %d: %s", code, out)
 	}
-	flaky("a b c")
+	flaky("a b c d e")
 	if out, code := n.fill("ws2", path); code == 0 || !strings.Contains(out, "failed to create link") {
 		t.Errorf("exit %d: %s", code, out)
 	}
@@ -196,6 +197,101 @@ func TestALinkingThatFailsIsRepeated(t *testing.T) {
 	}
 	if out, code := n.fill("ws2"); code != 0 {
 		t.Errorf("what broke off is in the way: exit %d: %s", code, out)
+	}
+}
+
+// A repack that ends during a clone can leave it without history, and git says nothing.
+func TestAMirrorThatRepacksMeanwhile(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	body := "#!/bin/sh\n" + real + " \"$@\" || exit\ncase \"$*\" in clone*/a.git*) mkdir " + bin + "/once 2>/dev/null || exit 0\n" +
+		"for f in " + n.bare("p1", "a") + "/objects/pack/*; do mv $f ${f%/*}/new-${f##*/}; done;; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, code := n.fill("ws1", "PATH="+bin+":"+os.Getenv("PATH"))
+	if code != 0 || !strings.Contains(out, "/p1/a failed, attempt 1 of 5") || strings.Contains(out, "attempt 2") {
+		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
+func TestOneBadRepositoryStopsNothing(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	// nodes has no commit, webui no objects, and one path of the wrapper looks like an option.
+	if err := os.RemoveAll(n.bare("p2", "nodes")); err != nil {
+		t.Fatal(err)
+	}
+	n.git("/", "init", "-q", "--bare", "-b", "main", n.bare("p2", "nodes"))
+	work := t.TempDir()
+	n.git("/", "clone", "-q", n.bare("p1", "wrapper"), work)
+	n.git(work, "config", "-f", ".gitmodules", "submodule.odd.path", "-odd")
+	n.git(work, "config", "-f", ".gitmodules", "submodule.odd.url", "../a.git")
+	n.git(work, "update-index", "--add", "--cacheinfo", "160000,"+n.git(n.bare("p1", "a"), "rev-parse", "HEAD")+",-odd")
+	n.git(work, "commit", "-qam", "odd")
+	n.git(work, "push", "-q", "origin", "main")
+	// Its commit is there, its file is not: the checkout fails.
+	tree := n.git(n.bare("p1", "webui"), "rev-parse", "HEAD:file")
+	pack, _ := filepath.Glob(n.bare("p1", "webui") + "/objects/pack/*.pack")
+	data, err := os.ReadFile(pack[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{".pack", ".idx", ".rev"} {
+		_ = os.Remove(strings.TrimSuffix(pack[0], ".pack") + f)
+	}
+	c := exec.Command("git", "-C", n.bare("p1", "webui"), "unpack-objects", "-q")
+	c.Stdin = strings.NewReader(string(data))
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if err := os.Remove(filepath.Join(n.bare("p1", "webui"), "objects", tree[:2], tree[2:])); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := n.fill("ws1")
+	if code != 0 || !strings.Contains(out, "p2/nodes has no commit") || !strings.Contains(out, "p1/webui could not be linked") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(n.root, "workspaces/ws1/base/qits/components/x/a/file")); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestOtherFillings(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	workspaces := filepath.Join(n.root, "workspaces")
+	if err := os.MkdirAll(filepath.Join(workspaces, ".ws9.part/base"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Create(filepath.Join(workspaces, ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := n.fill("ws1", "QITS_FILL_WAIT=0"); code != Busy {
+		t.Errorf("while another fills: exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(workspaces, ".ws9.part")); err != nil {
+		t.Errorf("the other's work is gone: %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := n.fill("ws1", "QITS_FILL_WAIT=0"); code != 0 {
+		t.Errorf("exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(workspaces, ".ws9.part")); !os.IsNotExist(err) {
+		t.Errorf("what a killed filling left stays: %v", err)
 	}
 }
 
