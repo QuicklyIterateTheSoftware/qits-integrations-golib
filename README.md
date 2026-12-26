@@ -30,6 +30,7 @@ std-lib-first packages.
 | `apicall` | What the code `openapigen` generates runs on: parameters, body, answer, registration. | none (qits-4859) |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON, each with its own ETag: a repeated read answers 304. | SmallRye OpenAPI's `/q/openapi` |
 | `docker` | The docker CLI as the system runner drives it: argv builders asserted element for element against the Java driver, their belts, the container spec, a process shell-out with a mandatory deadline and a bounded capture, the GC reads and image keep rules, and the driver calls the runner makes. | qits-containers-javalib (the runner's subset) |
+| `workspacefill` | The command that fills a workspace's directory below `/srv/qits/workspaces` from the node's git mirror with hard links (qits-5400). qits-workspaces runs it on a node, the `qits` CLI on a person's machine. | - |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
 repository alone must build. `contracts` links libpact_ffi 0.5.x (see
