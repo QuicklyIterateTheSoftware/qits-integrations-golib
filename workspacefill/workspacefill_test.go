@@ -263,6 +263,50 @@ func TestOneBadRepositoryStopsNothing(t *testing.T) {
 	}
 }
 
+func TestAWrapperWithoutSubmodules(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	work := t.TempDir()
+	n.git("/", "clone", "-q", n.bare("p2", "nodes"), work)
+	if err := os.WriteFile(filepath.Join(work, ".gitmodules"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n.git(work, "add", "-A")
+	n.git(work, "commit", "-qm", "no submodule is left")
+	n.git(work, "push", "-q", "origin", "main")
+	if out, code := n.fill("ws1"); code != 0 {
+		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
+// Neither may count as a wrapper without a commit, or the workspace would come up empty.
+func TestAMirrorThatIsNotWhole(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	n.git(n.bare("p2", "nodes"), "symbolic-ref", "HEAD", "refs/heads/gone")
+	if out, code := n.fill("ws1"); code != NotInMirror {
+		t.Errorf("a head that is not there: exit %d: %s", code, out)
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.git(n.bare("p2", "nodes"), "symbolic-ref", "HEAD", "refs/heads/main")
+	bin := t.TempDir()
+	body := "#!/bin/sh\ncase \"$*\" in *nodes.git\\ rev-parse*) mv " + n.bare("p2", "nodes") + " " + bin + "/reset;; esac\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := n.fill("ws2", "PATH="+bin+":"+os.Getenv("PATH")); code != NotInMirror {
+		t.Errorf("a mirror that goes meanwhile: exit %d: %s", code, out)
+	}
+	for _, ws := range []string{"ws1", "ws2"} {
+		if _, err := os.Stat(filepath.Join(n.root, "workspaces", ws)); !os.IsNotExist(err) {
+			t.Errorf("%s looks filled: %v", ws, err)
+		}
+	}
+}
+
 func TestOtherFillings(t *testing.T) {
 	t.Parallel()
 	n := estate(t)

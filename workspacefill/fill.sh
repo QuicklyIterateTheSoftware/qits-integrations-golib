@@ -71,7 +71,7 @@ submodule() {
 }
 
 submodules() {
-  [ -f "$1/.gitmodules" ] || return 0
+  git config -f "$1/.gitmodules" --get-regexp '^submodule\..*\.path$' > /dev/null 2>&1 || return 0 # none
   git config -f "$1/.gitmodules" --null --get-regexp '^submodule\..*\.path$' |
     while IFS= read -r -d '' entry; do
       [[ ${entry#*$'\n'} != -* ]] || continue # git takes such a path for an option and ignores it
@@ -97,6 +97,9 @@ part=$root/workspaces/.$workspace.part
 mkdir -p "$part/base"
 while [ $# -ge 3 ]; do
   if ! git -C "$mirror/$1/$3.git" rev-parse -q --verify 'HEAD^{commit}' > /dev/null; then
+    # Only a repository that is there and empty is left out: a mirror that is being reset holds nothing either.
+    refs=$(git -C "$mirror/$1/$3.git" for-each-ref --count=1) && [ -z "$refs" ] ||
+      { echo "the mirror does not hold a head of $1/$3" >&2; exit 3; }
     echo "left out: $1/$3 has no commit yet" >&2
     shift 3
     continue
