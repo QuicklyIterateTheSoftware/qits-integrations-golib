@@ -294,7 +294,7 @@ func takePortOnceInitdbRan(t *testing.T, dir string, port int) <-chan io.Closer 
 	go func() {
 		deadline := time.Now().Add(time.Minute)
 		for time.Now().Before(deadline) {
-			if _, err := os.Stat(filepath.Join(dir, "data", "PG_VERSION")); err == nil {
+			if _, err := os.Stat(filepath.Join(chooseData(dir), "PG_VERSION")); err == nil {
 				d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}}
 				conn, err := d.Dial("tcp", peer.Addr().String())
 				if err != nil {
@@ -311,6 +311,19 @@ func takePortOnceInitdbRan(t *testing.T, dir string, port int) <-chan io.Closer 
 		taken <- peer
 	}()
 	return taken
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names
 }
 
 type closers []io.Closer
@@ -366,8 +379,10 @@ func TestStartLeavesAPortTakenBeforePostgresBinds(t *testing.T) {
 	}
 	conn.Close(ctx)
 	// The first attempt left nothing behind.
-	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
-		t.Fatalf("the server directory holds %v, want data, runtime and binaries", entries)
+	for _, entry := range dirNames(t, dir) {
+		if entry != "runtime" && entry != "binaries" && filepath.Join(dir, entry) != s.data {
+			t.Errorf("the server directory holds %s", entry)
+		}
 	}
 }
 
@@ -401,7 +416,7 @@ func TestReachableChecksTheServerIsItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newServer(t.TempDir(), refused, "x")
+	s := newServer(t.TempDir(), t.TempDir(), refused, "x")
 	s.admin += "&connect_timeout=5"
 	if err := s.reachable(); err == nil || !strings.Contains(err.Error(), "does not answer its DSN") {
 		t.Fatal(err)
@@ -419,8 +434,7 @@ func TestReachableChecksTheServerIsItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	other = own
-	other.dir = t.TempDir()
-	os.Mkdir(filepath.Join(other.dir, "data"), 0o700)
+	other.data = t.TempDir()
 	if err := other.reachable(); err == nil || !strings.Contains(err.Error(), "reaches another Postgres, with data directory") {
 		t.Fatal(err)
 	}

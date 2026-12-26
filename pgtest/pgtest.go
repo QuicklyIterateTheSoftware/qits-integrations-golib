@@ -67,7 +67,7 @@ const noDownload = "file:///pgtest-never-downloads"
 // protocol names the shared server's files and start parameters. Bump it
 // whenever either changes, so two versions of pgtest never attach to each
 // other's server.
-const protocol = "1"
+const protocol = "2"
 
 // envDSN names a server pgtest uses instead of starting one: a superuser (or
 // CREATEDB) connection string, postgres://….
@@ -103,8 +103,12 @@ func randomHex() string {
 type server struct {
 	admin    string // its postgres database, as the superuser
 	dir      string // the shared server's directory; "" for QITS_PGTEST_DSN's
+	data     string // its data directory: dir/data, or memoryData(dir)
 	port     int
 	instance string // the random qits_pgtest.instance it was started with
+	kills    int64  // oomKills when it was started
+	limit    int64  // the most its data may take: maxData
+	watch    *watch // set while this process is attached to it
 }
 
 // Run runs the package's tests, then drops the process's database and leaves
@@ -140,7 +144,7 @@ func DSN(t testing.TB) string {
 	if procDB == "" {
 		name := "pgtest_" + pgtestProc
 		if err := createDatabase(s.admin, name); err != nil {
-			t.Fatalf("pgtest: %v", err)
+			t.Fatalf("pgtest: %v", s.explain(err))
 		}
 		procDB = name
 	}
@@ -157,17 +161,17 @@ func Database(t testing.TB, migrate func(ctx context.Context, dsn string) error)
 	s := shared(t)
 	name := fmt.Sprintf("pgtest_%s_%d", pgtestProc, seq.Add(1))
 	if err := createDatabase(s.admin, name); err != nil {
-		t.Fatalf("pgtest: %v", err)
+		t.Fatalf("pgtest: %v", s.explain(err))
 	}
 	t.Cleanup(func() {
 		if err := dropDatabase(s.admin, name); err != nil {
-			t.Logf("pgtest: %v", err)
+			t.Logf("pgtest: %v", s.explain(err))
 		}
 	})
 	dsn := s.dsnFor(name)
 	if migrate != nil {
 		if err := migrate(context.Background(), dsn); err != nil {
-			t.Fatalf("pgtest: migrating database %s: %v", name, err)
+			t.Fatalf("pgtest: migrating database %s: %v", name, s.explain(err))
 		}
 	}
 	return dsn
@@ -232,6 +236,32 @@ func stateDir() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("qits-pgtest-%d", os.Getuid()), Version+"-p"+protocol)
 }
 
+// memoryDir is the memory file system a server's data goes to.
+const memoryDir = "/dev/shm"
+
+// minMemory is the free space memoryDir must have to take a server's data:
+// more than docker's default 64 MiB, less than the 1 GiB a release step has.
+const minMemory = 768 << 20
+
+// memoryData is where the server of dir keeps its data in memory. Its name
+// comes from dir alone, so any process finds what a crashed one left.
+func memoryData(dir string) string {
+	sum := sha256.Sum256([]byte(dir))
+	return filepath.Join(memoryDir, fmt.Sprintf("qits-pgtest-%d-%s", os.Getuid(), hex.EncodeToString(sum[:8])))
+}
+
+// chooseData is the data directory for a new server in dir: in memory where
+// there is room, else on the disk. fsync=off does not keep the data off the
+// disk: the kernel still writes it, gigabytes in a run (qits-5442).
+func chooseData(dir string) string { return chooseDataFor(dir, minMemory) }
+
+func chooseDataFor(dir string, atLeast uint64) string {
+	if free, ok := freeMemory(); ok && free >= atLeast {
+		return memoryData(dir)
+	}
+	return filepath.Join(dir, "data")
+}
+
 // controlWait is how long attach and leave wait for control.lock: three start
 // attempts of 60 seconds, and a margin.
 var controlWait = 4 * time.Minute
@@ -278,6 +308,9 @@ func attach(dir string, logs io.Writer) (*server, error) {
 		}
 		if err != nil {
 			f.Close()
+			if why, readErr := os.ReadFile(filepath.Join(dir, diedFile)); readErr == nil {
+				return nil, errors.New(string(why))
+			}
 			return nil, fmt.Errorf("the shared Postgres in %s has members but cannot be joined: %w", dir, err)
 		}
 	default:
@@ -291,6 +324,7 @@ func attach(dir string, logs io.Writer) (*server, error) {
 		return nil, fmt.Errorf("locking %s: %w", f.Name(), err)
 	}
 	members = f
+	s.startWatch()
 	return s, nil
 }
 
@@ -303,6 +337,10 @@ func leave() error {
 		return nil
 	}
 	var errs []error
+	if why := s.stopWatch(); why != "" {
+		errs = append(errs, errors.New(why))
+		procDB = ""
+	}
 	if procDB != "" {
 		if err := dropDatabase(s.admin, procDB); err != nil {
 			errs = append(errs, err)
@@ -388,10 +426,11 @@ type state struct {
 	Port     int    `json:"port"`
 	Instance string `json:"instance"`
 	DataDir  string `json:"dataDir"`
+	Kills    int64  `json:"kills"`
 }
 
 func (s *server) record() error {
-	raw, err := json.Marshal(state{Port: s.port, Instance: s.instance, DataDir: filepath.Join(s.dir, "data")})
+	raw, err := json.Marshal(state{Port: s.port, Instance: s.instance, DataDir: s.data, Kills: s.kills})
 	if err != nil {
 		return err
 	}
@@ -411,13 +450,17 @@ func recorded(dir string) (*server, error) {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, "server.json"), err)
 	}
-	return newServer(dir, st.Port, st.Instance), nil
+	s := newServer(dir, st.DataDir, st.Port, st.Instance)
+	s.kills = st.Kills
+	return s, nil
 }
 
-func newServer(dir string, port int, instance string) *server {
+func newServer(dir, data string, port int, instance string) *server {
 	return &server{
 		admin:    fmt.Sprintf("postgres://postgres:postgres@127.0.0.1:%d/postgres?sslmode=disable", port),
 		dir:      dir,
+		data:     data,
+		limit:    maxData,
 		port:     port,
 		instance: instance,
 	}
@@ -463,6 +506,10 @@ func startParameters(instance string) map[string]string {
 		// disk: a package that makes hundreds of schemas runs in about half
 		// the time.
 		"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off",
+		// Little WAL (32 MB, not 1 GB) and few shared buffers (16 MB, not
+		// 128): the data directory is in memory where it fits. Checkpoints
+		// cost nothing without fsync.
+		"max_wal_size": "32MB", "min_wal_size": "32MB", "checkpoint_warning": "0", "shared_buffers": "16MB",
 		// Only the address of the DSN, and no unix socket. Another process
 		// can take the port between freePort and the start; with the default
 		// addresses Postgres then starts on ::1 alone and the tests are
@@ -470,25 +517,30 @@ func startParameters(instance string) map[string]string {
 		// fails the start, and the next attempt takes a new port.
 		"listen_addresses": "127.0.0.1", "unix_socket_directories": "",
 		// Dynamic shared memory in files under the data directory, not in
-		// /dev/shm, which a CI container keeps small (SQLSTATE 53100); main
-		// shared memory is anonymous mmap already. Nothing then uses
-		// /dev/shm.
+		// /dev/shm itself, which some containers keep small (SQLSTATE
+		// 53100); main shared memory is anonymous mmap already.
 		"dynamic_shared_memory_type": "mmap",
 		// No parallel workers: tests run many small queries at once, and
 		// parallel plans only multiply processes and shared memory.
 		"max_parallel_workers_per_gather": "0", "max_parallel_maintenance_workers": "0", "max_parallel_workers": "0",
-		// No statistics, so no autovacuum either: the data lives minutes.
-		"track_counts": "off", "autovacuum": "off",
+		// Autovacuum, often and without pauses. Most testkits make a schema
+		// per test in one shared database and drop it, and every dropped
+		// table leaves dead rows in the system catalogs: without a vacuum
+		// they grew to 740 MB in one run (qits-5442). It needs the counts.
+		"track_counts": "on", "autovacuum": "on", "autovacuum_naptime": "1s", "autovacuum_vacuum_cost_delay": "0",
 		// Every package process's pools on one server.
 		"max_connections": "500",
+		// One killed backend ends the whole server, so that its watchers can
+		// free its data and say why, instead of a restart in between.
+		"restart_after_crash": "off",
 		// Who this server is: a joining process checks it, never trusting
 		// a port or a pid alone.
 		"qits_pgtest.instance": instance,
 	}
 }
 
-// start starts a server in dir (data, runtime and binaries under it), on a
-// free port, as a new instance.
+// start starts a server in dir (runtime and binaries under it, its data where
+// chooseData says), on a free port, as a new instance.
 func start(dir string, logs io.Writer) (*server, error) {
 	cache, err := cacheDir()
 	if err != nil {
@@ -519,13 +571,14 @@ func start(dir string, logs io.Writer) (*server, error) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
-		s := newServer(dir, port, randomHex())
+		s := newServer(dir, pickData(dir), port, randomHex())
+		s.kills = oomKills()
 		pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
 			Version(embeddedpostgres.PostgresVersion(Version)).
 			Port(uint32(port)).
 			CachePath(cache).
 			RuntimePath(filepath.Join(dir, "runtime")).
-			DataPath(filepath.Join(dir, "data")).
+			DataPath(s.data).
 			BinariesPath(filepath.Join(dir, "binaries")).
 			BinaryRepositoryURL(noDownload).
 			StartParameters(startParameters(s.instance)).
@@ -535,6 +588,7 @@ func start(dir string, logs io.Writer) (*server, error) {
 			_ = removeServerDirs(dir)
 			continue
 		}
+		s.dieFirst()
 		if last = s.reachable(); last == nil {
 			return s, nil
 		}
@@ -550,6 +604,9 @@ const attempts = 3
 
 // pickPort is freePort; a test replaces it to hand out a taken port.
 var pickPort = freePort
+
+// pickData is chooseData; a test replaces it to put the data on the disk.
+var pickData = chooseData
 
 // reachable connects with the admin DSN, as the tests will, and checks that
 // the server there is this one: its instance and its data directory.
@@ -568,7 +625,7 @@ func (s *server) reachable() error {
 	if instance != s.instance {
 		return fmt.Errorf("the DSN reaches another Postgres, instance %q, not %q", instance, s.instance)
 	}
-	want, err := filepath.EvalSymlinks(filepath.Join(s.dir, "data"))
+	want, err := filepath.EvalSymlinks(s.data)
 	if err != nil {
 		return err
 	}
@@ -576,6 +633,293 @@ func (s *server) reachable() error {
 		return fmt.Errorf("the DSN reaches another Postgres, with data directory %s", dataDir)
 	}
 	return nil
+}
+
+// diedFile, in the server's directory, says why the server died.
+const diedFile = "died.txt"
+
+// watch is one process's look at the server it is attached to.
+type watch struct {
+	stop, done chan struct{}
+	mu         sync.Mutex
+	why        string // why the server died; "" while it lives
+}
+
+// watchEvery is how often a process looks whether its server still runs. A
+// dead server's data still fills the memory until a watcher removes it.
+const watchEvery = 100 * time.Millisecond
+
+// maxData is the most a server's data may take, on the disk too. No suite
+// needs it: the largest one here peaks at half of it. More is test data nobody
+// removes, and the server is stopped with a message that says so.
+const maxData = 512 << 20
+
+// lowMemory is the free space in memoryDir below which a watcher warns.
+const lowMemory = 32 << 20
+
+// startWatch watches the server until stopWatch. When it dies under its
+// tests, its data is removed, which frees the memory, and the reason is
+// printed: the tests themselves only see lost connections.
+func (s *server) startWatch() {
+	pid := postmasterPID(s.data)
+	if pid == 0 {
+		return
+	}
+	w := &watch{stop: make(chan struct{}), done: make(chan struct{})}
+	s.watch = w
+	go func() {
+		defer close(w.done)
+		warned := s.data != memoryData(s.dir)
+		tick := time.NewTicker(watchEvery)
+		defer tick.Stop()
+		var measuring *os.File // held by the one process that measures the data
+		defer func() {
+			if measuring != nil {
+				measuring.Close()
+			}
+		}()
+		for n := 1; ; n++ {
+			select {
+			case <-w.stop:
+				return
+			case <-tick.C:
+			}
+			if !running(pid) {
+				why := s.bury()
+				w.mu.Lock()
+				w.why = why
+				w.mu.Unlock()
+				fmt.Fprintln(os.Stderr, "pgtest:", why)
+				return
+			}
+			if n%10 == 0 {
+				if measuring == nil {
+					measuring, _ = tryLock(filepath.Join(s.dir, "measure.lock"), syscall.LOCK_EX)
+				}
+				if measuring != nil {
+					if size := dirSize(s.data); size > s.limit {
+						s.stopTooLarge(size)
+						continue // the next tick finds it dead
+					}
+				}
+			}
+			if free, ok := freeMemory(); !warned && ok && free < lowMemory {
+				warned = true
+				fmt.Fprintln(os.Stderr, "pgtest:", s.fullMessage())
+			}
+		}
+	}()
+}
+
+// stopWatch ends the watch and returns why the server died, "" when it
+// lives.
+func (s *server) stopWatch() string {
+	if s.watch == nil {
+		return ""
+	}
+	close(s.watch.stop)
+	<-s.watch.done
+	return s.watch.why
+}
+
+// explain is err, or why the server died when that is what caused it.
+func (s *server) explain(err error) error {
+	if s.watch == nil {
+		return err
+	}
+	// The watcher needs a moment to see a server that died just now.
+	for i := 0; i < 5; i++ {
+		s.watch.mu.Lock()
+		why := s.watch.why
+		s.watch.mu.Unlock()
+		if why != "" {
+			return fmt.Errorf("%w\n%s", err, why)
+		}
+		time.Sleep(watchEvery)
+	}
+	if free, ok := freeMemory(); s.data == memoryData(s.dir) && ok && free < lowMemory {
+		return fmt.Errorf("%w\n%s", err, s.fullMessage())
+	}
+	return err
+}
+
+// bury says why the dead server died and removes its data. The first
+// attached process to come writes the reason down; the others read it, as
+// the data it is told from is gone then.
+func (s *server) bury() string {
+	why := s.deathMessage()
+	file := filepath.Join(s.dir, diedFile)
+	tmp := file + "." + pgtestProc
+	if err := os.WriteFile(tmp, []byte(why), 0o600); err == nil {
+		if os.Link(tmp, file) != nil {
+			if first, err := os.ReadFile(file); err == nil {
+				why = string(first)
+			}
+		}
+		os.Remove(tmp)
+	}
+	os.RemoveAll(s.data)
+	return why
+}
+
+// stopTooLarge writes down that the data passed the limit, and whose it is,
+// and stops the server.
+func (s *server) stopTooLarge(size int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	largest := ""
+	if conn, err := pgx.Connect(ctx, s.admin); err == nil {
+		var name string
+		var bytes int64
+		if conn.QueryRow(ctx, "SELECT datname, pg_database_size(oid) FROM pg_database ORDER BY 2 DESC LIMIT 1").Scan(&name, &bytes) == nil {
+			largest = fmt.Sprintf(" The largest database is %s with %d MB.", name, bytes>>20)
+		}
+		conn.Close(ctx)
+	}
+	why := fmt.Sprintf("TOO MUCH TEST DATA: the test Postgres's data grew to %d MB, over pgtest's limit of %d MB, so pgtest stopped it."+
+		" The connection errors of the tests come from this.%s"+
+		" To fix it, look for tests that do not drop their schema or database, or that insert far more rows than they check.",
+		size>>20, s.limit>>20, largest)
+	_ = os.WriteFile(filepath.Join(s.dir, diedFile), []byte(why), 0o600)
+	pgCtl := filepath.Join(s.dir, "binaries", "bin", "pg_ctl")
+	_ = exec.Command(pgCtl, "stop", "-w", "-m", "immediate", "-D", s.data).Run()
+}
+
+func (s *server) deathMessage() string {
+	const after = " The connection errors of the tests come from this."
+	if kills := oomKills(); kills > s.kills {
+		where := "on the disk"
+		if s.data == memoryData(s.dir) {
+			where = "in memory (" + memoryDir + "), which counts as used memory"
+		}
+		return fmt.Sprintf("OUT OF MEMORY: the kernel killed the test Postgres, because %s ran out of memory."+after+
+			" Its data was %d MB, %s. pgtest gives Postgres the highest OOM score, so that it dies before the compiler and the tests."+
+			" To fix it, give the step or container more memory, or run fewer packages at once (go test -p 2).",
+			memoryLimit(), dirSize(s.data)>>20, where)
+	}
+	if free, ok := freeMemory(); s.data == memoryData(s.dir) && ok && free < lowMemory {
+		return "The test Postgres stopped." + after + " " + s.fullMessage()
+	}
+	return "The test Postgres stopped while tests still used it." + after +
+		" It was not killed for lack of memory, and its data directory was not full: look for a test or a command that stops Postgres processes."
+}
+
+func (s *server) fullMessage() string {
+	return fmt.Sprintf("NO SPACE LEFT: %s, the memory file system that holds the test Postgres's data, is (almost) full; the data is %d MB."+
+		" Queries fail with SQLSTATE 53100. To fix it, start the container with a larger --shm-size, drop databases earlier, or run fewer packages at once (go test -p 2).",
+		memoryDir, dirSize(s.data)>>20)
+}
+
+// dieFirst gives the server's processes the highest OOM score: when memory
+// runs out, the kernel kills them, and not the compiler, the tests or the
+// agent beside them. Later backends inherit it. Linux only; raising a score
+// needs no right, and failing to is no reason to fail the tests.
+func (s *server) dieFirst() {
+	pid := postmasterPID(s.data)
+	if pid == 0 {
+		return
+	}
+	first := func(pid int) {
+		_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("1000"), 0)
+	}
+	first(pid) // before its children are listed, so none is missed
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, stat := range stats {
+		raw, err := os.ReadFile(stat)
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ppid …
+		if f := strings.Fields(afterComm(raw)); len(f) > 1 && f[1] == strconv.Itoa(pid) {
+			if child, err := strconv.Atoi(filepath.Base(filepath.Dir(stat))); err == nil {
+				first(child)
+			}
+		}
+	}
+}
+
+// afterComm is a /proc stat line behind the command name, which may itself
+// hold spaces and brackets.
+func afterComm(stat []byte) string {
+	return string(stat[bytes.LastIndexByte(stat, ')')+1:])
+}
+
+// postmasterPID is the pid of the server on data, 0 without one.
+func postmasterPID(data string) int {
+	raw, err := os.ReadFile(filepath.Join(data, "postmaster.pid"))
+	if err != nil {
+		return 0
+	}
+	first, _, _ := strings.Cut(string(raw), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(first))
+	if err != nil || pid <= 1 {
+		return 0
+	}
+	return pid
+}
+
+// running: pid runs, and is no zombie that waits for a reaper, as in a
+// container without an init.
+func running(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return !os.IsNotExist(err) || runtime.GOOS != "linux"
+	}
+	return !strings.HasPrefix(strings.TrimSpace(afterComm(raw)), "Z")
+}
+
+// oomKills counts the processes the kernel killed for lack of memory: in
+// this container, else on this machine. 0 where neither can be read.
+func oomKills() int64 {
+	for _, file := range []string{"/sys/fs/cgroup/memory.events", "/proc/vmstat"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if v, ok := strings.CutPrefix(line, "oom_kill "); ok {
+				n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// memoryLimit names what ran out of memory, with its limit where it has one.
+func memoryLimit() string {
+	raw, err := os.ReadFile("/sys/fs/cgroup/memory.max")
+	if n, parseErr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err == nil && parseErr == nil {
+		return fmt.Sprintf("this container (limit %d MB)", n>>20)
+	}
+	return "this machine or container"
+}
+
+// freeMemory is the free space of memoryDir.
+func freeMemory() (uint64, bool) {
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(memoryDir, &fs); err != nil {
+		return 0, false
+	}
+	return uint64(fs.Bavail) * uint64(fs.Bsize), true
+}
+
+// dirSize is what dir's files take, leaving out what cannot be read.
+func dirSize(dir string) int64 {
+	var n int64
+	_ = filepath.WalkDir(dir, func(_ string, e os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+			n += info.Size()
+		}
+		return nil
+	})
+	return n
 }
 
 // stopServer stops the server in dir at once, if one runs there, and removes
@@ -586,9 +930,12 @@ func (s *server) reachable() error {
 // slot, that failed packages whose tests had all passed (qits-3424). The data
 // is thrown away, so the checkpoint buys nothing.
 func stopServer(dir string) error {
-	data := filepath.Join(dir, "data")
 	var err error
-	if _, statErr := os.Stat(filepath.Join(data, "postmaster.pid")); statErr == nil {
+	// Both places: a crashed process may have left a server in either.
+	for _, data := range []string{filepath.Join(dir, "data"), memoryData(dir)} {
+		if _, statErr := os.Stat(filepath.Join(data, "postmaster.pid")); statErr != nil {
+			continue
+		}
 		pgCtl := filepath.Join(dir, "binaries", "bin", "pg_ctl")
 		out, stopErr := exec.Command(pgCtl, "stop", "-w", "-m", "immediate", "-D", data).CombinedOutput()
 		// A stale postmaster.pid (the server died with its machine's
@@ -604,8 +951,8 @@ func stopServer(dir string) error {
 }
 
 func removeServerDirs(dir string) error {
-	var errs []error
-	for _, name := range []string{"data", "runtime", "binaries", "server.json"} {
+	errs := []error{os.RemoveAll(memoryData(dir))}
+	for _, name := range []string{"data", "runtime", "binaries", "server.json", diedFile} {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, name)))
 	}
 	return errors.Join(errs...)

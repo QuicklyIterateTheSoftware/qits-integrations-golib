@@ -153,7 +153,7 @@ func stateDirIn(tmp string) string {
 // postmaster is the pid in dir's postmaster.pid, 0 without one.
 func postmaster(t *testing.T, dir string) int {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, "data", "postmaster.pid"))
+	raw, err := os.ReadFile(filepath.Join(chooseData(dir), "postmaster.pid"))
 	if os.IsNotExist(err) {
 		return 0
 	}
@@ -200,6 +200,9 @@ func stopped(t *testing.T, dir string, pid int) {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Errorf("%s is still there: %v", name, err)
 		}
+	}
+	if _, err := os.Stat(memoryData(dir)); !os.IsNotExist(err) {
+		t.Errorf("the data in memory is still there: %v", err)
 	}
 }
 
@@ -478,8 +481,8 @@ func TestDSNIsTheProcesssOwnDatabase(t *testing.T) {
 	}
 }
 
-// The server is started frugal: no /dev/shm, no parallel workers, no
-// statistics, nothing waits for the disk.
+// The server is started frugal: little WAL, no parallel workers,
+// catalogs kept small, nothing waits for the disk.
 func TestTheServerStartsFrugal(t *testing.T) {
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, DSN(t))
@@ -493,12 +496,15 @@ func TestTheServerStartsFrugal(t *testing.T) {
 		"max_parallel_workers_per_gather":  "0",
 		"max_parallel_maintenance_workers": "0",
 		"max_parallel_workers":             "0",
-		"track_counts":                     "off",
-		"autovacuum":                       "off",
+		"track_counts":                     "on",
+		"autovacuum":                       "on",
 		"fsync":                            "off",
 		"synchronous_commit":               "off",
 		"full_page_writes":                 "off",
 		"max_connections":                  "500",
+		"max_wal_size":                     "32MB",
+		"shared_buffers":                   "16MB",
+		"restart_after_crash":              "off",
 	} {
 		var got string
 		if err := conn.QueryRow(ctx, "SELECT current_setting($1)", name).Scan(&got); err != nil {

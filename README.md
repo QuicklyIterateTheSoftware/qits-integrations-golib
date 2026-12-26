@@ -962,12 +962,28 @@ func TestSomething(t *testing.T) {
   server, and when the last one was killed, the next process to attach finds
   no members, stops the orphaned server and starts a fresh one. A serial run
   (`-p 1`) starts one server per package, as before. Unix only.
+- **The data is in memory** (qits-5442): in `/dev/shm/qits-pgtest-<uid>-<hash>`
+  where `/dev/shm` has at least 768 MB free, else in the server's directory on
+  the disk. `fsync=off` alone still writes everything to the disk, gigabytes in
+  a run. The data counts as used memory of the container. Start a container
+  with `--shm-size 1g`: docker's default of 64 MB means the disk.
+- **Postgres dies first, and says why.** Its processes have the highest OOM
+  score (`oom_score_adj` 1000), so the kernel kills them before the compiler
+  and the tests. Each attached process watches the server. When it dies under
+  its tests, they remove its data, which frees the memory, and print the
+  reason: `OUT OF MEMORY`, `NO SPACE LEFT` or neither, with what to do. The
+  package fails with that reason.
+- **At most 512 MB of data**, on the disk too. Above it pgtest stops the
+  server with `TOO MUCH TEST DATA` and names the largest database: some test
+  does not remove what it made.
 - **The server is frugal.** `fsync`, `synchronous_commit` and
-  `full_page_writes` off; `dynamic_shared_memory_type=mmap` (no `/dev/shm` at
-  all, main shared memory being anonymous mmap); no parallel workers;
-  `track_counts` and `autovacuum` off; `max_connections=500`, for every
-  package's pools on one server; `127.0.0.1` only, no unix socket. A testkit
-  needs no `ALTER SYSTEM` tuning of its own.
+  `full_page_writes` off; at most about 32 MB of WAL;
+  16 MB of shared buffers;
+  `dynamic_shared_memory_type=mmap`; no parallel workers; autovacuum every
+  second, because each dropped test schema leaves dead rows in the system
+  catalogs; `max_connections=500`, for every package's pools on one server;
+  `127.0.0.1` only, no unix socket. A testkit needs no `ALTER SYSTEM` tuning
+  of its own.
 - **`QITS_PGTEST_DSN`** names a Postgres to use instead: a superuser (or
   `CREATEDB`) `postgres://` URL. pgtest then starts, locks, tunes and stops
   nothing; `DSN`, `Database` and `AdminDSN` hand out databases on that server
