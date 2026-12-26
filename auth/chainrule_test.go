@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,6 +50,30 @@ func TestPlainServiceClient(t *testing.T) {
 	var none *Claims
 	if none.PlainServiceClient() {
 		t.Fatal("nil claims are no service client")
+	}
+}
+
+// TestServiceProject reads the project of a service as qits-idp writes it (qits-5401).
+func TestServiceProject(t *testing.T) {
+	idp := newFakeIdp(t)
+	v := &Validator{IdpURL: idp.issuer()}
+	for _, want := range []string{"nodes", ""} {
+		token := idp.mint(t, []string{RoleSystem}, time.Hour, func(c *Claims) { c.ServiceProject = want })
+		payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if got, has := raw["service_project"]; has != (want != "") || has && got != want {
+			t.Fatalf("the token has %v", raw)
+		}
+		claims, err := v.Validate(context.Background(), token)
+		if err != nil || claims.ServiceProject != want {
+			t.Fatalf("%+v %v, want %q", claims, err, want)
+		}
 	}
 }
 

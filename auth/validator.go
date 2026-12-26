@@ -27,6 +27,11 @@ type Claims struct {
 	CredentialType string `json:"credential_type,omitempty"`
 	// ContextKind is set by the idp for an agent's or a desk's token.
 	ContextKind string `json:"context_kind,omitempty"`
+	// ServiceProject is the project, by its slug, that the calling service belongs
+	// to. qits-idp puts it only into a service client's own token (qits-5401): it is
+	// empty for a person, an agent, a workspace, an exchanged token and a service
+	// whose project is not known. It says who asks, and gives no right by itself.
+	ServiceProject string `json:"service_project,omitempty"`
 	// Act is the RFC 8693 actor claim of a token exchanged for someone, as
 	// raw JSON; empty when the token was not exchanged.
 	Act json.RawMessage `json:"act,omitempty"`

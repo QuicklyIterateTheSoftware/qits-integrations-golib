@@ -117,7 +117,8 @@ the trace, the caller, the causation id and the chain headers go with it.
 - `Middleware(roles...)`: 401 without a valid bearer, 403 when none of the
   roles is in the `groups` claim, 503 when the idp cannot be reached.
   `qits:system` is admitted to every API (owner ruling, qits-3092). The claims
-  are on the context: `auth.ClaimsFrom(ctx)`.
+  are on the context: `auth.ClaimsFrom(ctx)`. `Claims.ServiceProject` is the slug of the project the
+  calling service belongs to; it is empty for every other caller (qits-5401).
 
 ### Reached without the edge (qits-3260)
 
