@@ -552,6 +552,9 @@ func (a Argv) VolumeCreate(ns LabelNamespace, spec VolumeSpec, labels map[string
 	for _, k := range sortedKeys(all) {
 		argv = append(argv, "--label", k+"="+all[k])
 	}
+	if spec.Directory != "" {
+		argv = append(argv, "--driver", "local", "--opt", "type=none", "--opt", "o=bind", "--opt", "device="+spec.Directory)
+	}
 	return append(argv, spec.Name), nil
 }
 

@@ -1203,3 +1203,19 @@ func TestAHostileRefNeverReachesALabel(t *testing.T) {
 
 // Java: DockerArgvTest.devicesAndGroupsAreImmutableCopiesAndDefaultEmpty is not ported: a Go
 // ContainerSpec is a value whose slices the caller owns, there is no builder to copy from.
+
+// qits-5400: a volume that is a directory of the host, and only one below /srv.
+func TestAVolumeCanBeADirectoryBelowSrv(t *testing.T) {
+	argv, err := dockerArgv.VolumeCreate(argvCS, VolumeSpec{Name: "v", Directory: "/srv/qits/mirror/githost"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(argv, " "), "volume create --driver local --opt type=none --opt o=bind --opt device=/srv/qits/mirror/githost v"; !strings.HasSuffix(got, want) {
+		t.Fatalf("got %s", got)
+	}
+	for _, directory := range []string{"/", "/srv", "/srv/", "/etc", "/srvx/a", "srv/qits", "/srv/../etc", "/srv/qits/..", "/srv//qits", "/srv/qits/", "/srv/a,b", "/srv/a b", "/srv/a\n", "/srv/.ssh"} {
+		if _, err := dockerArgv.VolumeCreate(argvCS, VolumeSpec{Name: "v", Directory: directory}, nil); !errors.Is(err, ErrRefused) {
+			t.Errorf("%q: %v", directory, err)
+		}
+	}
+}

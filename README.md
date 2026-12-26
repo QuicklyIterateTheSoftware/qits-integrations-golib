@@ -2042,7 +2042,8 @@ qits-bootstrap-cli or qits-platform-access call come with their own ports.
   refusal is a `*RefusedError` (`errors.Is(err, docker.ErrRefused)`) with the
   Java message, and no argv. `Run`/`Create` take a `ContainerSpec`, a
   `LabelNamespace`, a `LifecyclePolicy` and `CreateOptions` (socket group,
-  volume views, user namespaces); `HostRun` renders a `HostRunSpec`; `Exec` is
+  volume views, user namespaces); a `VolumeSpec` can be a directory of the host,
+  only below `/srv`; `HostRun` renders a `HostRunSpec`; `Exec` is
   the runner's exec relay. The tests assert every argv whole.
 - **Processes**: `Run` (merged output, bounded tail), `Stream` (each line to a
   callback, nothing kept) and `RunSeparate` (stdout from its head up to a cap,

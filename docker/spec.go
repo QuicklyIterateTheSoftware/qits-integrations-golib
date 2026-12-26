@@ -3,6 +3,7 @@ package docker
 import (
 	_ "embed"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -194,12 +195,22 @@ func each(values []string, belt func(string) (string, error)) error {
 type VolumeSpec struct {
 	Name        string
 	ExtraLabels map[string]string
+	// Directory is the directory of the host that the volume is, "" for one of docker's own. It has to
+	// exist when a container mounts the volume. Only one below /srv is taken: a volume of any other would open
+	// the host to whoever mounts it. Removing the volume leaves the directory and its files.
+	// Files can be hard-linked between it and whatever else a container sees through a mount above it (qits-5400).
+	Directory string
 }
+
+var volumeDirectory = regexp.MustCompile(`^/srv(/[A-Za-z0-9][A-Za-z0-9._-]*)+$`)
 
 // Validate is the record constructor's belts. Java: VolumeSpec's constructor.
 func (v VolumeSpec) Validate() error {
 	if _, err := RequireVolumeName(v.Name); err != nil {
 		return err
+	}
+	if v.Directory != "" && !volumeDirectory.MatchString(v.Directory) {
+		return refuse("volume directory, it must be below /srv", v.Directory)
 	}
 	_, err := RequireExtraLabels(v.ExtraLabels)
 	return err
