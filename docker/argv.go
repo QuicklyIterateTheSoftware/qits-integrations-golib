@@ -143,6 +143,10 @@ func (a Argv) render(leading []string, ns LabelNamespace, name string, spec Cont
 	if spec.ShmSize != "" {
 		argv = append(argv, "--shm-size", spec.ShmSize)
 	}
+	for _, t := range spec.Tmpfs {
+		// docker mounts one noexec unless told otherwise
+		argv = append(argv, "--tmpfs", t.ContainerPath+":rw,exec,nosuid,nodev,mode=1777,size="+t.Size)
+	}
 	all, err := merged(ns, labels, spec.ExtraLabels)
 	if err != nil {
 		return nil, err

@@ -44,7 +44,15 @@ type ContainerSpec struct {
 	// the groups). It takes only what is used, which counts towards the memory
 	// limit. "" leaves docker's default, 64 MB.
 	ShmSize string
+	// Tmpfs are further directories in memory (qits-5474: --tmpfs, right after
+	// the shared memory).
+	Tmpfs []Tmpfs
 }
+
+// Tmpfs is a directory of a container that is in memory, which every user of
+// it may write to and run programs from. Like ShmSize, Size is a bound: what
+// is used counts towards the memory limit.
+type Tmpfs struct{ ContainerPath, Size string }
 
 // VolumeMount is a named volume at a container path. Java: ContainerSpec.VolumeMount.
 type VolumeMount struct{ VolumeName, ContainerPath string }
@@ -166,11 +174,20 @@ func (s ContainerSpec) Validate() error {
 	if err := each(s.GroupAdd, RequireGroup); err != nil {
 		return err
 	}
-	if s.ShmSize == "" {
-		return nil
+	if s.ShmSize != "" {
+		if _, err := matching("shm size", s.ShmSize, memoryRe); err != nil {
+			return err
+		}
 	}
-	_, err := matching("shm size", s.ShmSize, memoryRe)
-	return err
+	for _, t := range s.Tmpfs {
+		if _, err := RequireContainerPath(t.ContainerPath); err != nil {
+			return err
+		}
+		if _, err := matching("tmpfs size", t.Size, memoryRe); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // user is the spec's user, blank read as unset (Java normalised it so).

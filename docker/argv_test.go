@@ -190,6 +190,27 @@ func TestShmSizeRendersOnlyWhenSetAndIsBelted(t *testing.T) {
 	}
 }
 
+// qits-5474: a directory in memory that programs run from, right after the
+// shared memory's size.
+func TestTmpfsRendersOnlyWhenSetAndIsBelted(t *testing.T) {
+	spec := ciStep()
+	spec.ShmSize = "1g"
+	spec.Tmpfs = []Tmpfs{{ContainerPath: "/go-tmp", Size: "2g"}}
+	argv := renderRun(t, spec, Ephemeral(0))
+	at := slices.Index(argv, "--tmpfs")
+	if at < 0 || argv[at+1] != "/go-tmp:rw,exec,nosuid,nodev,mode=1777,size=2g" || argv[at-1] != "1g" {
+		t.Fatal(argv)
+	}
+	spec.Tmpfs = nil
+	eqArgv(t, renderRun(t, spec, Ephemeral(0)), without(argv, at, at+2))
+	for _, bad := range []Tmpfs{{"/go-tmp", ""}, {"/go-tmp", "2g,mode=0"}, {"go-tmp", "2g"}, {"/go-tmp:exec", "2g"}, {"", "2g"}} {
+		spec.Tmpfs = []Tmpfs{bad}
+		if err := spec.Validate(); !errors.Is(err, ErrRefused) {
+			t.Errorf("tmpfs %q: %v", bad, err)
+		}
+	}
+}
+
 // Java: DockerArgvTest.aSpecWithNoDevicesOrGroupsRendersNeitherFlag
 func TestASpecWithNoDevicesOrGroupsRendersNeitherFlag(t *testing.T) {
 	argv := renderRun(t, ciStep(), Ephemeral(0))
