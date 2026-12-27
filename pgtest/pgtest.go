@@ -908,15 +908,19 @@ func freeMemory() (uint64, bool) {
 	return uint64(fs.Bavail) * uint64(fs.Bsize), true
 }
 
-// dirSize is what dir's files take, leaving out what cannot be read.
+// dirSize is what dir's files take, leaving out what cannot be read. It asks
+// the system, not package os: go test logs each os.Stat of a test and keeps the
+// log in its cache, and one look a second at every file of the server made that
+// 200 MB per package.
 func dirSize(dir string) int64 {
 	var n int64
-	_ = filepath.WalkDir(dir, func(_ string, e os.DirEntry, err error) error {
+	_ = filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
-			n += info.Size()
+		var info syscall.Stat_t
+		if e.Type().IsRegular() && syscall.Lstat(path, &info) == nil {
+			n += info.Size
 		}
 		return nil
 	})
