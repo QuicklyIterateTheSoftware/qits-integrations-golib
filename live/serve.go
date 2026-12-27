@@ -186,6 +186,10 @@ func (o *writer) write(b []byte) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.writing, o.failed = false, err != nil
+	if err == nil {
+		// HTTP/2 ends the stream when the deadline passes, also with nothing to write.
+		_ = o.rc.SetWriteDeadline(time.Time{})
+	}
 	return err
 }
 

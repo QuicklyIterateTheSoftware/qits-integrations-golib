@@ -527,6 +527,27 @@ func TestAStreamThroughAProxy(t *testing.T) {
 	}
 }
 
+// On HTTP/2 the server ends a stream whose write deadline passes, also when
+// nothing is being written: a quiet stream lives on until its ping.
+func TestAQuietStreamOutlivesTheWriteDeadlineOnHTTP2(t *testing.T) {
+	t.Parallel()
+	hub := NewHub(t.Context(), Options{})
+	srv := httptest.NewUnstartedServer(answers(hub, fixed(Subscription{Sees: all})))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	res, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	r := &reader{t: t, res: res, lines: bufio.NewReader(res.Body)}
+	r.want(isReady)
+	time.Sleep(Stall + time.Second)
+	hub.Publish(row("step", "a", 1))
+	r.want(`{"kind":"step","id":"a","row":1}`)
+}
+
 // A stuck write is broken off on HTTP/2 too, where the deadline is the
 // stream's.
 func TestShutdownBreaksAStuckWriteOnHTTP2(t *testing.T) {
