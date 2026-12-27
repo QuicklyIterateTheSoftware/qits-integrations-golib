@@ -85,6 +85,8 @@ var Libraries = []Library{
 		Provider: "qits-certificates-service", Operations: []string{"getPublicCertificate"}},
 	{Name: "toggles.New", Import: "qits-integrations-golib/toggles", Idents: []string{"New", "Client"},
 		Provider: "qits-toggles-service", Operations: []string{"getToggleBoolean"}},
+	// The stream may be any service's, so the use wants an exclusion that says which (qits-5566).
+	{Name: "live.Listen", Import: "qits-integrations-golib/live", Idents: []string{"Listen"}},
 	{Name: "telemetry.Setup", Import: "qits-integrations-golib/telemetry", Idents: []string{"Setup"},
 		Exempt: "the OTLP export to qits-observability is an exporter's protocol, not a REST API; the Java services exclude it too"},
 }

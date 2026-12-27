@@ -107,6 +107,11 @@ test runs or fails (owner ruling).
   `docs/entities.json` follows qits-arch-rules' EntityExposure, formatVersion 2.
   Change them together. The test names `TestEntityDiagram` and
   `TestEntityExposure` are qits-ci's automation contract.
+- **`live` frames have no `event:` and no `id:`.** `@qits/angular`'s event source
+  passes on unnamed frames only, and would send an id back as `Last-Event-ID`.
+  The frames are read by services of other versions and by the web app: add
+  fields and kinds, change none. A frame reaches a subscriber only through its
+  `Sees`, the state's too.
 - **`contracts` is test-only; `apidocs` is not.** `contracts` links pact-go
   (CGO); never import it from code a binary links. Serving belongs in `apidocs`.
 - **The pact report is per interaction.** `contracts` verifies each

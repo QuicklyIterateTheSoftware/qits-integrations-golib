@@ -14,6 +14,7 @@
 //	db         patient postgres connections and migrations
 //	health     /q/health/live and /q/health/ready
 //	ids        UUIDv7 ids
+//	live       a service's live event stream: the hub, and the listener
 //	contracts  pact provider verification with pact-go, and its report
 //	publishes  which events a test published, by name: the bus's observer
 //	docker     the docker CLI as the system runner drives it

@@ -19,6 +19,7 @@ std-lib-first packages.
 | `trust` | The platform CA bundle (ETag, bearer, CA-only check) as an `x509.CertPool`. An optional workload certificate from a CSR. | qits-trust-core |
 | `db` | Patient pgx pool (waits out a postgres restart for up to 14 s), `jdbc:postgresql://` URL parsing, migrations with their own history table. | qits-db-core |
 | `health` | `/q/health/live`, `/q/health/ready` and `/q/health`, with pluggable checks. | SmallRye Health |
+| `live` | A service's live event stream (qits-5566): a `Hub` that serves the present rows and then each change as server-sent events, scoped for each subscriber, and `Listen`, which reads such a stream from another service. See [live](#live). | none (qits-5566) |
 | `ids` | UUIDv7 ids, monotonic within the process. | qits-id-core |
 | `refs` | One parser for mentions (`@desk`) and logical ids (`qits-3639`, `qits-ci-service-rr-12`, `qits-i-12`, `idea:<uuid>`), with a registry: a new id kind is one `Register` call. Skips code spans and fenced blocks. | qits-3639 |
 | `publishes` | For tests only: which events a piece of a test published, by name. `Recorder` is the event bus's publish observer, with a window (`Start`, `Stop`); the golden-master replay records each request's publishes with it. | qits-eventstream's `PublishObserver`, qits-eventstream-contracts' `PublishedEvents` |
@@ -1074,6 +1075,70 @@ its checks in parallel with a 5 s timeout each and answers SmallRye's body
 (`{"status":"UP","checks":[…]}`), 200 when all are UP and 503 otherwise. Keep
 liveness checks local: a database that is down is a reason not to take
 traffic, not a reason to restart.
+
+## live
+
+For what changes too often for qits-events, such as the steps of a build or the
+memory of a lease: the service that has the rows tells them to whoever has a
+stream open. What another part acts on later stays on qits-events; this stream
+keeps nothing. The package's documentation has an example for each use.
+
+**Serving.** One `Hub` for the service, made with the context the service shuts down with:
+
+```go
+hub := live.NewHub(ctx, live.Options{})
+
+// after the commit, wherever a lease is written
+hub.Publish(live.Frame{Kind: "lease", ID: l.ID, Row: l, Rev: l.Version, Scope: l.OwnerApp})
+hub.Publish(live.Frame{Kind: "lease", ID: l.ID, Gone: true, Rev: l.Version})
+// for lists: only which rows to read again, at most one frame a second
+hub.Touch("requests", project, "qits-x-rr-1", "qits-x-rr-2")
+
+// the handler of an operation with x-qits-raw and text/event-stream
+err := hub.Serve(w, r, live.Subscription{Sees: mayHave, State: readRows, Until: tokenExpiry})
+```
+
+- The reader gets the present rows, `ready`, and each change. After a reconnect it gets the same
+  again; a row that is missing from the state has ended.
+- `Sees` is asked about every frame, those of `State` too. A row that leaves a subscriber's scope is
+  `gone` for it. Nobody is told of a row they never had.
+- For each connection the hub keeps the newest unsent frame of a row, so a slow reader misses states
+  in between, never the last one, and no publisher waits. A write that takes 10 s ends the stream.
+- `Rev` must grow with each change of a row. Without it a frame that was read earlier but published
+  later wins.
+- Two instances run during a deployment, and `Publish` reaches the streams of its own only.
+  `Options.Look` is called every 5 s while somebody is connected and publishes what changed in the
+  database since the given time.
+- `Serve` returns an error only while nothing is written: `ErrTooMany` and `ErrClosed` are a 503.
+- A middleware that wraps the `ResponseWriter` needs `Unwrap`, or the stream is not flushed.
+
+**The frames** are unnamed server-sent events with one JSON object each, which the web app's
+`EVENT_SOURCE` reads as it is:
+
+| Data | Meaning |
+|---|---|
+| `{"kind":"lease","id":"…","row":{…}}` | the row, new or changed |
+| `{"kind":"lease","id":"…","gone":true}` | the row ended |
+| `{"kind":"requests","ids":["…"]}` | these changed (`Touch`) |
+| `{"kind":"ready"}` | the present state is complete |
+| `{"kind":"ping"}` | every 25 s |
+
+`EVENT_SOURCE` reconnects when a stream ends, and gives up for good on any answer but 2xx, such as
+the 503 of a service that shuts down. A page opens it again itself when it is `CLOSED`.
+
+**Listening.** `Listen` blocks until its context ends:
+
+```go
+go live.Listen(ctx, live.ListenOptions{
+	URL: base + "/system/api/live", HTTP: httpx.NewClient(tokens),
+	Frame: put, Ready: endAllThatAreMissing, Lost: markStale,
+})
+```
+
+It connects again after 0.5 to 1 s, and up to 30 s later while that fails. It leaves a connection
+that says nothing for 60 s. A 404, or a web page instead of a stream, is an older service: `Lost`
+gets `ErrNotSupported`, and it asks again after 30 to 60 s. The call guard (`contracts.Guard`) wants
+an exclusion for `live.Listen` that names the service.
 
 ## ids
 
