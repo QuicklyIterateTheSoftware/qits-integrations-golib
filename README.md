@@ -427,8 +427,14 @@ go func() { errs <- publicclaim.ServeIngress(ctx, publicclaim.Options{Prefixes: 
   or nothing, and a path counts only once a person has approved it.
 - Host and port come from the deployer: `QITS_PUBLIC_ENDPOINT_HOST` and `QITS_PUBLIC_ENDPOINT_PORT`.
   Without both, `ServeIngress` logs one line and returns nil. With only one it returns an error.
-- `Handler` sees `<host>:<port>` as `Host` and `X-Forwarded-Host`. Build a redirect to the own host
-  from one of them: the ingress drops one that does not name the port.
+- `Handler` sees the host and port the client named, in `Host` and `X-Forwarded-Host`. Build a
+  redirect or a download URL on the own host from one of them: the ingress drops a redirect to
+  another port, and installed clients refuse a download from another host than the one they asked.
+- The ingress may be hostile, so only a closed list passes: `<project>.public.<domain>` and, for
+  the project `qits`, its old name `public.qits.<domain>`, in lower case, with no port, `:443` (left out for
+  `Handler`) or `:8443`. For any other `Host`, `Handler` sees the host and port of the deployer.
+  `X-Forwarded-Host` from the ingress is never read; `X-Forwarded-Port` and `Forwarded` are dropped.
+- If you set `PublicHost`, `Handler` sees that for every request.
 - The protocol name is `public-ingress/1`. All else is as described here for qits-public.
 - The two share nothing but what you pass in. Each has its own sessions, backoff, drain and stream
   cap, so a service with both can hold twice `MaxStreams`. Set it lower if memory is tight.
@@ -518,7 +524,8 @@ client parses each request itself and checks it before `Handler` sees it:
   public caller or qits-public sends: put no `SessionGate` or `Normalizer`
   in front of `Handler` expecting to find a user there. Then the client sets `Host` and
   `X-Forwarded-Host` to `PublicHost` (default `ServerName`, the public
-  name), `X-Forwarded-Proto: https`, and `X-Qits-Public-Prefix` to the
+  name; with `ServeIngress` the host the client named, if it is on the list
+  [above](#the-public-ingress)), `X-Forwarded-Proto: https`, and `X-Qits-Public-Prefix` to the
   claimed prefix the path matched. `X-Qits-Public-Prefix` is on every public
   request and qits-public cannot forge it: it marks a request from the
   public internet.

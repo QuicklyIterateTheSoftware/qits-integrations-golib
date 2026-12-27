@@ -42,8 +42,13 @@ var (
 // without both it does nothing and returns nil at once. It returns an error
 // at once when only one is set, or one is not usable.
 //
-// Handler sees <host>:<port> as Host and X-Forwarded-Host (Options.PublicHost
-// overrides it), because a redirect of a service has to name the port.
+// Handler sees the host and port the client named, in Host and
+// X-Forwarded-Host, because installed clients refuse a download whose URL
+// names another host than the one they asked. The ingress may be hostile, so
+// only a closed list passes: the public host <project>.public.<domain> and its
+// alias, public.qits.<domain> for the project qits, in lower case, with no port, 443 or 8443
+// (443 is left out). For any other value Handler sees the host and port of the
+// deployer. If Options.PublicHost is set, Handler sees that for every request.
 //
 // It shares nothing with a Serve in the same process: each has its own
 // sessions, backoff, stream cap and drain.
@@ -64,6 +69,9 @@ func ServeIngress(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	if opts.PublicHost == "" { // the caller's own, not the default of atEndpoint
+		c.hosts = ingressHosts(host)
+	}
 	c.run(ctx)
 	return nil
 }
@@ -83,6 +91,36 @@ func atEndpoint(opts Options, host, port string) Options {
 		}
 	}
 	return opts
+}
+
+// ingressPort is the port of the ingress beside DefaultPort. It stays open for
+// join lines and agents that name it (qits-5347).
+const ingressPort = "8443"
+
+// ingressHosts are the Host values the ingress may pass on for the public host
+// host, each with how Handler sees it: without port 443, as clients write it.
+func ingressHosts(host string) map[string]string {
+	hosts := map[string]string{}
+	for _, name := range []string{host, aliasOf(host)} {
+		if name == "" {
+			continue
+		}
+		hosts[name] = name
+		hosts[name+":"+DefaultPort] = name
+		hosts[name+":"+ingressPort] = name + ":" + ingressPort
+	}
+	return hosts
+}
+
+// aliasOf is the old name public.qits.<domain> of the public host
+// qits.public.<domain>, or "" for any other host. Only qits ever had one, and
+// isPublicHost of package auth knows no other. qits-4989 removes it.
+func aliasOf(host string) string {
+	domain, ok := strings.CutPrefix(host, "qits."+publicHostLabel+".")
+	if !ok || domain == "" {
+		return ""
+	}
+	return publicHostLabel + ".qits." + domain
 }
 
 var endpointHost = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+$`)

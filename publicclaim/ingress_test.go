@@ -227,3 +227,159 @@ func TestTheLogNamesTheIngress(t *testing.T) {
 		t.Errorf("log: %s", s)
 	}
 }
+
+// oldName is the alias of ingressName.
+const oldName = "public.qits.example.test"
+
+func TestOnlyThePublicHostOfQitsHasAnAlias(t *testing.T) {
+	for host, want := range map[string]string{
+		ingressName:                  oldName,
+		"nodes.public.example.test":  "",
+		"qits.public.test":           "public.qits.test",
+		"qits.public":                "",
+		"public.example.test":        "",
+		"a.qits.public.example.test": "",
+		"qits.publicity.example":     "",
+		"qits.example.test":          "",
+	} {
+		if got := aliasOf(host); got != want {
+			t.Errorf("%s: %q, want %q", host, got, want)
+		}
+		if n, want := len(ingressHosts(host)), map[bool]int{true: 3, false: 6}[want == ""]; n != want {
+			t.Errorf("%s: %d values pass, want %d", host, n, want)
+		}
+	}
+}
+
+// seenHosts is a handler that keeps the requests it got.
+type seenHosts chan *http.Request
+
+func (s seenHosts) ServeHTTP(_ http.ResponseWriter, r *http.Request) { s <- r }
+
+// sees sends a raw request over f's session and returns the Host the handler
+// saw, or "" when none came. The other forwarded headers must agree with it.
+func (s seenHosts) sees(t *testing.T, f *fakePublic, raw string) string {
+	t.Helper()
+	code := status((&hostileHost{ys: f.pick().ys}).send(t, raw))
+	select {
+	case r := <-s:
+		if got := r.Header.Values("X-Forwarded-Host"); len(got) != 1 || got[0] != r.Host {
+			t.Errorf("X-Forwarded-Host %q beside Host %q", got, r.Host)
+		}
+		for _, n := range []string{"X-Forwarded-Port", "Forwarded"} {
+			if v := r.Header.Values(n); len(v) != 0 {
+				t.Errorf("%s: %q reached the handler", n, v)
+			}
+		}
+		return r.Host
+	default:
+		if code != http.StatusBadRequest {
+			t.Errorf("no request reached the handler, answered %d", code)
+		}
+		return ""
+	}
+}
+
+// from is a request with these header lines, and forwarded headers that name
+// another host.
+func from(lines string) string {
+	return "GET /svc/api/public/x HTTP/1.1\r\n" + lines +
+		"X-Forwarded-Host: evil.example\r\nX-Forwarded-Port: 1\r\nForwarded: host=evil.example\r\n\r\n"
+}
+
+// passing are the Host values on the list, with what the handler sees.
+var passing = map[string]string{
+	ingressName:           ingressName,
+	ingressName + ":443":  ingressName,
+	ingressName + ":8443": ingressName + ":8443",
+	oldName:               oldName,
+	oldName + ":443":      oldName,
+	oldName + ":8443":     oldName + ":8443",
+}
+
+// Through real sessions at both: the ingress passes on the host the client
+// named if it is on the list, and qits-public never does.
+func TestTheHandlerSeesTheHostTheClientNamed(t *testing.T) {
+	p := newPKI(t)
+	old := newFakePublic(t, p, "127.0.0.1", "0")
+	new := newFakeAt(t, p, "127.0.0.1", "0", IngressALPN, ingressName)
+	seen := make(seenHosts, 1)
+	both(t, p, old.addr, new.addr, seen, nil)
+	eventually(t, "both claims", func() bool { return old.live() == 1 && new.live() == 1 })
+	_, port, _ := net.SplitHostPort(new.addr)
+	fixed := ingressName + ":" + port
+
+	for host, want := range passing {
+		if got := seen.sees(t, new, from("Host: "+host+"\r\n")); got != want {
+			t.Errorf("Host %q: the handler saw %q, want %q", host, got, want)
+		}
+		if got := seen.sees(t, old, from("Host: "+host+"\r\n")); got != publicName {
+			t.Errorf("Host %q at qits-public: the handler saw %q", host, got)
+		}
+	}
+	for _, host := range []string{
+		"",
+		"evil.example",
+		"evil.example:8443",
+		"nodes.public.example.test",
+		"public.nodes.example.test",
+		"public.example.test",
+		"a." + ingressName,
+		ingressName + ".evil.example",
+		ingressName + ".",
+		strings.ToUpper(ingressName),
+		"Public.qits.example.test",
+		ingressName + ":",
+		ingressName + ":80",
+		ingressName + ":0443",
+		ingressName + ":8443:8443",
+		ingressName + ":https",
+		":8443",
+		ingressName + "," + oldName,
+		"[" + ingressName + "]:8443",
+	} {
+		if got := seen.sees(t, new, from("Host: "+host+"\r\n")); got != fixed {
+			t.Errorf("Host %q: the handler saw %q, want %q", host, got, fixed)
+		}
+	}
+	if got := seen.sees(t, new, "GET /svc/api/public/x HTTP/1.0\r\n\r\n"); got != fixed {
+		t.Errorf("no Host: the handler saw %q, want %q", got, fixed)
+	}
+	// These end with a 400 before the handler, as at qits-public.
+	for what, raw := range map[string]string{
+		"two Host lines":  from("Host: " + ingressName + "\r\nHost: " + oldName + "\r\n"),
+		"absolute target": "GET https://" + oldName + "/svc/api/public/x HTTP/1.1\r\nHost: " + ingressName + "\r\n\r\n",
+		"no Host in 1.1":  from(""),
+		"no host name":    from("Host: x@" + ingressName + "\r\n"),
+	} {
+		if got := seen.sees(t, new, raw); got != "" {
+			t.Errorf("%s: the handler saw %q", what, got)
+		}
+	}
+}
+
+// PublicHost of the caller holds for every request, also at the ingress.
+func TestThePublicHostOfTheCallerWins(t *testing.T) {
+	p := newPKI(t)
+	f := newFakeAt(t, p, "127.0.0.1", "0", IngressALPN, ingressName)
+	endpointEnv(t, ingressName, "8443")
+	seen := make(seenHosts, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeIngress(ctx, Options{Prefixes: []string{"/svc/api/public"}, Handler: seen, Roots: p.pool, Address: f.addr,
+			Workload: workload{p.leaf(t, nil, "application:svc")}, PublicHost: "own.example", ReleaseGrace: 10 * time.Millisecond})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	eventually(t, "the claim", func() bool { return f.live() == 1 })
+	for host := range passing {
+		if got := seen.sees(t, f, from("Host: "+host+"\r\n")); got != "own.example" {
+			t.Errorf("Host %q: the handler saw %q", host, got)
+		}
+	}
+}

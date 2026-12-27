@@ -113,11 +113,14 @@ var hopByHop = map[string]bool{
 type guard struct {
 	prefixes   []string
 	publicHost string
-	maxBody    int64
-	bodyWait   time.Duration
-	extra      map[string]bool
-	cookies    []string // Options.PlatformCookies, dropped with platformCookies
-	next       http.Handler
+	// hosts are the Host values that pass, each with how Handler sees it
+	// (ingressHosts). Any other becomes publicHost; nil lets none pass.
+	hosts    map[string]string
+	maxBody  int64
+	bodyWait time.Duration
+	extra    map[string]bool
+	cookies  []string // Options.PlatformCookies, dropped with platformCookies
+	next     http.Handler
 }
 
 func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -184,10 +187,15 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	publicCookies(out.Header, g.cookies)
-	out.Host = g.publicHost
+	// Handler gets a string of ours, never the bytes that were sent.
+	host, ok := g.hosts[r.Host]
+	if !ok {
+		host = g.publicHost
+	}
+	out.Host = host
 	out.URL = &url.URL{Path: clean, RawQuery: r.URL.RawQuery}
 	out.Header.Set("X-Forwarded-Proto", "https")
-	out.Header.Set("X-Forwarded-Host", g.publicHost)
+	out.Header.Set("X-Forwarded-Host", host)
 	out.Header.Set(PrefixHeader, prefix)
 	g.next.ServeHTTP(w, out)
 }

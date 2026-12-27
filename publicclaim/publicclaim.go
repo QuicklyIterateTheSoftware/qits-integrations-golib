@@ -122,8 +122,11 @@ type Options struct {
 	// Log defaults to slog.Default().
 	Log *slog.Logger
 
-	// PublicHost is the Host and X-Forwarded-Host the Handler sees; default
-	// ServerName.
+	// PublicHost is the Host and X-Forwarded-Host the Handler sees. If it is
+	// set, that holds for every request, whatever host the client named.
+	// Default for Serve: ServerName, for every request. Default for
+	// ServeIngress: the public host and port of the deployer, for a request
+	// whose Host is not one that ServeIngress passes on.
 	PublicHost string
 	// The bounds on what qits-public sends (guard.go). 0 means the default;
 	// a negative value refuses to start: no value turns a bound off.
@@ -190,6 +193,7 @@ type claimer struct {
 	addr     string
 	log      *slog.Logger
 	extra    map[string]bool
+	hosts    map[string]string // guard.hosts; nil at qits-public
 	wg       sync.WaitGroup
 	// gate caps the streams of every session together: a host that sends
 	// goaway and makes the client dial again gets no fresh cap.
@@ -585,7 +589,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 // pipelined after it is read), within the bounds, through the guard.
 func (c *claimer) server(log *slog.Logger) *http.Server {
 	srv := &http.Server{
-		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost,
+		Handler: &guard{prefixes: c.opts.Prefixes, publicHost: c.opts.PublicHost, hosts: c.hosts,
 			maxBody: c.opts.MaxBodyBytes, bodyWait: c.opts.BodyTimeout, extra: c.extra,
 			cookies: c.opts.PlatformCookies,
 			next:    c.opts.Handler},
