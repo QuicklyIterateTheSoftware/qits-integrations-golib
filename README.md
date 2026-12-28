@@ -779,7 +779,10 @@ Content-Disposition, Link`.
 `<endpoint>/v1/traces`, `/v1/metrics` and `/v1/logs`, sets the W3C propagator,
 and returns a shutdown function that flushes. Without an endpoint it returns
 `ErrNoEndpoint` and the service runs without export. `telemetry.Logger(name)`
-is a `*slog.Logger` whose records are exported as OTLP logs.
+is a `*slog.Logger` whose records are exported as OTLP logs; it exports named
+primitive types as their plain values and `fmt.Stringer` values (such as UUIDs,
+and slices of either) as strings, with no extra allocation when a record holds
+only plain attributes, errors or byte slices.
 
 **A sender that is not a service** (a daemon that starts other people's
 programs, qits-5124) uses these; a service needs none of them:

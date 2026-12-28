@@ -200,9 +200,10 @@ func Setup(ctx context.Context, opts Options) (shutdown func(context.Context) er
 
 // Logger returns a slog.Logger whose records are exported as OTLP logs
 // through the global logger provider, with the trace and span of the context
-// passed to its *Context methods.
+// passed to its *Context methods. Named primitive types are exported as their
+// plain values and fmt.Stringer values (such as UUIDs) as strings.
 func Logger(name string) *slog.Logger {
-	return otelslog.NewLogger(name)
+	return slog.New(plainHandler{next: otelslog.NewHandler(name)})
 }
 
 // bearerTransport adds the bearer at send time, so a renewed token is used
