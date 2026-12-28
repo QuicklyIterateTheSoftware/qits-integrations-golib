@@ -27,12 +27,17 @@ import (
 
 const helperEnv = "PGTEST_HELPER"
 
+// helperCopies has a helper make a Copy too: the file its migrate notes each
+// run in.
+const helperCopies = "PGTEST_HELPER_COPIES"
+
 // report is what a helper prints once attached.
 type report struct {
 	Instance string `json:"instance"`
 	Admin    string `json:"admin"`
 	DSN      string `json:"dsn"`
 	Database string `json:"database"`
+	Copy     string `json:"copy"`
 }
 
 // TestHelperProcess is a package process: it attaches, makes its databases,
@@ -43,6 +48,25 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 	r := report{Admin: AdminDSN(t), DSN: DSN(t), Database: Database(t, nil)}
+	if log := os.Getenv(helperCopies); log != "" {
+		r.Copy = Copy(t, func(ctx context.Context, dsn string) error {
+			f, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if _, err := fmt.Fprintln(f, "migrated"); err != nil {
+				return err
+			}
+			conn, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				return err
+			}
+			defer conn.Close(ctx)
+			_, err = conn.Exec(ctx, "CREATE TABLE things (id int)")
+			return err
+		})
+	}
 	mu.Lock()
 	r.Instance = current.instance
 	mu.Unlock()
@@ -560,6 +584,71 @@ func TestTheServerStartsFrugal(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s = %s, want %s", name, got, want)
+		}
+	}
+}
+
+// The packages of a run share one migrated database (qits-5641), and it goes
+// once its run is over.
+func TestThePackagesOfARunMigrateOnce(t *testing.T) {
+	tmp, log := t.TempDir(), filepath.Join(t.TempDir(), "log")
+	first := spawn(t, tmp)
+	admin := first.ready(t).Admin
+	old := templatePrefix + "2147483646_0123456789abcdef" // no process has this id
+	if err := createDatabase(admin, old); err != nil {
+		t.Fatal(err)
+	}
+	var packages []*helper
+	for range 4 {
+		packages = append(packages, spawn(t, tmp, helperCopies+"="+log))
+	}
+	copies := map[string]bool{}
+	for _, h := range packages {
+		copies[h.ready(t).Copy] = true
+	}
+	if raw, err := os.ReadFile(log); err != nil || string(raw) != "migrated\n" {
+		t.Errorf("migrated %q, %v; want once", raw, err)
+	}
+	if len(copies) != len(packages) {
+		t.Errorf("%d copies for %d packages", len(copies), len(packages))
+	}
+	s := &server{admin: admin}
+	names, err := s.templates()
+	if err != nil || len(names) != 1 || !strings.HasPrefix(names[0], fmt.Sprintf("%s%d_", templatePrefix, os.Getpid())) || strings.HasSuffix(names[0], "_half") {
+		t.Errorf("the server keeps %v, %v; want this run's alone", names, err)
+	}
+	conn, err := pgx.Connect(context.Background(), packages[0].r.Copy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(context.Background(), "INSERT INTO things VALUES (1)"); err != nil {
+		t.Errorf("a copy lacks the migration: %v", err)
+	}
+}
+
+// QITS_PGTEST_DSN's server stays, so nothing may be left on it.
+func TestAForeignServerKeepsNoTemplate(t *testing.T) {
+	admin := AdminDSN(t)
+	log := filepath.Join(t.TempDir(), "log")
+	h := spawn(t, t.TempDir(), envDSN+"="+admin, helperCopies+"="+log)
+	h.ready(t)
+	h.stdin.Close()
+	if err := h.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	names, err := (&server{admin: admin}).templates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, fmt.Sprintf("%s%d_", templatePrefix, os.Getpid())) {
+			t.Errorf("%s is left", name)
+		}
+	}
+	for _, name := range databases(t, admin, "pgtest_") {
+		if strings.HasSuffix(name, "_template") {
+			t.Errorf("%s is left", name)
 		}
 	}
 }

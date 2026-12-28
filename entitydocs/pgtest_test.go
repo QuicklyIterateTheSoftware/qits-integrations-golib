@@ -24,7 +24,9 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,8 +70,8 @@ var (
 	seq    atomic.Int64
 )
 
-// template is the migrated database Copy copies, once made. templateMu is
-// held while it is made, and taken before mu.
+// template is the migrated database Copy copies, once this process made or
+// found it. templateMu is held meanwhile, and taken before mu.
 var (
 	templateMu sync.Mutex
 	template   string
@@ -165,11 +167,12 @@ func Database(t testing.TB, migrate func(ctx context.Context, dsn string) error)
 	return dsn
 }
 
-// Copy is Database for a package whose tests all start from the same
-// migrations: migrate runs once per test process, and each test gets a copy
-// of that database, which takes a fraction of the migrations' time. Every
-// call of a process must mean the same migrate, and migrate must close its
-// connections: a database in use cannot be copied. Run drops the original.
+// Copy is Database for a service whose tests all start from the same
+// migrations: migrate runs once per `go test` run, whose packages share the
+// migrated database, and each test gets a copy of it, which takes a fraction
+// of the migrations' time. Every call of the same migrate function in a run
+// must mean the same migrations, and migrate must close its connections: a
+// database in use cannot be copied.
 func Copy(t testing.TB, migrate func(ctx context.Context, dsn string) error) string {
 	t.Helper()
 	s := shared(t)
@@ -189,23 +192,93 @@ func Copy(t testing.TB, migrate func(ctx context.Context, dsn string) error) str
 	return s.dsnFor(name)
 }
 
-// template is the name of the process's migrated database, made on first
-// use. One whose migrate failed is dropped, so the next test tries again.
+// template is the name of the migrated database, made on first use. The
+// packages of a `go test` run have one parent process, whose id names it: a
+// database of 10 MB for each of them passed maxData (qits-5641). A later run
+// drops those of runs that are over, and the server's end the last ones. On
+// QITS_PGTEST_DSN's server, which stays, a process makes its own, and Run drops
+// it. One whose migrate failed is dropped, so the next test tries again.
 func (s *server) template(migrate func(ctx context.Context, dsn string) error) (string, error) {
 	templateMu.Lock()
 	defer templateMu.Unlock()
 	if template != "" {
 		return template, nil
 	}
-	name := "pgtest_" + pgtestProc + "_template"
-	if err := createDatabase(s.admin, name); err != nil {
+	if s.dir == "" {
+		name := "pgtest_" + pgtestProc + "_template"
+		if err := s.migrated(name, migrate); err != nil {
+			return "", err
+		}
+		template = name
+		return name, nil
+	}
+	f, err := os.OpenFile(filepath.Join(s.dir, "template.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
 		return "", err
 	}
-	if err := migrate(context.Background(), s.dsnFor(name)); err != nil {
-		return "", errors.Join(fmt.Errorf("migrating database %s: %w", name, err), dropDatabase(s.admin, name))
+	defer f.Close()
+	if err := flock(f, syscall.LOCK_EX); err != nil {
+		return "", fmt.Errorf("locking %s: %w", f.Name(), err)
+	}
+	made, err := s.templates()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(runtime.FuncForPC(reflect.ValueOf(migrate).Pointer()).Name()))
+	name := fmt.Sprintf("%s%d_%s", templatePrefix, os.Getppid(), hex.EncodeToString(sum[:8]))
+	if !slices.Contains(made, name) {
+		for _, old := range made {
+			run, _, _ := strings.Cut(strings.TrimPrefix(old, templatePrefix), "_")
+			if pid, err := strconv.Atoi(run); err == nil && !running(pid) {
+				if err := dropDatabase(s.admin, old); err != nil {
+					return "", err
+				}
+			}
+		}
+		// Under this name only once it is whole: a process may die in between.
+		half := name + "_half"
+		if err := dropDatabase(s.admin, half); err != nil {
+			return "", err
+		}
+		if err := s.migrated(half, migrate); err != nil {
+			return "", err
+		}
+		if err := onAdmin(s.admin, "ALTER DATABASE "+pgx.Identifier{half}.Sanitize()+" RENAME TO "+pgx.Identifier{name}.Sanitize(),
+			"naming database "+name); err != nil {
+			return "", err
+		}
 	}
 	template = name
 	return name, nil
+}
+
+const templatePrefix = "pgtest_run"
+
+// migrated makes the database name and migrates it.
+func (s *server) migrated(name string, migrate func(ctx context.Context, dsn string) error) error {
+	if err := createDatabase(s.admin, name); err != nil {
+		return err
+	}
+	if err := migrate(context.Background(), s.dsnFor(name)); err != nil {
+		return errors.Join(fmt.Errorf("migrating database %s: %w", name, err), dropDatabase(s.admin, name))
+	}
+	return nil
+}
+
+// templates are the names of the runs' migrated databases.
+func (s *server) templates() ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.admin)
+	if err != nil {
+		return nil, fmt.Errorf("listing databases: %w", err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, "SELECT datname FROM pg_database WHERE starts_with(datname, $1)", templatePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("listing databases: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // AdminDSN returns the server's postgres database as the superuser, for
@@ -373,6 +446,9 @@ func leave() error {
 		errs = append(errs, errors.New(why))
 		procDB, template = "", ""
 	}
+	if s.dir != "" {
+		template = "" // the run's, not the process's
+	}
 	for _, name := range []string{procDB, template} {
 		if name == "" {
 			continue
@@ -512,11 +588,13 @@ func (s *server) dsnFor(name string) string {
 }
 
 func createDatabase(admin, name string) error {
-	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize(), "making database "+name)
+	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" STRATEGY file_copy", "making database "+name)
 }
 
+// copyDatabase copies the files. Postgres's default writes each page to the
+// log too: 4 MB and 39 ms a copy, not 6 ms.
 func copyDatabase(admin, name, from string) error {
-	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" TEMPLATE "+pgx.Identifier{from}.Sanitize(),
+	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" TEMPLATE "+pgx.Identifier{from}.Sanitize()+" STRATEGY file_copy",
 		"copying database "+from+" to "+name)
 }
 
