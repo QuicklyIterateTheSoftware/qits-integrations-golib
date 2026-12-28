@@ -87,6 +87,13 @@ var (
 	seq    atomic.Int64
 )
 
+// template is the migrated database Copy copies, once made. templateMu is
+// held while it is made, and taken before mu.
+var (
+	templateMu sync.Mutex
+	template   string
+)
+
 // pgtestProc names this test process in every database (and role) it makes,
 // so the names never meet another process's on the shared server.
 var pgtestProc = randomHex()
@@ -175,6 +182,49 @@ func Database(t testing.TB, migrate func(ctx context.Context, dsn string) error)
 		}
 	}
 	return dsn
+}
+
+// Copy is Database for a package whose tests all start from the same
+// migrations: migrate runs once per test process, and each test gets a copy
+// of that database, which takes a fraction of the migrations' time. Every
+// call of a process must mean the same migrate, and migrate must close its
+// connections: a database in use cannot be copied. Run drops the original.
+func Copy(t testing.TB, migrate func(ctx context.Context, dsn string) error) string {
+	t.Helper()
+	s := shared(t)
+	from, err := s.template(migrate)
+	if err != nil {
+		t.Fatalf("pgtest: %v", s.explain(err))
+	}
+	name := fmt.Sprintf("pgtest_%s_%d", pgtestProc, seq.Add(1))
+	if err := copyDatabase(s.admin, name, from); err != nil {
+		t.Fatalf("pgtest: %v", s.explain(err))
+	}
+	t.Cleanup(func() {
+		if err := dropDatabase(s.admin, name); err != nil {
+			t.Logf("pgtest: %v", s.explain(err))
+		}
+	})
+	return s.dsnFor(name)
+}
+
+// template is the name of the process's migrated database, made on first
+// use. One whose migrate failed is dropped, so the next test tries again.
+func (s *server) template(migrate func(ctx context.Context, dsn string) error) (string, error) {
+	templateMu.Lock()
+	defer templateMu.Unlock()
+	if template != "" {
+		return template, nil
+	}
+	name := "pgtest_" + pgtestProc + "_template"
+	if err := createDatabase(s.admin, name); err != nil {
+		return "", err
+	}
+	if err := migrate(context.Background(), s.dsnFor(name)); err != nil {
+		return "", errors.Join(fmt.Errorf("migrating database %s: %w", name, err), dropDatabase(s.admin, name))
+	}
+	template = name
+	return name, nil
 }
 
 // AdminDSN returns the server's postgres database as the superuser, for
@@ -340,14 +390,17 @@ func leave() error {
 	var errs []error
 	if why := s.stopWatch(); why != "" {
 		errs = append(errs, errors.New(why))
-		procDB = ""
+		procDB, template = "", ""
 	}
-	if procDB != "" {
-		if err := dropDatabase(s.admin, procDB); err != nil {
+	for _, name := range []string{procDB, template} {
+		if name == "" {
+			continue
+		}
+		if err := dropDatabase(s.admin, name); err != nil {
 			errs = append(errs, err)
 		}
-		procDB = ""
 	}
+	procDB, template = "", ""
 	if s.dir != "" {
 		errs = append(errs, detach(s.dir))
 	}
@@ -479,6 +532,11 @@ func (s *server) dsnFor(name string) string {
 
 func createDatabase(admin, name string) error {
 	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize(), "making database "+name)
+}
+
+func copyDatabase(admin, name, from string) error {
+	return onAdmin(admin, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" TEMPLATE "+pgx.Identifier{from}.Sanitize(),
+		"copying database "+from+" to "+name)
 }
 
 func dropDatabase(admin, name string) error {

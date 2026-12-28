@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -406,6 +407,53 @@ func TestQITS_PGTEST_DSNMustBeAURL(t *testing.T) {
 
 // Database makes a fresh database with a process-unique name, hands it to
 // migrate, and drops it when the test ends, even with a connection open.
+// The tests of a process share one run of the migrations, and nothing else.
+func TestCopyMigratesOnceAndKeepsTestsApart(t *testing.T) {
+	admin := AdminDSN(t)
+	runs := 0
+	failing := errors.New("no such table")
+	if _, err := shared(t).template(func(context.Context, string) error { return failing }); !errors.Is(err, failing) {
+		t.Fatalf("a failed migration answered %v", err)
+	}
+	var names []string
+	t.Run("two copies", func(t *testing.T) {
+		ctx := context.Background()
+		for range 2 {
+			dsn := Copy(t, func(ctx context.Context, dsn string) error {
+				runs++
+				conn, err := pgx.Connect(ctx, dsn)
+				if err != nil {
+					return err
+				}
+				defer conn.Close(ctx)
+				_, err = conn.Exec(ctx, "CREATE TABLE things (id int); INSERT INTO things VALUES (1)")
+				return err
+			})
+			names = append(names, dbName(t, dsn))
+			// Left open: the drop forces it, and the next copy is not held up.
+			conn, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := conn.QueryRow(ctx, "WITH added AS (INSERT INTO things VALUES (2)) SELECT count(*) FROM things").Scan(&n); err != nil || n != 1 {
+				t.Fatalf("the copy holds %d rows, %v; want the migration's one", n, err)
+			}
+		}
+	})
+	if runs != 1 {
+		t.Errorf("the migrations ran %d times", runs)
+	}
+	if names[0] == names[1] {
+		t.Error("one database twice")
+	}
+	for _, name := range names {
+		if got := databases(t, admin, name); len(got) != 0 {
+			t.Errorf("%s outlived its test", name)
+		}
+	}
+}
+
 func TestDatabaseIsFreshMigratedAndDropped(t *testing.T) {
 	admin := AdminDSN(t)
 	var names []string

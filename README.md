@@ -942,6 +942,9 @@ func TestSomething(t *testing.T) {
   `Database`, and the pool closes first. A migrate error fails the test. It
   takes a DSN, not a `db.Pool`: a service's testkit wraps it in a few lines
   (open the pool, apply the migrations).
+- **`Copy(t, migrate)`** is `Database` for a package whose tests all start from
+  the same migrations: `migrate` runs once per test process and each test gets
+  a copy of the result. `migrate` must close its connections.
 - **`DSN(t)`** is a database private to the test process (`pgtest_<process>`),
   made on first use and dropped by `Run`: nothing another package does is
   visible in it. It is not the server's `postgres` database, and its name is
