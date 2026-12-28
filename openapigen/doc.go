@@ -143,9 +143,9 @@
 //
 // An answer names a project, repository, work item, idea, release request,
 // target, application or environment by its readable id, not by its UUID
-// (qits-4866). "check" reports each field that does otherwise, and does not fail
-// for it yet: technicalIDsFail in ids.go is the switch. "ids" does this part
-// alone, of any repository with a docs/openapi.yml, also one that is left out.
+// (qits-4866). "check" fails for each field that does otherwise and is not
+// excepted. "ids" does this part alone, of any repository with a
+// docs/openapi.yml, also one that is left out.
 //
 // It reads the fields of the JSON bodies of the 2xx answers whose value is a
 // string or a list of strings, no enum. One is a finding when, the first that
@@ -175,8 +175,8 @@
 // a key or value of a free map, or in JSON handed on (x-qits-raw). Describe such
 // a field as a UUID, or a field reported wrongly as what it is.
 //
-// A field that keeps its technical id is named in openapigen.yaml, as the report
-// names it, with its reason:
+// A field that keeps its technical id is named in openapigen.yaml, as the
+// finding names it, with its reason:
 //
 //	technicalIds:
 //	  - field: Lease.targetId

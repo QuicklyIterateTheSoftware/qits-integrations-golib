@@ -2096,15 +2096,15 @@ says what the check follows and what it cannot see.
 ### Technical ids in answers
 
 An answer names a project, repository, work item, idea, release request, target, application or
-environment by its readable id, not by its UUID (qits-4866). `check` reports the fields that do
-otherwise. It does not fail for them yet: `technicalIDsFail` in `openapigen/ids.go` is the switch.
+environment by its readable id, not by its UUID (qits-4866). `check` fails for each field that does
+otherwise: answer the readable id only, or except the field.
 
 ```sh
-go run <module path>/openapigen ids   # the report alone, also in a repository that is left out
+go run <module path>/openapigen ids   # this part alone, also in a repository that is left out
 ```
 
-A field that keeps its technical id is named in the service's `openapigen.yaml`, as the report names
-it. An entry without a reason fails already now, and so does one that is no finding any more:
+A field that keeps its technical id is named in the service's `openapigen.yaml`, as the finding
+names it. An entry without a reason fails, and so does one that is no finding any more:
 
 ```yaml
 technicalIds:

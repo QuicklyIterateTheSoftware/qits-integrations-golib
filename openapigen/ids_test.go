@@ -149,20 +149,26 @@ components:
 	}
 }
 
-func TestTechnicalIDsAreReportedAndFailWhenStrict(t *testing.T) {
+func TestATechnicalIDFailsUnlessExcepted(t *testing.T) {
 	const thing = "    A:\n      type: object\n      properties:\n        projectId: { type: string }\n        targetId: { type: string }\n        targetName: { type: string }\n"
-	const target = document + ":16: A.targetId names a target by a technical id; beside it: targetName (getA)"
+	const (
+		todo    = "; answer the readable id only, or name the field in openapigen.yaml with a reason"
+		target  = "openapigen: " + document + ":16: A.targetId names a target by a technical id; beside it: targetName (getA)" + todo
+		project = "openapigen: " + document + ":15: A.projectId names a project by a technical id; no readable id seems to be beside it (getA)" + todo
+	)
 	for _, c := range []struct {
 		name, exceptions string
-		report, wrong    string // of the report; what fails, strict or not
-		strict           string // what fails too when strict
+		report, wrong    string
 	}{
-		{"no exceptions", "", target, "", target + "; answer the readable id only"},
-		{"an exception", "technicalIds:\n  - { field: A.targetId, reason: others store it }\n", "technical ids in answers: 1, and 1 more excepted", "", "A.projectId names a project"},
-		{"an exception for each", "technicalIds:\n  - { field: A.targetId, reason: x }\n  - { field: A.projectId, reason: x }\n", "technical ids in answers: 0, and 2 more", "", ""},
-		{"an exception without a reason", "technicalIds:\n  - { field: A.targetId, reason: ' ' }\n", "", "a technical id needs its field and a reason: \"A.targetId\"", ""},
-		{"an exception nothing needs", "technicalIds:\n  - { field: A.targetName, reason: x }\n", "technical ids in answers: 2", "excepts the technical id A.targetName, which is no finding", ""},
-		{"an exception given twice", "technicalIds:\n  - { field: A.targetId, reason: x }\n  - { field: A.targetId, reason: x }\n", "", "excepts the technical id A.targetId", ""},
+		{"no exceptions", "", "technical ids in answers: 2, and 0 more excepted", project + "\n" + target},
+		{"an exception", "technicalIds:\n  - { field: A.projectId, reason: others store it }\n", "technical ids in answers: 1, and 1 more excepted", target},
+		{"an exception for each", "technicalIds:\n  - { field: A.targetId, reason: x }\n  - { field: A.projectId, reason: x }\n", "technical ids in answers: 0, and 2 more", ""},
+		{"an exception without a reason", "technicalIds:\n  - { field: A.targetId, reason: ' ' }\n  - { field: A.projectId, reason: x }\n", "",
+			"openapigen: openapigen.yaml: a technical id needs its field and a reason: \"A.targetId\""},
+		{"an exception nothing needs", "technicalIds:\n  - { field: A.targetId, reason: x }\n  - { field: A.projectId, reason: x }\n  - { field: A.targetName, reason: x }\n", "technical ids in answers: 0, and 2 more",
+			"openapigen: openapigen.yaml excepts the technical id A.targetName, which is no finding (any more); remove it"},
+		{"an exception given twice", "technicalIds:\n  - { field: A.targetId, reason: x }\n  - { field: A.projectId, reason: x }\n  - { field: A.targetId, reason: x }\n", "technical ids in answers: 0, and 2 more",
+			"openapigen: openapigen.yaml excepts the technical id A.targetId, which is no finding (any more); remove it"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -170,26 +176,23 @@ func TestTechnicalIDsAreReportedAndFailWhenStrict(t *testing.T) {
 			if c.exceptions != "" {
 				put(t, root, exceptionsFile, c.exceptions)
 			}
-			for _, strict := range []bool{false, true} {
-				var out strings.Builder
-				err := ids(root, strict, &out)
-				want := c.wrong
-				if strict && want == "" {
-					want = c.strict
-				}
-				if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
-					t.Errorf("strict %t: %v, want %q", strict, err, want)
-				}
-				if !strict && !strings.Contains(out.String(), c.report) {
-					t.Errorf("reported %q, want %q", out.String(), c.report)
-				}
+			var out strings.Builder
+			wrong := ""
+			if err := ids(root, &out); err != nil {
+				wrong = err.Error()
+			}
+			if wrong != c.wrong {
+				t.Errorf("got  %q\nwant %q", wrong, c.wrong)
+			}
+			if !strings.Contains(out.String(), c.report) {
+				t.Errorf("reported %q, want %q", out.String(), c.report)
 			}
 		})
 	}
 }
 
-// check reports a finding and passes; it fails for the list of exceptions only.
-func TestCheckReportsTechnicalIDs(t *testing.T) {
+// check fails for a finding, and for the list of exceptions.
+func TestCheckFailsForTechnicalIDs(t *testing.T) {
 	root := repository(t, nil)
 	put(t, root, document, strings.Replace(things, "\n          state: {", "\n          targetId: { type: string }\n          state: {", 1))
 	if err := write(root); err != nil {
@@ -203,7 +206,7 @@ func TestCheckReportsTechnicalIDs(t *testing.T) {
 		t.Fatalf("found %v, want Thing.targetId", found)
 	}
 	for exceptions, want := range map[string]string{
-		"": "",
+		"": "Thing.targetId names a target by a technical id",
 		"technicalIds:\n  - { field: Thing.targetId, reason: x }\n": "",
 		"technicalIds:\n  - { field: Thing.goneId, reason: x }\n":   "excepts the technical id Thing.goneId",
 	} {

@@ -13,10 +13,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// technicalIDsFail makes a technical id in an answer fail the check. While it
-// is false a finding is only reported (qits-4869); qits-4969 turns it on.
-const technicalIDsFail = false
-
 // idException is a field that keeps its technical id, and why.
 type idException struct {
 	Field  string `yaml:"field"` // as a finding names it: Lease.targetId
@@ -44,10 +40,10 @@ func (f technicalID) String() string {
 	return fmt.Sprintf("%s:%d: %s names %s by a technical id; %s (%s)", document, f.line, f.field, f.thing, beside, where)
 }
 
-// ids reports the technical ids in the answers of root's document to out, or
-// fails with them when strict. What is wrong with the list of exceptions
-// always fails.
-func ids(root string, strict bool, out io.Writer) error {
+// ids fails for each technical id in the answers of root's document that is not
+// excepted, and for what is wrong with the list of exceptions. It counts both
+// to out.
+func ids(root string, out io.Writer) error {
 	exceptions, err := readExceptions(root)
 	if err != nil {
 		return err
@@ -77,11 +73,7 @@ func ids(root string, strict bool, out io.Writer) error {
 		kept++
 	}
 	for _, f := range found {
-		if strict {
-			wrong = append(wrong, fmt.Errorf("openapigen: %s; answer the readable id only, or name the field in %s with a reason", f, exceptionsFile))
-		} else {
-			fmt.Fprintf(out, "openapigen: %s\n", f)
-		}
+		wrong = append(wrong, fmt.Errorf("openapigen: %s; answer the readable id only, or name the field in %s with a reason", f, exceptionsFile))
 	}
 	if len(found)+kept > 0 {
 		fmt.Fprintf(out, "openapigen: technical ids in answers: %d, and %d more excepted in %s\n", len(found), kept, exceptionsFile)

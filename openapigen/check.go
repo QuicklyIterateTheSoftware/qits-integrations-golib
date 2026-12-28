@@ -117,7 +117,7 @@ func check(root, leftOut string) error {
 		return err
 	}
 	var found []error
-	found = append(found, ids(root, technicalIDsFail, os.Stderr))
+	found = append(found, ids(root, os.Stderr))
 	refuse := func(msg string, args ...any) { found = append(found, fmt.Errorf("openapigen: "+msg, args...)) }
 	for _, f := range files {
 		if filepath.Base(f) != filepath.Base(generatedFile) || !exists(document) {

@@ -23,7 +23,7 @@ func run(args []string) error {
 	case len(args) == 1 && args[0] == "check":
 		return check(".", "")
 	case len(args) == 1 && args[0] == "ids":
-		return ids(".", technicalIDsFail, os.Stdout)
+		return ids(".", os.Stdout)
 	case len(args) == 1 && args[0] == "words":
 		return listWords(".", os.Stdout)
 	case len(args) == 3 && args[0] == "check" && args[1] == "-left-out":
