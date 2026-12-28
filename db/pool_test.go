@@ -277,6 +277,43 @@ func TestWaitStopsWhenTheContextEnds(t *testing.T) {
 	}
 }
 
+// A context that ends during a later attempt does not hide why the attempts
+// before it failed. Its own error stays in the chain: httpx.CallerGone looks
+// for it.
+func TestWaitCutOffInALaterAttemptNamesTheFailureBefore(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := 0
+	err := wait(ctx, time.Hour, time.Nanosecond, func(ctx context.Context) error {
+		n++
+		if n == 1 {
+			return &pgconn.PgError{Code: "57P03"}
+		}
+		cancel()
+		return ctx.Err()
+	})
+	var pgErr *pgconn.PgError
+	if n != 2 || !errors.Is(err, context.Canceled) || !errors.As(err, &pgErr) || pgErr.Code != "57P03" {
+		t.Fatalf("%v after %d attempts, want the context's error and 57P03", err, n)
+	}
+	if Retryable(err) {
+		t.Fatalf("%v is retryable, though its context ended", err)
+	}
+}
+
+// With no attempt before, there is nothing to add.
+func TestWaitCutOffInTheFirstAttemptIsTheContextsError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := wait(ctx, time.Hour, time.Nanosecond, func(ctx context.Context) error {
+		cancel()
+		return ctx.Err()
+	})
+	if err != context.Canceled {
+		t.Fatalf("%v, want the plain context error", err)
+	}
+}
+
 func TestMigrateFailures(t *testing.T) {
 	pool := openTest(t)
 	ctx := context.Background()

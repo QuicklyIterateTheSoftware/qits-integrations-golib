@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -47,14 +48,21 @@ func Retryable(err error) bool {
 }
 
 // wait repeats attempt while it fails with a Retryable error, for at most
-// deadline. It returns the last error when patience runs out.
+// deadline. It returns the last error when patience runs out. When ctx ends
+// during a later attempt, that attempt knows only ctx's error, so wait adds the
+// error of the attempt before: the reason it was still waiting.
 func wait(ctx context.Context, deadline, pause time.Duration, attempt func(context.Context) error) error {
 	until := time.Now().Add(deadline)
+	var last error
 	for {
 		err := attempt(ctx)
+		if last != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return fmt.Errorf("%w; the attempt before failed: %w", err, last)
+		}
 		if err == nil || !Retryable(err) || time.Now().Add(pause).After(until) {
 			return err
 		}
+		last = err
 		select {
 		case <-ctx.Done():
 			return err
