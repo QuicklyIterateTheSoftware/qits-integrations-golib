@@ -582,7 +582,7 @@ client parses each request itself and checks it before `Handler` sees it:
     that makes no progress for `WriteTimeout` (the proof that qits-public
     does not read).
   qits-public can wrap its own connections with `LimitSession`. When a
-  claimed session ends, a WARN says why, at most once a second. A
+  claimed session ends, an INFO line says why, at most once a second. A
   `revoked` line is logged at most once a second, 10 prefixes of 200 bytes
   at most. The
   WARN (`refused streams from qits-public over the cap`) is logged at

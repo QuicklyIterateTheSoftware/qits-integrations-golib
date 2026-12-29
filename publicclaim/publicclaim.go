@@ -74,6 +74,7 @@ const (
 	maxBackoff          = 30 * time.Second
 	answerTimeout       = 15 * time.Second
 	streamCloseTimeout  = 5 * time.Second
+	noClaimWarnGrace    = 90 * time.Second
 )
 
 // The refusal reasons of C3.
@@ -199,6 +200,11 @@ type claimer struct {
 	// goaway and makes the client dial again gets no fresh cap.
 	gate *gate
 
+	// Tests may override these to verify the no-claim grace without waiting.
+	noClaimGrace time.Duration
+	firstBackoff time.Duration
+	now          func() time.Time
+
 	mu   sync.Mutex
 	live []*yamux.Session
 }
@@ -316,12 +322,25 @@ type outcome struct {
 // drain.
 func (c *claimer) run(ctx context.Context) {
 	defer c.wg.Wait()
-	backoff := firstBackoff
-	failing := false
+	initialBackoff := c.firstBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = firstBackoff
+	}
+	grace := c.noClaimGrace
+	if grace <= 0 {
+		grace = noClaimWarnGrace
+	}
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	backoff := initialBackoff
+	var failingSince time.Time
+	warned := false
 	var lastDrop time.Time
 	for {
 		events := make(chan outcome, 2)
-		started := time.Now()
+		started := nowFn()
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
@@ -337,11 +356,13 @@ func (c *claimer) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if (o.goaway || o.claimed) && time.Since(started) >= maxBackoff {
-			backoff = firstBackoff
+		now := nowFn()
+		if (o.goaway || o.claimed) && now.Sub(started) >= maxBackoff {
+			backoff = initialBackoff
 		}
 		if o.goaway || o.claimed {
-			failing = false
+			failingSince = time.Time{}
+			warned = false
 		}
 		if o.goaway {
 			c.log.Info("the "+c.to.name+" task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
@@ -349,13 +370,18 @@ func (c *claimer) run(ctx context.Context) {
 		switch {
 		case o.claimed && o.err != nil:
 			// A claimed session that dropped: say why, at most once a second.
-			if time.Since(lastDrop) >= time.Second {
-				lastDrop = time.Now()
-				c.log.Warn("the session with "+c.to.name+" ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
+			if lastDrop.IsZero() || now.Sub(lastDrop) >= time.Second {
+				lastDrop = now
+				c.log.Info("the session with "+c.to.name+" ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
 			}
-		case o.err != nil && !failing:
-			failing = true
-			c.log.Warn("no claim on "+c.to.name+"; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
+		case o.err != nil:
+			if failingSince.IsZero() {
+				failingSince = now
+				c.log.Info("no claim on "+c.to.name+"; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
+			} else if !warned && now.Sub(failingSince) >= grace {
+				warned = true
+				c.log.Warn("still no claim on "+c.to.name+"; check that "+c.to.name+" is up and declares this service's prefixes in public.yml", "error", o.err, "since", failingSince)
+			}
 		}
 		select {
 		case <-ctx.Done():
