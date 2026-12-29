@@ -289,8 +289,7 @@ func walkGoFiles(root string, fn func(f *ast.File, dir string, fset *token.FileS
 }
 
 // callPositions are where the code makes each call site's and each library
-// use's call expressions: name → "<repo-relative file>:<line>", one per
-// expression.
+// use's call expressions: name → "<repo-relative file>", one per expression.
 type callPositions struct {
 	sites, uses map[string][]string
 }
@@ -310,7 +309,7 @@ func scanFile(f *ast.File, dir string, sites, uses map[string]string, positions 
 	}
 	at := func(n ast.Node) string {
 		p := fset.Position(n.Pos())
-		return pathpkg.Join(dir, filepath.Base(p.Filename)) + ":" + strconv.Itoa(p.Line)
+		return pathpkg.Join(dir, filepath.Base(p.Filename))
 	}
 	visit := func(owner string, node ast.Node) {
 		ast.Inspect(node, func(n ast.Node) bool {

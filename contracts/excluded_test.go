@@ -65,8 +65,7 @@ const excludingReport = `{
       "name": "internal/probe.Ping",
       "reason": "a health probe of <any> URL the operator configures",
       "where": [
-        "internal/probe/probe.go:6",
-        "internal/probe/probe.go:7"
+        "internal/probe/probe.go"
       ],
       "count": 3,
       "stale": false
@@ -84,8 +83,7 @@ const excludingReport = `{
       "name": "trust.IssueWorkload",
       "reason": "the workload certificate is issued over the platform CA's own protocol",
       "where": [
-        "internal/tls/tls.go:5",
-        "internal/tls/tls.go:7"
+        "internal/tls/tls.go"
       ],
       "count": 2,
       "stale": false
@@ -95,7 +93,7 @@ const excludingReport = `{
       "name": "telemetry.Setup",
       "reason": "the OTLP export to qits-observability is an exporter's protocol, not a REST API; the Java services exclude it too",
       "where": [
-        "main.go:5"
+        "main.go"
       ],
       "count": 1,
       "stale": false
@@ -126,9 +124,9 @@ func TestTheExcludedReportIsEmptyButPresentWithNothingExcluded(t *testing.T) {
 	}
 }
 
-func TestPositionsSortByFileThenLineNumber(t *testing.T) {
-	got, n := where([]string{"b.go:2", "a.go:10", "a.go:9", "a.go:10"})
-	if strings.Join(got, ",") != "a.go:9,a.go:10,b.go:2" || n != 4 {
+func TestWhereDeduplicatesAndSortsFiles(t *testing.T) {
+	got, n := where([]string{"b.go", "a.go", "a.go", "c/d.go"})
+	if strings.Join(got, ",") != "a.go,b.go,c/d.go" || n != 4 {
 		t.Fatalf("where = %v, %d", got, n)
 	}
 }
@@ -156,6 +154,21 @@ func TestGuardPassesOnACurrentExcludedReport(t *testing.T) {
 	}
 }
 
+func TestGuardPassesWhenLinesAreAddedAboveAnExcludedCall(t *testing.T) {
+	shifted := map[string]string{}
+	for k, v := range excludingRepo {
+		if strings.HasSuffix(k, ".go") {
+			shifted[k] = "// added comment line\n\n" + v
+		} else {
+			shifted[k] = v
+		}
+	}
+	root := fakeRepo(t, shifted)
+	write(t, filepath.Join(root, ExcludedCallsFile), excludingReport)
+	t.Setenv(UpdateEnv, "")
+	Guard(t, GuardOptions{Excluded: excluding, Report: ExcludedCallsFile})
+}
+
 func TestGuardWithoutReportWritesNoReport(t *testing.T) {
 	root := fakeRepo(t, excludingRepo)
 	t.Setenv(UpdateEnv, "true")
@@ -171,6 +184,37 @@ var excludedReportFailures = map[string]failure{
 	"stale": {func(t *testing.T) {
 		root := fakeRepo(t, excludingRepo)
 		write(t, filepath.Join(root, ExcludedCallsFile), strings.Replace(excludingReport, `"count": 3`, `"count": 2`, 1))
+		Guard(t, GuardOptions{Excluded: excluding, Report: ExcludedCallsFile})
+	}, "excluded-calls.json is stale: run with QITS_GOLDEN_UPDATE=true"},
+	"added call": {func(t *testing.T) {
+		added := map[string]string{}
+		for k, v := range excludingRepo {
+			added[k] = v
+		}
+		added["internal/probe/probe.go"] = strings.Replace(added["internal/probe/probe.go"], `_ = r`, `_, _ = http.Get("d"); _ = r`, 1)
+		root := fakeRepo(t, added)
+		write(t, filepath.Join(root, ExcludedCallsFile), excludingReport)
+		Guard(t, GuardOptions{Excluded: excluding, Report: ExcludedCallsFile})
+	}, "excluded-calls.json is stale: run with QITS_GOLDEN_UPDATE=true"},
+	"removed call": {func(t *testing.T) {
+		removed := map[string]string{}
+		for k, v := range excludingRepo {
+			removed[k] = v
+		}
+		removed["internal/probe/probe.go"] = strings.Replace(removed["internal/probe/probe.go"], `; _, _ = http.Head("c")`, "", 1)
+		root := fakeRepo(t, removed)
+		write(t, filepath.Join(root, ExcludedCallsFile), excludingReport)
+		Guard(t, GuardOptions{Excluded: excluding, Report: ExcludedCallsFile})
+	}, "excluded-calls.json is stale: run with QITS_GOLDEN_UPDATE=true"},
+	"moved file": {func(t *testing.T) {
+		moved := map[string]string{}
+		for k, v := range excludingRepo {
+			moved[k] = v
+		}
+		moved["main.go"] = "package main\n\nfunc main() {}\n"
+		moved["setup.go"] = "package main\n\nimport \"example.test/qits-integrations-golib/telemetry\"\n\nfunc setup() { _ = telemetry.Setup }\n"
+		root := fakeRepo(t, moved)
+		write(t, filepath.Join(root, ExcludedCallsFile), excludingReport)
 		Guard(t, GuardOptions{Excluded: excluding, Report: ExcludedCallsFile})
 	}, "excluded-calls.json is stale: run with QITS_GOLDEN_UPDATE=true"},
 	"missing": {func(t *testing.T) {

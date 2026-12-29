@@ -49,12 +49,14 @@ type ExcludedCall struct {
 	// Name is the call site ("<package dir>.<Func>") or the library use's name.
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
-	// Where are the distinct "<repo-relative file>:<line>" of its call
-	// expressions, sorted.
+	// Where are the distinct repo-relative files of its call expressions,
+	// sorted. Line numbers are left out so edits above a call do not churn the
+	// committed report; Count still records the number of call expressions.
 	Where []string `json:"where"`
 	// Count is the number of call expressions: for a call site, the net/http
 	// request-building calls in the function; for a library, the references
-	// to its entry points. Two on one line count twice and appear once in Where.
+	// to its entry points. Multiple calls in one file count each and appear
+	// once in Where.
 	Count int `json:"count"`
 	// Stale is true for an exclusion that matches nothing in the code: it is
 	// reported, not failed, and is due for removal.
@@ -111,7 +113,7 @@ func buildExcludedReport(repository string, excluded map[string]string, sites, u
 	return r
 }
 
-// where is the sorted distinct positions and the count of expressions.
+// where is the sorted distinct files and the count of expressions.
 func where(positions []string) ([]string, int) {
 	seen := map[string]bool{}
 	out := []string{}
@@ -121,21 +123,8 @@ func where(positions []string) ([]string, int) {
 			out = append(out, p)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return positionLess(out[i], out[j]) })
+	sort.Strings(out)
 	return out, len(positions)
-}
-
-// positionLess orders "file:line" by file, then numerically by line.
-func positionLess(a, b string) bool {
-	fa, la := splitPosition(a)
-	fb, lb := splitPosition(b)
-	if fa != fb {
-		return fa < fb
-	}
-	if len(la) != len(lb) {
-		return len(la) < len(lb)
-	}
-	return la < lb
 }
 
 func splitPosition(p string) (string, string) {

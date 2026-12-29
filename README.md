@@ -1464,18 +1464,18 @@ there ("check pacts-go").
   ```json
   {"formatVersion": 1, "repository": "qits-foo-goservice", "guard": "go",
    "excluded": [{"kind": "call-site", "name": "internal/probe.Ping",
-                 "reason": "...", "where": ["internal/probe/probe.go:42"],
+                 "reason": "...", "where": ["internal/probe/probe.go"],
                  "count": 3, "stale": false}]}
   ```
 
   `kind` is `call-site` (an `Excluded` call site), `library` (an `Excluded`
   library use) or `library-exempt` (a used `Libraries` entry with `Exempt`, its
-  reason that text). `where` holds the distinct `file:line` positions of the
-  call expressions, repo-relative with slashes, sorted. `count` is how many
-  call expressions there are: for a call site, the `net/http` request-building
-  calls (`NewRequest`, `Get`, ...) in the function; for a library, the
-  references to its entry points. Two on one line count twice and appear once
-  in `where`. An exclusion that matches nothing in the code is reported with
+  reason that text). `where` holds the distinct repo-relative files of the call
+  expressions, with slashes, sorted (without line numbers, so edits above a call
+  do not churn the committed report). `count` is how many call expressions there
+  are: for a call site, the `net/http` request-building calls (`NewRequest`,
+  `Get`, ...) in the function; for a library, the references to its entry
+  points. Multiple calls in one file count each and appear once in `where`. An exclusion that matches nothing in the code is reported with
   `"stale": true`, `where: []` and `count: 0`, and does not fail the test:
   remove it. Entries sort by kind, then name; the file is indented by two with
   a trailing newline. With `Report` empty, `Guard` builds no report.
