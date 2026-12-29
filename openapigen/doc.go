@@ -171,9 +171,13 @@
 // bodies, other statuses and event streams are not read.
 //
 // It cannot see a UUID in a field whose name, format and description do not
-// tell (project, principal, deleted), inside a longer text (a path, a label), as
-// a key or value of a free map, or in JSON handed on (x-qits-raw). Describe such
-// a field as a UUID, or a field reported wrongly as what it is.
+// tell (project, principal, deleted), embedded inside a longer text such as a
+// path, URL or label, as a key or value of a free map, or in JSON handed on
+// (x-qits-raw). Mentioning UUID in the description only catches a field whose
+// own name ends with one of the things (such as project); it does not catch a
+// technical id inside a path, URL or label, because the check reads the schema
+// statically and does not inspect runtime values. Describe a field reported
+// wrongly as what it is.
 //
 // A field that keeps its technical id is named in openapigen.yaml, as the
 // finding names it, with its reason:
