@@ -2119,10 +2119,13 @@ technicalIds:
     reason: other services store it, and a target's name can be used again
 ```
 
-The check decides by the document: the field's name, format and description, and what lies beside it.
-`openapigen/doc.go` has the rules, and what it cannot see. A field that is reported wrongly gets a
-description that opens with what it is ("The work item's qualified id"). One it cannot see gets one
-that says UUID.
+The check decides statically from the document: the field's name, format and description, and what
+lies beside it. `openapigen/doc.go` has the rules, and what it cannot see. In particular, it cannot
+detect a technical id embedded inside an address, path, URL or label (even if mentioned in prose,
+unless the field's own name ends with a named thing), because it does not inspect runtime values. A
+field that is reported wrongly gets a description that opens with what it is ("The work item's
+qualified id"); a bare field whose name ends with a named thing (such as `project`) gets one that
+says UUID.
 
 ## docker
 
