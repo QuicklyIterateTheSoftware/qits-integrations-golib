@@ -37,10 +37,25 @@ const (
 // lower case, with no port, 443 or 8443 (443 is left out). For any other
 // value Handler sees the host and port of the deployer. If Options.PublicHost
 // is set, Handler sees that for every request.
+//
+// With QITS_PUBLIC_SESSION_HOST it keeps one session at each address of that
+// name (sessionhost.go). A value that is not a host name is logged as one WARN
+// and otherwise ignored. If Options.Address is set, the variable is not read.
 func ServeIngress(ctx context.Context, opts Options) error {
+	c, err := claimerFromEnv(opts)
+	if err != nil || c == nil {
+		return err
+	}
+	c.run(ctx)
+	return nil
+}
+
+// claimerFromEnv is the claimer for the deployer's variables, or nil when they
+// name no public host.
+func claimerFromEnv(opts Options) (*claimer, error) {
 	host, port, err := endpointFromEnv()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if host == "" {
 		log := opts.Log
@@ -48,17 +63,26 @@ func ServeIngress(ctx context.Context, opts Options) error {
 			log = slog.Default()
 		}
 		log.Info("no registration at the public ingress: the deployer named no public host", "variable", EnvEndpointHost)
-		return nil
+		return nil, nil
 	}
+	callerFixedHost, callerFixedAddress := opts.PublicHost != "", opts.Address != ""
 	c, err := newClaimer(atEndpoint(opts, host, port))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if opts.PublicHost == "" { // the caller's own, not the default of atEndpoint
+	if !callerFixedHost {
 		c.hosts = ingressHosts(host)
 	}
-	c.run(ctx)
-	return nil
+	if callerFixedAddress {
+		return c, nil
+	}
+	name, ok := sessionHostFromEnv()
+	if !ok {
+		c.log.Warn("the variable is not a host name and is ignored; one session is kept, dialled by the public host name", "variable", EnvSessionHost, "value", cut(name))
+		return c, nil
+	}
+	c.sessionHost, c.port = name, port
+	return c, nil
 }
 
 // atEndpoint fills the defaults of opts for the public host and port.

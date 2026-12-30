@@ -120,6 +120,11 @@ func newFakeAt(t *testing.T, p *pki, host, port, alpn, name string) *fakePublic 
 	if err != nil {
 		t.Fatalf("cannot listen on %s:%s: %v", host, port, err)
 	}
+	return newFakeOn(t, p, ln, alpn, name)
+}
+
+func newFakeOn(t *testing.T, p *pki, ln net.Listener, alpn, name string) *fakePublic {
+	t.Helper()
 	f := &fakePublic{t: t, addr: ln.Addr().String(), ln: ln, alpn: alpn, grant: "/svc/api/public"}
 	srvCert := p.leaf(t, []string{name}, "")
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},

@@ -80,6 +80,7 @@ imports (a `sed` over `*.go`) and in its `require` line (`go mod edit
 | `QITS_DOMAIN` (again) | `tlscert.DefaultURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/public-certificate`; neither set is an error |
 | `QITS_WORKLOAD_CERTIFICATE_URL` | `trust.WorkloadURL` | `https://certificates.qits.$QITS_DOMAIN/certificates/api/workload-certificates` |
 | `QITS_PUBLIC_ENDPOINT_HOST`, `QITS_PUBLIC_ENDPOINT_PORT` | `publicclaim.ServeIngress` (set by the deployer for a service with an https endpoint) | none: no registration at the public ingress |
+| `QITS_PUBLIC_SESSION_HOST` | `publicclaim.ServeIngress` (optional: a name with the IPv4 addresses of the ingresses) | none: one session, dialled by `QITS_PUBLIC_ENDPOINT_HOST` |
 | `QITS_TOGGLES_URL` | `toggles.New` (an origin, no path) | `https://toggles.qits.$QITS_DOMAIN`; neither set is an error |
 
 ## A service, start to finish
@@ -391,9 +392,30 @@ shares no network with it.
   returns nil. With only one it returns an error. The connection leaves the
   service's network directly, as any outbound call does; not through
   qits-egress, which would end the TLS that carries the client certificate.
+- `QITS_PUBLIC_SESSION_HOST` (optional) names the IPv4 addresses of the
+  ingresses. While the public ingress moves to another node, two of them serve,
+  and each routes only to the services registered at it. `ServeIngress` looks
+  the name up at its start and every 30 s and keeps one session at each
+  address, two at most, on the port of `QITS_PUBLIC_ENDPOINT_PORT`:
+  - Without the variable, or with `Options.Address` set, there is one session,
+    dialled by the public host name, and no lookup. A value that is not a host
+    name is logged as one WARN and then ignored.
+  - While the name has never resolved, there is one session by the public host
+    name. When it resolves, that session is kept if it is at one of the
+    addresses.
+  - When a later lookup fails, the last addresses stay. Only when no session
+    holds a claim is the public host name dialled again.
+  - An address that is gone is not dialled again; its session serves until that
+    ingress ends it, which is logged at INFO. If the address comes back, that
+    session is used again.
+  - Of more than two addresses, those in use are kept, then the lowest are
+    taken, with one WARN.
+  - `Options.Resolver` replaces `net.DefaultResolver` for these lookups, for
+    example in a test.
 - A session is TLS 1.3 on the public port with ALPN `public-ingress/1`. The
   server is checked as any public site (the system roots, or `Roots`; name
-  the host of the address). The client certificate is the workload
+  `QITS_PUBLIC_ENDPOINT_HOST` or `Options.ServerName` at every address, never
+  the session host). The client certificate is the workload
   certificate: it proves the application without handing the ingress a
   bearer. Then yamux with the service as the client. The first stream is the
   JSON-lines control stream (`claim`, `release`; `claimed`, `refused`,
@@ -412,20 +434,24 @@ shares no network with it.
   port of the deployer. `X-Forwarded-Host` from the ingress is never read;
   `X-Forwarded-Port` and `Forwarded` are dropped. If you set `PublicHost`,
   `Handler` sees that for every request.
-- One session at a time. On `goaway` (the ingress task stops) a new session is
-  dialled after the backoff, and the routing mesh sends it to the task that
-  replaces it; the old session serves until the ingress ends it. At most two
-  sessions live (`MaxSessions`); a third closes the oldest.
+- One session per address at a time. On `goaway` (the ingress task stops) a new
+  session is dialled at the same address after the backoff, and the routing mesh
+  sends it to the task that replaces it; the old session serves until the
+  ingress ends it. At most two sessions live at one address (`MaxSessions`),
+  and four over all; `MaxStreams` counts over all of them.
 - Every dial waits the backoff: 0.5 s doubling to 30 s, after a lost
   session, a refused claim and a `goaway` alike. It starts again from 0.5 s
   only after a session that lasted 30 s, so a host that answers every claim
-  with `goaway` cannot make the client spin.
+  with `goaway` cannot make the client spin. Failed claims log INFO once and
+  escalate to WARN once after 90 s (per address when using a session host; the
+  90 s go on if an address leaves and comes back within 10 minutes, without
+  counting the time away).
 - A refused claim closes the session and is tried again with backoff, so a
   prefix the next deploy declares is taken without a restart.
-- On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
-  (1 s), lets running requests finish (`DrainTimeout`, 20 s), and only then
-  closes; `ServeIngress` returns after that. Give the task a stop grace period
-  longer than both.
+- On ctx end all sessions at the same time send `release`, keep accepting for
+  `ReleaseGrace` (1 s), let running requests finish (`DrainTimeout`, 20 s), and
+  only then close; `ServeIngress` returns after that. Give the task a stop
+  grace period longer than both.
 - No bearer goes to the ingress. `trust.Workload` sends its bearer only to
   qits-certificates.
 
@@ -453,7 +479,10 @@ iss.End(downloadkey.IDText(id), expiry) // a token redeemed or revoked
 - On each session, after the granted claim: the whole ended backlog first (`Ended`, every key id
   whose until is still ahead, in `ended` lines of at most 256, possibly none), then `issuer-keys`
   last, so a restarted entry knows every ended key before a key of the issuer verifies (desk ruling
-  2026-12-25). Then each `End` as it comes, to every open session.
+  2026-12-25). Then each `End` as it comes, to every open session, so a used key is refused at both
+  ingresses. They hear of it some milliseconds apart, and an ingress whose session is broken hears
+  of it only with the backlog of its next session: until then it still accepts the key. So a
+  download key must not be the only protection. `Ended` may be called for two sessions at once.
 - While `Ended` fails, the session tries again with backoff (0.5 s to 30 s) and `issuer-keys`
   waits. `End` never blocks; a session with more than 4096 waiting reads the backlog again.
 - `PublicKeys` holds 1 to 4 keys: the current one, and the one before it while keys it signed live.
