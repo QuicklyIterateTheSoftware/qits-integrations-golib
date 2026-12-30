@@ -1150,6 +1150,24 @@ err := hub.Serve(w, r, live.Subscription{Sees: mayHave, State: readRows, Until: 
 `EVENT_SOURCE` reconnects when a stream ends, and gives up for good on any answer but 2xx, such as
 the 503 of a service that shuts down. A page opens it again itself when it is `CLOSED`.
 
+**Over a WebSocket.** `ServeSocket` carries the same frames, one per message, for a client that changes what it wants
+without a new connection (nodes-153). Each message of the client is the whole of what it wants:
+
+```go
+conn, err := websocket.Accept(w, r, …) // any library: Socket has only Read and Write
+err = hub.ServeSocket(r.Context(), socket{conn}, live.SocketOptions{Until: tokenExpiry,
+	Subscribe: func(ctx context.Context, message []byte) (live.Subscription, error) { … }})
+// close conn by what err is: nil, ErrClosed, ErrTooMany, ErrNothingAsked, or your own of Subscribe
+```
+
+`socket` only passes `Read` and `Write` on. `ServeSocket` leaves its last `Read` waiting, since cancelling that would cut the
+connection before a close code is sent, so **always close `conn` after it**: that ends the `Read`.
+
+After each message come the rows that the client does not have as they are, `gone` for those that left its list, and
+`ready`. What the caller may see is decided in `Subscribe`, for each list anew. The first one has to come within 10 s.
+A client that changes its list numbers its messages; put the number in `Subscription.List`, and the `ready` of that list
+is `{"kind":"ready","list":7}`.
+
 **Listening.** `Listen` blocks until its context ends:
 
 ```go
