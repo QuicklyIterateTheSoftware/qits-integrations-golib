@@ -161,7 +161,15 @@ func open(ctx context.Context, w http.ResponseWriter, r *http.Request) *writer {
 		out.mu.Lock()
 		defer out.mu.Unlock()
 		if out.writing {
-			_ = out.rc.SetWriteDeadline(time.Now())
+			deadline := time.Now()
+			if r.ProtoMajor >= 2 {
+				// On HTTP/2, an already-elapsed write deadline immediately resets
+				// the stream (RST_STREAM INTERNAL_ERROR), even when Flush has
+				// already succeeded. Leave a second for a healthy write to finish
+				// and close with EOF while still aborting a stuck write.
+				deadline = deadline.Add(time.Second)
+			}
+			_ = out.rc.SetWriteDeadline(deadline)
 		}
 	})
 	out.stop = func() {

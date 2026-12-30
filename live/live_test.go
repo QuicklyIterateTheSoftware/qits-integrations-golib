@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -571,6 +572,72 @@ func TestShutdownBreaksAStuckWriteOnHTTP2(t *testing.T) {
 	case <-served:
 	case <-time.After(Stall / 2):
 		t.Fatal("the shutdown waits for the write")
+	}
+}
+
+type flushCancelWriter struct {
+	http.ResponseWriter
+	flushes     int
+	cancelling  atomic.Bool
+	deadlineSet chan struct{}
+	once        sync.Once
+	cancel      context.CancelFunc
+}
+
+func (w *flushCancelWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *flushCancelWriter) SetWriteDeadline(d time.Time) error {
+	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(d)
+	if w.cancelling.Load() {
+		w.once.Do(func() { close(w.deadlineSet) })
+	}
+	return err
+}
+
+func (w *flushCancelWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	w.flushes++
+	if w.flushes == 2 {
+		w.cancelling.Store(true)
+		w.cancel()
+		select {
+		case <-w.deadlineSet:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// On HTTP/2, ending the stream while a healthy write is finishing closes it
+// cleanly with EOF rather than resetting it with RST_STREAM (INTERNAL_ERROR).
+func TestShutdownDuringAWriteClosesCleanlyOnHTTP2(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	hub := NewHub(ctx, Options{})
+	deadlineSet := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wrapped := &flushCancelWriter{
+			ResponseWriter: w,
+			deadlineSet:    deadlineSet,
+			cancel:         stop,
+		}
+		_ = hub.Serve(wrapped, r, Subscription{Sees: all})
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	res, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.ProtoMajor != 2 {
+		t.Fatalf("got %s, want HTTP/2", res.Proto)
+	}
+	r := &reader{t: t, res: res, lines: bufio.NewReader(res.Body)}
+	r.want(isReady)
+	if _, err := io.ReadAll(r.lines); err != nil {
+		t.Fatal(err)
 	}
 }
 
