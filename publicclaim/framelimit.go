@@ -151,6 +151,7 @@ type limited struct {
 	last    time.Time
 	streams map[uint32]*tracked
 	slots   map[uint32]*tracked // entries holding a slot, ended or not
+	closed  bool
 	err     error
 	resets  []uint32        // resets for the peer, written at the next frame boundary
 	waiting map[uint32]bool // the ids in resets: one reset per stream
@@ -251,6 +252,9 @@ func (p *limited) received(typ byte, flags uint16, id uint32) (bool, error) {
 	if t == nil {
 		if flags&yamuxFlagSYN == 0 || flags&yamuxFlagRST != 0 {
 			return false, nil // refused, ended or never opened
+		}
+		if p.closed {
+			return false, nil
 		}
 		if p.slots[id] != nil || len(p.streams) >= p.l.MaxOpen || !p.l.Admit() {
 			p.refused++
@@ -387,6 +391,7 @@ func (p *limited) Close() error {
 	p.closing.Do(func() {
 		close(p.done)
 		p.mu.Lock()
+		p.closed = true
 		// A stream the server took keeps its slot until its handler is
 		// done (Done): a closed session does not stop a running handler.
 		n := 0

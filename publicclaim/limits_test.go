@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"runtime"
@@ -419,5 +420,255 @@ func TestManyResetsAtOnceForAPausedHostKeepTheSession(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if r.ys.IsClosed() {
 		t.Fatalf("the session ended: %v", r.lc.Err())
+	}
+}
+
+// lateSynConn is a net.Conn whose Read blocks until Close is called and then
+// returns a buffered SYN frame, reproducing the race where a frame is read
+// just as the session closes.
+type lateSynConn struct {
+	net.Conn
+	frame  []byte
+	closed chan struct{}
+	once   sync.Once
+	sent   bool
+}
+
+func newLateSynConn(frame []byte) *lateSynConn {
+	c, peer := net.Pipe()
+	_ = peer.Close()
+	return &lateSynConn{Conn: c, frame: frame, closed: make(chan struct{})}
+}
+
+func (c *lateSynConn) Read(b []byte) (int, error) {
+	<-c.closed
+	if c.sent {
+		return 0, io.EOF
+	}
+	c.sent = true
+	return copy(b, c.frame), io.EOF
+}
+
+func (c *lateSynConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (c *lateSynConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *lateSynConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// Bound 3: a stream whose SYN is read as the connection closes must not take
+// a slot of MaxStreams, because Close has already released slots and yamux
+// will never hand the stream on.
+func TestAStreamReadAsTheConnectionClosesTakesNoSlot(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	g := newGate(1, quiet)
+	var admitted, released atomic.Int64
+	frame := r5frame(yamuxTypeData, yamuxFlagSYN, 2, 3, []byte("GET"))
+	conn := newLateSynConn(frame)
+	lc := newLimited(conn, Limits{
+		Admit: func() bool {
+			if !g.admit() {
+				return false
+			}
+			admitted.Add(1)
+			return true
+		},
+		Release: func() {
+			released.Add(1)
+			g.done()
+		},
+	})
+
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		_, err := lc.Read(buf)
+		readDone <- err
+	}()
+
+	_ = lc.Close()
+	if err := <-readDone; !errors.Is(err, io.EOF) {
+		t.Fatalf("Read returned %v, want io.EOF", err)
+	}
+	if admitted.Load() != 0 || released.Load() != 0 || len(g.slots) != 0 {
+		t.Fatalf("admitted=%d released=%d held=%d, want 0/0/0", admitted.Load(), released.Load(), len(g.slots))
+	}
+	if !g.admit() {
+		t.Fatal("gate slot was lost")
+	}
+	g.done()
+}
+
+// discardConn is a minimal net.Conn whose writes succeed immediately and
+// whose Read blocks until Close.
+type discardConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newDiscardConn() *discardConn {
+	c, peer := net.Pipe()
+	_ = peer.Close()
+	return &discardConn{Conn: c, closed: make(chan struct{})}
+}
+
+func (c *discardConn) Read([]byte) (int, error)         { <-c.closed; return 0, io.EOF }
+func (c *discardConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (c *discardConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *discardConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// Bound 3: in any order of incoming/outgoing frames, Handed, Done, and Close,
+// every admitted slot is released exactly once.
+func TestEverySlotComesBackOnceInAnyOrderWithTheClose(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rng := rand.New(rand.NewPCG(5979, 1))
+
+	for trial := range 300 {
+		maxStreams := 1 + rng.IntN(4)
+		g := newGate(maxStreams, quiet)
+		var admitted, released atomic.Int64
+		lc := newLimited(newDiscardConn(), Limits{
+			MaxOpen: maxOpenStreams(maxStreams),
+			Admit: func() bool {
+				if !g.admit() {
+					return false
+				}
+				admitted.Add(1)
+				return true
+			},
+			Release: func() {
+				if released.Add(1) > admitted.Load() {
+					t.Errorf("trial %d: released more slots than admitted", trial)
+					return
+				}
+				g.done()
+			},
+		})
+
+		ids := []uint32{2, 4, 6, 8, 10}
+		handed := make(map[uint32]bool, len(ids))
+		var actions []func()
+		for _, id := range ids {
+			id := id
+			synFlags := uint16(yamuxFlagSYN)
+			if rng.IntN(2) == 0 {
+				synFlags |= yamuxFlagFIN
+			}
+			var synFrame []byte
+			if rng.IntN(2) == 0 {
+				synFrame = r5frame(yamuxTypeData, synFlags, id, 3, []byte("GET"))
+			} else {
+				synFrame = r5frame(yamuxTypeWindowUpd, synFlags, id, 0, nil)
+			}
+			actions = append(actions, func() { _, _ = lc.incoming(synFrame) })
+
+			switch rng.IntN(3) {
+			case 0:
+				f := r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, id, 0, nil)
+				actions = append(actions, func() { _, _ = lc.incoming(f) })
+			case 1:
+				f := r5frame(yamuxTypeWindowUpd, yamuxFlagRST, id, 0, nil)
+				actions = append(actions, func() { _, _ = lc.incoming(f) })
+			}
+
+			switch rng.IntN(3) {
+			case 0:
+				f := r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, id, 0, nil)
+				actions = append(actions, func() { _, _ = lc.Write(f) })
+			case 1:
+				f := r5frame(yamuxTypeWindowUpd, yamuxFlagRST, id, 0, nil)
+				actions = append(actions, func() { _, _ = lc.Write(f) })
+			}
+
+			actions = append(actions, func() {
+				if lc.Handed(id) {
+					handed[id] = true
+				}
+			})
+			actions = append(actions, func() { lc.Done(id) })
+		}
+		actions = append(actions, func() { _ = lc.Close() })
+		actions = append(actions, func() { _ = lc.Close() })
+
+		rng.Shuffle(len(actions), func(i, j int) { actions[i], actions[j] = actions[j], actions[i] })
+		for _, fn := range actions {
+			fn()
+		}
+		_ = lc.Close()
+		for id, ok := range handed {
+			if ok {
+				lc.Done(id)
+			}
+		}
+
+		if admitted.Load() != released.Load() || len(g.slots) != 0 {
+			t.Fatalf("trial %d: admitted=%d released=%d held=%d", trial, admitted.Load(), released.Load(), len(g.slots))
+		}
+		lc.mu.Lock()
+		rem := len(lc.slots)
+		lc.mu.Unlock()
+		if rem != 0 {
+			t.Fatalf("trial %d: %d slots still tracked", trial, rem)
+		}
+	}
+
+	// Concurrent interleaving under the race detector.
+	for trial := range 50 {
+		g := newGate(2, quiet)
+		var admitted, released atomic.Int64
+		lc := newLimited(newDiscardConn(), Limits{
+			MaxOpen: maxOpenStreams(2),
+			Admit: func() bool {
+				if !g.admit() {
+					return false
+				}
+				admitted.Add(1)
+				return true
+			},
+			Release: func() {
+				if released.Add(1) > admitted.Load() {
+					t.Errorf("concurrent trial %d: released more slots than admitted", trial)
+					return
+				}
+				g.done()
+			},
+		})
+		ids := []uint32{2, 4, 6, 8}
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for _, id := range ids {
+				_, _ = lc.incoming(r5frame(yamuxTypeWindowUpd, yamuxFlagSYN, id, 0, nil))
+				_, _ = lc.incoming(r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, id, 0, nil))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for _, id := range ids {
+				if lc.Handed(id) {
+					lc.Done(id)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for _, id := range ids {
+				_, _ = lc.Write(r5frame(yamuxTypeWindowUpd, yamuxFlagFIN, id, 0, nil))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = lc.Close()
+		}()
+		wg.Wait()
+		_ = lc.Close()
+		if admitted.Load() != released.Load() || len(g.slots) != 0 {
+			t.Fatalf("concurrent trial %d: admitted=%d released=%d held=%d", trial, admitted.Load(), released.Load(), len(g.slots))
+		}
 	}
 }
