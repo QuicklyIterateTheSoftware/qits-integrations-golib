@@ -88,7 +88,9 @@ func TestDroppedSessionLogsAtInfo(t *testing.T) {
 		<-done
 	})
 
-	eventually(t, "initial claim", func() bool { return f.live() == 1 })
+	eventually(t, "initial claim", func() bool {
+		return f.live() == 1 && logs.count(slog.LevelInfo, "claimed public prefixes") == 1
+	})
 	f.mu.Lock()
 	_ = f.sessions[0].ys.Close()
 	f.mu.Unlock()
@@ -189,7 +191,9 @@ func TestNoClaimGraceEscalatesAfter90sAndResetsOnRecovery(t *testing.T) {
 
 	// Recovery resets both the backoff (once session lasts >= maxBackoff) and the grace timer.
 	f.refuse.Store(false)
-	eventually(t, "recovered claim", func() bool { return f.live() == 1 })
+	eventually(t, "recovered claim", func() bool {
+		return f.live() == 1 && logs.count(slog.LevelInfo, "claimed public prefixes") == 1
+	})
 
 	// Advance past maxBackoff so the backoff resets to firstBackoff when the session ends.
 	advance(maxBackoff + time.Second)
