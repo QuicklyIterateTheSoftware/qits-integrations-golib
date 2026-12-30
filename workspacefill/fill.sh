@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fills the directory of one workspace from the git mirror of its node (qits-5400), as root:
+# Fills the directory of one workspace from the git mirror of its node (qits-5400, qits-5999), as the
+# workspace user (non-root):
 #   fill.sh <workspace id> <git base> [<project id> <slug> <wrapper>]...
 # Every wrapper comes to base/<slug>, with its submodules at their gitlinks. The object files are hard links
 # to those of the mirror, so nothing here may change one: neither its owner nor its mode nor its content.
@@ -7,15 +8,17 @@
 # the time, try again.
 set -euo pipefail
 umask 022
-root=${QITS_FILL_ROOT:-/srv/qits}
+root=${QITS_FILL_ROOT:-/srv/qits/qits-workspaces/node-work}
 mirror=$root/mirror/githost
-owner=${QITS_FILL_OWNER:-1000:1000}
 workspace=$1 base=${2%/}
 shift 2
 
 mkdir -p "$root/workspaces"
 exec 9> "$root/workspaces/.lock" # one that was given up may still run
 flock -w "${QITS_FILL_WAIT:-240}" 9 || { echo 'other workspaces are being filled, try again' >&2; exit 4; }
+if [ ! -e "$root/workspaces/CACHEDIR.TAG" ]; then
+  printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This directory holds workspace checkouts recreated from the git mirror.\n' > "$root/workspaces/CACHEDIR.TAG"
+fi
 rm -rf "$root"/workspaces/.*.part # of a filling that was killed
 
 # The mirror belongs to another user than this one. Only a file can say that this is fine: a local clone starts
@@ -108,7 +111,5 @@ while [ $# -ge 3 ]; do
   submodules "$part/base/$2" "$1"
   shift 3
 done
-# A linked file keeps its owner, or it would change in the mirror too.
-find "$part" \( -type d -o -type l -o -links 1 \) -print0 | xargs -0 -r chown -h "$owner"
 mv -T "$part" "$target"
 echo "filled $target"

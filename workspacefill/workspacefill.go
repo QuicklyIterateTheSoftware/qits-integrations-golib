@@ -1,6 +1,7 @@
 // Package workspacefill is the command that fills a workspace's directory from the git mirror of its node
-// (qits-5400). qits-workspaces runs it in a container on a node, the qits CLI on a person's machine: as root,
-// with only Root mounted at Root, and in an image with bash, git and flock, such as the workspace image.
+// (qits-5400, qits-5999). qits-workspaces runs it in a container on a node, the qits CLI on a person's machine:
+// as the workspace user (non-root, 1000:1000), with only Root mounted at Root, and in an image with bash, git
+// and flock, such as the workspace image.
 package workspacefill
 
 import (
@@ -12,8 +13,8 @@ import (
 )
 
 const (
-	// Root is the platform's directory on the host.
-	Root = "/srv/qits"
+	// Root is the dedicated local sub-root for the node's git mirror and workspace checkouts.
+	Root = "/srv/qits/qits-workspaces/node-work"
 	// Mirror holds the mirror's repositories, <project id>/<name>.git.
 	Mirror = Root + "/mirror/githost"
 	// Workspaces holds one directory per workspace, <workspace id>.

@@ -1,7 +1,6 @@
 package workspacefill
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,8 +70,8 @@ func (n node) fill(workspace string, env ...string) (string, int) {
 		n.t.Fatal(err)
 	}
 	c := exec.Command(argv[0], argv[1:]...)
-	// On a node the mirror belongs to another user than the one that fills.
-	c.Env = append(append(os.Environ(), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "QITS_FILL_ROOT="+n.root, fmt.Sprintf("QITS_FILL_OWNER=%d:%d", os.Getuid(), os.Getgid())), env...)
+	// Keep safe.directory coverage even when the mirror belongs to another user.
+	c.Env = append(append(os.Environ(), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "QITS_FILL_ROOT="+n.root), env...)
 	out, err := c.CombinedOutput()
 	if err != nil && c.ProcessState == nil {
 		n.t.Fatal(err)
@@ -350,5 +349,69 @@ func TestCommandRefuses(t *testing.T) {
 		if argv, err := call(); err == nil {
 			t.Errorf("%s: %v", name, argv)
 		}
+	}
+}
+
+func TestDefaultPaths(t *testing.T) {
+	if Root != "/srv/qits/qits-workspaces/node-work" {
+		t.Errorf("Root = %q", Root)
+	}
+	if Mirror != "/srv/qits/qits-workspaces/node-work/mirror/githost" {
+		t.Errorf("Mirror = %q", Mirror)
+	}
+	if Workspaces != "/srv/qits/qits-workspaces/node-work/workspaces" {
+		t.Errorf("Workspaces = %q", Workspaces)
+	}
+	if got := Directory("ws-1"); got != "/srv/qits/qits-workspaces/node-work/workspaces/ws-1" {
+		t.Errorf("Directory = %q", got)
+	}
+	if !strings.Contains(script, "QITS_FILL_ROOT:-"+Root) {
+		t.Errorf("fill.sh does not default QITS_FILL_ROOT to %s", Root)
+	}
+}
+
+func TestNonRootFillAndCacheDirTag(t *testing.T) {
+	t.Parallel()
+	n := estate(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "chown"), []byte("#!/bin/sh\necho 'chown must not be called' >&2\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := "PATH=" + bin + ":" + os.Getenv("PATH")
+
+	out, code := n.fill("ws1", pathEnv)
+	if code != 0 {
+		t.Fatalf("non-root fill failed (exit %d): %s", code, out)
+	}
+	base := filepath.Join(n.root, "workspaces/ws1/base")
+	gitDir := n.git(filepath.Join(base, "qits"), "rev-parse", "--absolute-git-dir")
+	if inode(t, gitDir+"/objects/pack/*.pack") != inode(t, n.bare("p1", "wrapper")+"/objects/pack/*.pack") {
+		t.Errorf("non-root fill copied pack instead of hard-linking")
+	}
+
+	tagPath := filepath.Join(n.root, "workspaces/CACHEDIR.TAG")
+	tag, err := os.ReadFile(tagPath)
+	if err != nil {
+		t.Fatalf("CACHEDIR.TAG missing: %v", err)
+	}
+	const sig = "Signature: 8a477f597d28d172789f06886806bc55"
+	if !strings.HasPrefix(string(tag), sig) {
+		t.Errorf("CACHEDIR.TAG = %q, want prefix %q", string(tag), sig)
+	}
+
+	// An existing CACHEDIR.TAG is left untouched.
+	custom := sig + "\n# existing\n"
+	if err := os.WriteFile(tagPath, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := n.fill("ws2", pathEnv); code != 0 {
+		t.Fatalf("second non-root fill failed (exit %d): %s", code, out)
+	}
+	after, err := os.ReadFile(tagPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != custom {
+		t.Errorf("existing CACHEDIR.TAG was overwritten: got %q, want %q", string(after), custom)
 	}
 }
