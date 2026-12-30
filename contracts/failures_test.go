@@ -304,6 +304,10 @@ var failures = map[string]failure{
 		fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
 		EventsPact(t, eventsMasters, EventsCalls{Listeners: []CatchUpListener{{ConsumerID: "a", Names: []string{"X"}}}})
 	}, "durable listeners need EventsCalls.Newest, After and PageSize"},
+	"kits: certificates with neither call": {func(t *testing.T) {
+		fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
+		CertificatesPact(t, certificatesMasters, CertificatesCalls{})
+	}, "CertificatesPact needs at least one of CertificatesCalls.Fetch or IssueWorkload"},
 	"kits: no go.mod": {func(t *testing.T) {
 		noModuleRepo(t)
 		IdpPact(t, idpMasters, fakeIdpCalls)
@@ -319,9 +323,9 @@ var failures = map[string]failure{
 		Guard(t, GuardOptions{})
 	}, "contracts: parsing"},
 	"guard: a library without kit": {func(t *testing.T) {
-		fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease, "internal/x/x.go": "package x\n\nimport \"example.test/qits-integrations-golib/trust\"\n\nvar _ = trust.IssueWorkload\n"})
+		fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease, "internal/x/x.go": "package x\n\nimport \"example.test/qits-integrations-golib/trust\"\n\nvar _ = trust.NewAnchors\n"})
 		Guard(t, GuardOptions{})
-	}, "uses trust.IssueWorkload, which has no pact kit yet"},
+	}, "uses trust.NewAnchors, which has no pact kit yet"},
 	"guard: no module line": {func(t *testing.T) {
 		root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease})
 		write(t, filepath.Join(root, "go.mod"), "go 1.27.0\n")

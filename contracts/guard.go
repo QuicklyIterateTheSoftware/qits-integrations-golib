@@ -77,8 +77,8 @@ var Libraries = []Library{
 	// A durable listener's catch-up reads qits-events: EventsPact with EventsCalls.Listeners.
 	{Name: "eventstream.Listener", Import: "qits-eventstream-golib", Idents: []string{"Listener"},
 		Provider: "qits-events-service", Operations: []string{"listEvents"}},
-	{Name: "trust.IssueWorkload", Import: "qits-integrations-golib/trust", Idents: []string{"IssueWorkload"},
-		Provider: "qits-certificates-service"},
+	{Name: "trust.IssueWorkload", Import: "qits-integrations-golib/trust", Idents: []string{"IssueWorkload", "Workload"},
+		Provider: "qits-certificates-service", Operations: []string{"issueWorkloadCertificate"}},
 	{Name: "trust.NewAnchors", Import: "qits-integrations-golib/trust", Idents: []string{"NewAnchors", "Anchors"},
 		Provider: "qits-certificates-service"},
 	{Name: "tlscert.New", Import: "qits-integrations-golib/tlscert", Idents: []string{"New", "Holder"},

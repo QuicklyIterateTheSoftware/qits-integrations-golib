@@ -185,3 +185,56 @@ func TestRenewAfterWithoutALeaf(t *testing.T) {
 		t.Fatalf("late: %v", d)
 	}
 }
+
+func TestPactIssueWorkload(t *testing.T) {
+	ctx := context.Background()
+	const fixtureCSR = "-----BEGIN CERTIFICATE REQUEST-----\nfixture\n-----END CERTIFICATE REQUEST-----\n"
+
+	var gotCSR, gotCT, gotAccept, gotAuth string
+	status := http.StatusCreated
+	respBody := `{"certificate":"-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n","chain":"chain"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CSR string `json:"csr"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotCSR = body.CSR
+		gotCT = r.Header.Get("Content-Type")
+		gotAccept = r.Header.Get("Accept")
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer srv.Close()
+
+	if err := PactIssueWorkload(ctx, srv.Client(), srv.URL+"/certificates/api/workload-certificates", fixtureCSR); err != nil {
+		t.Fatalf("201 issued: %v", err)
+	}
+	if gotCSR != fixtureCSR || gotCT != "application/json" || gotAccept != "application/json" || !strings.HasPrefix(gotAuth, "Bearer ") {
+		t.Fatalf("request = csr:%q ct:%q accept:%q auth:%q", gotCSR, gotCT, gotAccept, gotAuth)
+	}
+
+	status = http.StatusOK
+	if err := PactIssueWorkload(ctx, srv.Client(), srv.URL, fixtureCSR); err != nil {
+		t.Fatalf("200 issued: %v", err)
+	}
+
+	status = http.StatusForbidden
+	respBody = `{"error":"a person's token"}`
+	if err := PactIssueWorkload(ctx, srv.Client(), srv.URL, fixtureCSR); err == nil || !strings.Contains(err.Error(), "answered 403") {
+		t.Fatalf("403 refused: %v", err)
+	}
+
+	status = http.StatusCreated
+	respBody = `{"chain":"only-chain"}`
+	if err := PactIssueWorkload(ctx, srv.Client(), srv.URL, fixtureCSR); err == nil || !strings.Contains(err.Error(), "holds no certificate") {
+		t.Fatalf("missing certificate: %v", err)
+	}
+
+	if err := PactIssueWorkload(ctx, nil, "", fixtureCSR); err == nil || !strings.Contains(err.Error(), "no workload certificate URL") {
+		t.Fatalf("empty URL: %v", err)
+	}
+	if err := PactIssueWorkload(ctx, nil, "http://user:secret@[::1", fixtureCSR); err == nil || !strings.Contains(err.Error(), "not usable") {
+		t.Fatalf("bad URL: %v", err)
+	}
+}

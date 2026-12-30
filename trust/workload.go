@@ -44,20 +44,6 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 	if tokens == nil {
 		return tls.Certificate{}, errors.New("trust: a workload certificate needs the service's bearer")
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
-	c := *client
-	own, keep := c.CheckRedirect, keepBearerOnRedirect("", allowedHosts)
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if own != nil {
-			if err := own(req, via); err != nil {
-				return err
-			}
-		}
-		return keep(req, via)
-	}
-	client = &c
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -67,37 +53,9 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 		return tls.Certificate{}, err
 	}
 	csr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
-	body, _ := json.Marshal(map[string]string{"csr": string(csr)})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	answer, err := issueWorkloadCall(ctx, client, url, string(csr), tokens, allowedHosts)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("trust: the workload address %s is not usable", redactURL(url))
-	}
-	if !BearerAllowed(req.URL, "", allowedHosts) {
-		return tls.Certificate{}, fmt.Errorf("trust: %s is not a platform host; the bearer is not sent there", req.URL.Redacted())
-	}
-	tok, err := tokens.Token(ctx)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("trust: no bearer: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+tok)
-	res, err := client.Do(req)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("trust: POST %s: %w", redactURL(url), err)
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
-		return tls.Certificate{}, fmt.Errorf("trust: POST %s answered %d", redactURL(url), res.StatusCode)
-	}
-	var answer struct {
-		Certificate string `json:"certificate"`
-		Chain       string `json:"chain"`
-	}
-	if err := json.Unmarshal(raw, &answer); err != nil || answer.Certificate == "" {
-		return tls.Certificate{}, fmt.Errorf("trust: the answer holds no certificate")
+		return tls.Certificate{}, err
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -112,6 +70,64 @@ func IssueWorkload(ctx context.Context, client *http.Client, url string, tokens 
 		return tls.Certificate{}, fmt.Errorf("trust: the certificate does not match the key: %w", err)
 	}
 	return cert, nil
+}
+
+type workloadAnswer struct {
+	Certificate string `json:"certificate"`
+	Chain       string `json:"chain"`
+}
+
+func issueWorkloadCall(ctx context.Context, client *http.Client, url, csrPEM string, tokens TokenSource, allowedHosts []string) (workloadAnswer, error) {
+	if url == "" {
+		return workloadAnswer{}, errors.New("trust: no workload certificate URL")
+	}
+	if tokens == nil {
+		return workloadAnswer{}, errors.New("trust: a workload certificate needs the service's bearer")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	c := *client
+	own, keep := c.CheckRedirect, keepBearerOnRedirect("", allowedHosts)
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if own != nil {
+			if err := own(req, via); err != nil {
+				return err
+			}
+		}
+		return keep(req, via)
+	}
+	client = &c
+
+	body, _ := json.Marshal(map[string]string{"csr": csrPEM})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return workloadAnswer{}, fmt.Errorf("trust: the workload address %s is not usable", redactURL(url))
+	}
+	if !BearerAllowed(req.URL, "", allowedHosts) {
+		return workloadAnswer{}, fmt.Errorf("trust: %s is not a platform host; the bearer is not sent there", req.URL.Redacted())
+	}
+	tok, err := tokens.Token(ctx)
+	if err != nil {
+		return workloadAnswer{}, fmt.Errorf("trust: no bearer: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := client.Do(req)
+	if err != nil {
+		return workloadAnswer{}, fmt.Errorf("trust: POST %s: %w", redactURL(url), err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
+		return workloadAnswer{}, fmt.Errorf("trust: POST %s answered %d", redactURL(url), res.StatusCode)
+	}
+	var answer workloadAnswer
+	if err := json.Unmarshal(raw, &answer); err != nil || answer.Certificate == "" {
+		return workloadAnswer{}, fmt.Errorf("trust: the answer holds no certificate")
+	}
+	return answer, nil
 }
 
 // Workload keeps a workload certificate current. Its GetClientCertificate

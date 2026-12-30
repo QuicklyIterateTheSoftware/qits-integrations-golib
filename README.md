@@ -901,7 +901,9 @@ by `cgroupreadcopy_test.go`, because the packages never import each other.
   Build a new transport from it when the anchors change.
 - `Workload` keeps a workload certificate: an EC P-256 key made in the process,
   a CSR with an empty subject sent to qits-certificates with the bearer, renewal
-  at two thirds of its life. `GetClientCertificate` fits `tls.Config`.
+  at two thirds of its life. `GetClientCertificate` fits `tls.Config`. Pact:
+  pass `IssueWorkload: trust.PactIssueWorkload` to `contracts.CertificatesPact`;
+  `Guard` asks for it when the code uses `trust.Workload` or `trust.IssueWorkload`.
 
 ## db
 
@@ -1266,7 +1268,7 @@ the package from one test package; it keeps no contract logic of its own.
    		// with toggles.New: contracts.TogglesPact(t, togglesgm.FS, contracts.TogglesCalls{Bool: toggles.PactBool}, "<slug>")
    		// and, for each client of its own, a pact built from that provider's golden masters:
    		// contracts.MustReadGoldenMasters(t, othergm.FS, "qits-other-service").Pact(t, "<this repository>", nil, rows...)
-   		// with tlscert.New: contracts.CertificatesPact(t, certificatesgm.FS, contracts.CertificatesCalls{Fetch: tlscert.PactFetch}),
+   		// with tlscert.New / trust.Workload: contracts.CertificatesPact(t, certificatesgm.FS, contracts.CertificatesCalls{Fetch: tlscert.PactFetch, IssueWorkload: trust.PactIssueWorkload}),
    		// beside rows of its own to qits-certificates through the same library (trust.Anchors): Merge joins them
    	)
    }

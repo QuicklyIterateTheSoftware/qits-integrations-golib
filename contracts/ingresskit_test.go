@@ -108,8 +108,8 @@ func TestGuardWantsTheIngressRowsForTheIngressParts(t *testing.T) {
 
 var certificatesMasters = os.DirFS(must(filepath.Abs("testdata/golden-masters/qits-certificates")))
 
-// fakeCertificatesCalls asks what tlscert asks: GET with the bearer and,
-// for the serial held, If-None-Match.
+// fakeCertificatesCalls asks what tlscert and trust.Workload ask: GET with the
+// bearer (and If-None-Match for the serial held) and POST with the JSON CSR.
 var fakeCertificatesCalls = CertificatesCalls{
 	Fetch: func(ctx context.Context, c *http.Client, url, authorization, serial string) error {
 		req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -121,6 +121,15 @@ var fakeCertificatesCalls = CertificatesCalls{
 		}
 		return send(c, req, want)
 	},
+}
+
+var fakeWorkloadCall = func(ctx context.Context, c *http.Client, url, csrPEM string) error {
+	body, _ := json.Marshal(map[string]string{"csr": csrPEM})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer contract-workload-token")
+	return send(c, req, http.StatusCreated)
 }
 
 func TestCertificatesPactHoldsTheFetch(t *testing.T) {
@@ -143,5 +152,107 @@ func TestCertificatesPactHoldsTheFetch(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("the pact lacks %s", want)
 		}
+	}
+}
+
+func TestCertificatesPactHoldsWorkloadRowsWithoutAuthorizationHeader(t *testing.T) {
+	root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease + "    qits-certificates-service: { packages: [maven] }\n"})
+	t.Setenv(UpdateEnv, "true")
+	calls := fakeCertificatesCalls
+	calls.IssueWorkload = fakeWorkloadCall
+	CertificatesPact(t, certificatesMasters, calls).Run(t)
+	if t.Failed() {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(root, PactsDir, "qits-demo-service_qits-integrations-golib_qits-certificates-service.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pact struct {
+		Interactions []struct {
+			Description string
+			Request     struct {
+				Headers map[string]any
+			}
+			Response struct {
+				Status int
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &pact); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, i := range pact.Interactions {
+		got = append(got, i.Description)
+		if strings.HasPrefix(i.Description, "trust.Workload:") {
+			for k := range i.Request.Headers {
+				if strings.EqualFold(k, "Authorization") {
+					t.Errorf("%s must not record an Authorization header, got %v", i.Description, i.Request.Headers)
+				}
+			}
+		}
+	}
+	sort.Strings(got)
+	want := []string{
+		"tlscert.Holder: getPublicCertificate (none yet)",
+		"tlscert.Holder: getPublicCertificate (the certificate)",
+		"tlscert.Holder: getPublicCertificate (the serial held)",
+		"trust.Workload: issueWorkloadCertificate (issued)",
+		"trust.Workload: issueWorkloadCertificate (refused)",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("interactions:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+func TestCertificatesPactHoldsWorkloadOnly(t *testing.T) {
+	root := fakeRepo(t, map[string]string{ReleaseConfig: declaredRelease + "    qits-certificates-service: { packages: [maven] }\n"})
+	t.Setenv(UpdateEnv, "true")
+	CertificatesPact(t, certificatesMasters, CertificatesCalls{IssueWorkload: fakeWorkloadCall}).Run(t)
+	if t.Failed() {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(root, PactsDir, "qits-demo-service_qits-integrations-golib_qits-certificates-service.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"trust.Workload: issueWorkloadCertificate (issued)"`,
+		`"trust.Workload: issueWorkloadCertificate (refused)"`,
+		`"status": 201`, `"status": 403`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the pact lacks %s", want)
+		}
+	}
+	if strings.Contains(string(raw), "getPublicCertificate") {
+		t.Errorf("workload-only pact unexpectedly contains getPublicCertificate")
+	}
+}
+
+func childWorkloadGuard(t *testing.T) {
+	fakeRepo(t, map[string]string{
+		ReleaseConfig: declaredRelease + "    qits-certificates-service: { packages: [maven] }\n",
+		"main.go":     "package main\n\nimport \"example.test/qits-integrations-golib/trust\"\n\nvar _ = trust.Workload{}\n\nfunc main() {}\n",
+	})
+	calls := fakeCertificatesCalls
+	if os.Getenv("CHILD_PASS") != "" {
+		calls.IssueWorkload = fakeWorkloadCall
+	}
+	Guard(t, GuardOptions{Pacts: []ConsumerPact{CertificatesPact(t, certificatesMasters, calls)}})
+}
+
+func TestGuardWantsTheWorkloadRowsForTrustWorkload(t *testing.T) {
+	if os.Getenv(childEnv) != "" {
+		childWorkloadGuard(t)
+		return
+	}
+	out, err := runChild(t, "TestGuardWantsTheWorkloadRowsForTrustWorkload")
+	if want := "uses trust.IssueWorkload, which calls qits-certificates-service issueWorkloadCertificate, and no pact holds that operation"; err == nil || !strings.Contains(out, want) {
+		t.Errorf("the guard did not say %q:\n%s", want, out)
+	}
+	if out, err := runChild(t, "TestGuardWantsTheWorkloadRowsForTrustWorkload", "CHILD_PASS=1"); err != nil {
+		t.Fatalf("the guard failed with the workload rows:\n%s", out)
 	}
 }

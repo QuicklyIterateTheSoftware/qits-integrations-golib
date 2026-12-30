@@ -3,6 +3,7 @@ package contracts
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -389,54 +390,98 @@ func consumerName(t *testing.T) string {
 	return d.Repository
 }
 
-// CertificatesCalls are qits-integrations-golib tlscert's calls to
-// qits-certificates (qits-3258). Pass tlscert.PactFetch.
+// CertificatesCalls are qits-integrations-golib's calls to qits-certificates:
+// tlscert's fetch of the public certificate (qits-3258, pass tlscert.PactFetch)
+// and trust's workload certificate issue (qits-5953, pass trust.PactIssueWorkload).
+// Set at least one.
 type CertificatesCalls struct {
-	Fetch func(ctx context.Context, client *http.Client, url, authorization, serial string) error
+	Fetch         func(ctx context.Context, client *http.Client, url, authorization, serial string) error
+	IssueWorkload func(ctx context.Context, client *http.Client, url, csrPEM string) error
 }
 
-// The provider states of API A1 the certificates kit reads. qits-certificates
-// records them in its golden masters (qits-3257 F1.2) under operationId
-// getPublicCertificate, with the params authorization (the bearer as sent)
-// and serial.
+// The provider states of qits-certificates' golden masters the certificates kit
+// reads: API A1 (getPublicCertificate, with params authorization and serial) and
+// workload certificate issuance (issueWorkloadCertificate, qits-5953).
 const (
-	certificateHeld    = "a public certificate is held"
-	certificateCurrent = "a holder of the current public certificate"
-	noCertificateYet   = "no public certificate yet"
+	certificateHeld            = "a public certificate is held"
+	certificateCurrent         = "a holder of the current public certificate"
+	noCertificateYet           = "no public certificate yet"
+	workloadCertificateIssued  = "workload certificate issued"
+	workloadCertificateRefused = "workload certificate refused"
 )
 
-// CertificatesPact is the pact of tlscert's fetch of the public certificate
-// with its key (API A1), built from qits-certificates' golden masters
-// (masters: the FS of qits-certificates-golden-masters): the certificate
-// answered, 304 to the serial held, and 503 while none is held.
+// CertificatesPact is the pact of qits-integrations-golib's calls to
+// qits-certificates, built from qits-certificates' golden masters (masters: the
+// FS of qits-certificates-golden-masters):
+//   - when Fetch is set, tlscert's fetch of the public certificate with its key
+//     (API A1): the certificate answered, 304 to the serial held, and 503 while
+//     none is held;
+//   - when IssueWorkload is set, trust's workload certificate issue: 201 issued
+//     and 403 refused (the golden masters record no Authorization header; the
+//     provider injects the state's caller when Authorization is empty).
 func CertificatesPact(t *testing.T, masters fs.FS, calls CertificatesCalls) ConsumerPact {
 	t.Helper()
-	certificates := MustReadGoldenMasters(t, masters, "qits-certificates-service")
-	row := func(variant, state string, headers map[string]string, consumes []string, serial func(Operation) string) GoldenRow {
-		return GoldenRow{
-			Trigger: OnCall("tlscert.Holder"), State: state, OperationID: "getPublicCertificate", Variant: variant,
-			RequestHeaders: headers, Consumes: consumes,
-			Call: func(ctx context.Context, base string, op Operation) error {
-				err := calls.Fetch(ctx, http.DefaultClient, base+op.Example(op.Path), op.Params["authorization"], serial(op))
-				if op.Status >= 400 {
-					if err == nil {
-						return fmt.Errorf("contracts: the fetch passed, and qits-certificates answers %d in '%s'", op.Status, state)
-					}
-					return nil
-				}
-				return err
-			},
-		}
+	if calls.Fetch == nil && calls.IssueWorkload == nil {
+		t.Fatal("contracts: CertificatesPact needs at least one of CertificatesCalls.Fetch or IssueWorkload")
 	}
-	none := func(Operation) string { return "" }
-	auth := map[string]string{"Authorization": "{authorization}"}
-	return certificates.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"),
-		row("(the certificate)", certificateHeld, auth, []string{"kind", "serial", "certificate", "chain", "key"}, none),
-		row("(the serial held)", certificateCurrent,
-			map[string]string{"Authorization": "{authorization}", "If-None-Match": `"{serial}"`}, nil,
-			func(op Operation) string { return op.Params["serial"] }),
-		row("(none yet)", noCertificateYet, auth, nil, none),
-	)
+	certificates := MustReadGoldenMasters(t, masters, "qits-certificates-service")
+	var rows []GoldenRow
+	if calls.Fetch != nil {
+		row := func(variant, state string, headers map[string]string, consumes []string, serial func(Operation) string) GoldenRow {
+			return GoldenRow{
+				Trigger: OnCall("tlscert.Holder"), State: state, OperationID: "getPublicCertificate", Variant: variant,
+				RequestHeaders: headers, Consumes: consumes,
+				Call: func(ctx context.Context, base string, op Operation) error {
+					err := calls.Fetch(ctx, http.DefaultClient, base+op.Example(op.Path), op.Params["authorization"], serial(op))
+					if op.Status >= 400 {
+						if err == nil {
+							return fmt.Errorf("contracts: the fetch passed, and qits-certificates answers %d in '%s'", op.Status, state)
+						}
+						return nil
+					}
+					return err
+				},
+			}
+		}
+		none := func(Operation) string { return "" }
+		auth := map[string]string{"Authorization": "{authorization}"}
+		rows = append(rows,
+			row("(the certificate)", certificateHeld, auth, []string{"kind", "serial", "certificate", "chain", "key"}, none),
+			row("(the serial held)", certificateCurrent,
+				map[string]string{"Authorization": "{authorization}", "If-None-Match": `"{serial}"`}, nil,
+				func(op Operation) string { return op.Params["serial"] }),
+			row("(none yet)", noCertificateYet, auth, nil, none),
+		)
+	}
+	if calls.IssueWorkload != nil {
+		workloadRow := func(variant, state string, consumes []string) GoldenRow {
+			return GoldenRow{
+				Trigger: OnCall("trust.Workload"), State: state, OperationID: "issueWorkloadCertificate", Variant: variant,
+				Consumes: consumes,
+				Call: func(ctx context.Context, base string, op Operation) error {
+					var body struct {
+						CSR string `json:"csr"`
+					}
+					if err := json.Unmarshal(op.Body, &body); err != nil || body.CSR == "" {
+						return fmt.Errorf("contracts: golden master %s/%s holds no csr", op.State, op.OperationID)
+					}
+					err := calls.IssueWorkload(ctx, http.DefaultClient, base+op.Example(op.Path), body.CSR)
+					if op.Status >= 400 {
+						if err == nil {
+							return fmt.Errorf("contracts: the workload issue passed, and qits-certificates answers %d in '%s'", op.Status, state)
+						}
+						return nil
+					}
+					return err
+				},
+			}
+		}
+		rows = append(rows,
+			workloadRow("(issued)", workloadCertificateIssued, []string{"certificate", "chain"}),
+			workloadRow("(refused)", workloadCertificateRefused, nil),
+		)
+	}
+	return certificates.Pact(t, consumerName(t), ViaModule(t, "qits-integrations-golib"), rows...)
 }
 
 // TogglesCalls are qits-integrations-golib toggles' calls to qits-toggles.
