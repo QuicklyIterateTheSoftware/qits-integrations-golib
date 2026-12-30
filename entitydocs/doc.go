@@ -6,7 +6,8 @@
 //     database, in the format `qits database diagram` writes for a JPA
 //     service (the Java counterpart).
 //   - CheckExposure: docs/entities.json, the entity exposure map, in the shape
-//     qits-arch-rules' EntityExposure writes (formatVersion 2).
+//     qits-arch-rules' EntityExposure writes (formatVersion 3, including
+//     per-table backup exclusion via NotBackedUp).
 //
 // Both are generated from the service's own schema: its migrations, applied
 // to an empty schema of a real Postgres (the test package's pgtest), and the

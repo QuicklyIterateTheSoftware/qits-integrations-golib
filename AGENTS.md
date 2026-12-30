@@ -104,7 +104,8 @@ test runs or fails (owner ruling).
 - **`entitydocs` writes the Java formats.** `docs/database/*.md` follows
   MermaidEntityDiagramFormat (qits-platform-access-monorepo) and keeps its
   header prefix, which contract-docs and qits-maintenance look for;
-  `docs/entities.json` follows qits-arch-rules' EntityExposure, formatVersion 2.
+  `docs/entities.json` follows qits-arch-rules' EntityExposure, formatVersion 3
+  (adding `backedUp` and `backupExcludedReason` per table).
   Change them together. The test names `TestEntityDiagram` and
   `TestEntityExposure` are qits-ci's automation contract.
 - **`live` frames have no `event:` and no `id:`.** `@qits/angular`'s event source

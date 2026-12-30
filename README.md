@@ -2215,12 +2215,15 @@ publishes in `@contracts/<application>`, from the Go service's own schema:
   database, in the format of `qits database diagram` (its header marks the file
   as generated, so `qits contract-docs --database` bundles it with an index).
 - `CheckExposure`: `docs/entities.json`, the entity exposure map
-  (formatVersion 2, as qits-arch-rules' EntityExposure writes it). Every table
-  is marked: `Domain(<operationIds>...)`, optionally `.Through(<DTO types>...)`,
+  (formatVersion 3, as qits-arch-rules' EntityExposure writes it, with
+  `backedUp` and `backupExcludedReason` per table). Every table is marked:
+  `Domain(<operationIds>...)`, optionally `.Through(<DTO types>...)`,
   `Technical(<reason>)`, `Projection("<application>:<Entity>")` or
-  `KnownGap("<work item>")`. A table with no marking, a marking with no table,
-  or an operationId that `docs/openapi.yml` does not have fails the test, also
-  in update mode.
+  `KnownGap("<work item>")`, and optionally `.NotBackedUp(<reason>)` to exclude
+  the table's row data from backups. A table with no marking, a marking with no
+  table, an operationId that `docs/openapi.yml` does not have, a `NotBackedUp`
+  marking without a reason, or a foreign key from a backed-up table to a
+  `NotBackedUp` table fails the test, also in update mode.
 
 Each check applies the unit's `V<NNNN>__<name>.sql` migrations to an empty
 schema of the test process's database (`pgtest.DSN(t)`) and reads the tables

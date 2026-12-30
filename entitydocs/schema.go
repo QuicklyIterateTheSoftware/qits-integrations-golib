@@ -32,6 +32,7 @@ type column struct {
 }
 
 type foreignKey struct {
+	Name       string
 	Columns    []string
 	References string
 	Optional   bool
@@ -206,6 +207,7 @@ func readTable(ctx context.Context, conn *pgx.Conn, oid uint32, name string) (ta
 	// Primary and foreign keys, their columns in key order.
 	rows, err = conn.Query(ctx, `
 		select con.contype::text,
+		       con.conname::text,
 		       array(select a.attname::text from unnest(con.conkey) with ordinality k(n, i)
 		             join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.n order by k.i),
 		       coalesce(fc.relname::text, '')
@@ -216,16 +218,16 @@ func readTable(ctx context.Context, conn *pgx.Conn, oid uint32, name string) (ta
 		return t, err
 	}
 	for rows.Next() {
-		var kind, ref string
+		var kind, conName, ref string
 		var cols []string
-		if err := rows.Scan(&kind, &cols, &ref); err != nil {
+		if err := rows.Scan(&kind, &conName, &cols, &ref); err != nil {
 			return t, err
 		}
 		if kind == "p" {
 			t.PrimaryKey = cols
 			continue
 		}
-		fk := foreignKey{Columns: cols, References: ref}
+		fk := foreignKey{Name: conName, Columns: cols, References: ref}
 		for _, name := range cols {
 			if c, ok := t.column(name); ok && c.Nullable {
 				fk.Optional = true

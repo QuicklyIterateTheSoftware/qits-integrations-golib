@@ -19,12 +19,14 @@ import (
 // (qits-arch-rules: a domain entity reached through a DTO, @Technical,
 // @Projection, or a known gap).
 type Marking struct {
-	kind         string
-	reason       string
-	projectionOf string
-	knownGap     string
-	operations   []string
-	dtos         []string
+	kind                 string
+	reason               string
+	projectionOf         string
+	knownGap             string
+	operations           []string
+	dtos                 []string
+	notBackedUp          bool
+	backupExcludedReason string
 }
 
 // Domain marks product data an API hands out, through the operations named by
@@ -58,6 +60,16 @@ func KnownGap(item string) Marking {
 	return Marking{kind: "domain", knownGap: item}
 }
 
+// NotBackedUp marks the table's row data as excluded from backups, with the
+// reason. Its schema definition is kept so a restored service starts. A
+// foreign key from a backed-up table to a NotBackedUp table fails CheckExposure.
+func (m Marking) NotBackedUp(reason string) Marking {
+	out := m
+	out.notBackedUp = true
+	out.backupExcludedReason = reason
+	return out
+}
+
 func typeNames(values []any) []string {
 	var out []string
 	for _, v := range values {
@@ -79,7 +91,7 @@ var (
 	workItem       = regexp.MustCompile(`^[a-z][a-z0-9-]*-[0-9]+$`)
 )
 
-// The map's shape: EntityExposure's formatVersion 2 in qits-arch-rules.
+// The map's shape: EntityExposure's formatVersion 3.
 type exposureMap struct {
 	FormatVersion int           `json:"formatVersion"`
 	Application   string        `json:"application"`
@@ -87,14 +99,16 @@ type exposureMap struct {
 }
 
 type exposedJSON struct {
-	Entity       string          `json:"entity"`
-	Table        string          `json:"table"`
-	Marking      string          `json:"marking"`
-	Reason       *string         `json:"reason"`
-	ProjectionOf *string         `json:"projectionOf"`
-	KnownGap     *string         `json:"knownGap"`
-	DTOs         []dtoJSON       `json:"dtos"`
-	Operations   []operationJSON `json:"operations"`
+	Entity               string          `json:"entity"`
+	Table                string          `json:"table"`
+	Marking              string          `json:"marking"`
+	Reason               *string         `json:"reason"`
+	ProjectionOf         *string         `json:"projectionOf"`
+	KnownGap             *string         `json:"knownGap"`
+	BackedUp             bool            `json:"backedUp"`
+	BackupExcludedReason *string         `json:"backupExcludedReason"`
+	DTOs                 []dtoJSON       `json:"dtos"`
+	Operations           []operationJSON `json:"operations"`
 }
 
 type dtoJSON struct {
@@ -115,9 +129,10 @@ type operationJSON struct {
 
 // CheckExposure generates docs/entities.json and compares it with the
 // committed file. It fails, in update mode too, when a table has no marking,
-// a marking names no table, a marking is incomplete, or a domain table names
-// an operation the OpenAPI document does not have: the rules the Java
-// EntityExposureTest holds a service to.
+// a marking names no table, a marking is incomplete, a domain table names an
+// operation the OpenAPI document does not have, a NotBackedUp marking has no
+// reason, or a backed-up table has a foreign key referencing a NotBackedUp
+// table: the rules the Java EntityExposureTest holds a service to.
 func CheckExposure(t *testing.T, o Options) {
 	t.Helper()
 	problems, err := exposure(o)
@@ -144,7 +159,7 @@ func exposure(o Options) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := exposureMap{FormatVersion: 2, Application: app, Entities: []exposedJSON{}}
+	m := exposureMap{FormatVersion: 3, Application: app, Entities: []exposedJSON{}}
 	seen := map[string]bool{}
 	var problems []string
 	for _, u := range o.Units {
@@ -165,6 +180,17 @@ func exposure(o Options) ([]string, error) {
 			e, found := exposed(tb, mark, ops)
 			for _, p := range found {
 				problems = append(problems, fmt.Sprintf("entitydocs: table %s: %s", tb.Name, p))
+			}
+			if !mark.notBackedUp {
+				for _, fk := range tb.Foreign {
+					if target, ok := o.Tables[fk.References]; ok && target.notBackedUp {
+						fkDesc := strings.Join(fk.Columns, ", ")
+						if fk.Name != "" {
+							fkDesc = fmt.Sprintf("%s (%s)", fk.Name, fkDesc)
+						}
+						problems = append(problems, fmt.Sprintf("entitydocs: table %s: backed-up table has foreign key %s referencing NotBackedUp table %s", tb.Name, fkDesc, fk.References))
+					}
+				}
 			}
 			m.Entities = append(m.Entities, e)
 		}
@@ -221,6 +247,7 @@ func exposed(tb table, m Marking, ops map[string]operationJSON) (exposedJSON, []
 	e := exposedJSON{
 		Entity: entity, Table: tb.Name, Marking: m.kind,
 		Reason: ptr(m.reason), ProjectionOf: ptr(m.projectionOf), KnownGap: ptr(m.knownGap),
+		BackedUp: !m.notBackedUp, BackupExcludedReason: ptr(m.backupExcludedReason),
 		DTOs: []dtoJSON{}, Operations: []operationJSON{},
 	}
 	var problems []string
@@ -235,6 +262,9 @@ func exposed(tb table, m Marking, ops map[string]operationJSON) (exposedJSON, []
 		problems = append(problems, fmt.Sprintf("a known gap names a work item, not %q", m.knownGap))
 	case m.kind == "domain" && m.knownGap == "" && len(m.operations) == 0:
 		problems = append(problems, "a domain table names the operations that hand it out; else it is Technical, a Projection or a KnownGap")
+	}
+	if m.notBackedUp && strings.TrimSpace(m.backupExcludedReason) == "" {
+		problems = append(problems, "a NotBackedUp table needs a reason")
 	}
 	dtos := append([]string(nil), m.dtos...)
 	sort.Strings(dtos)
