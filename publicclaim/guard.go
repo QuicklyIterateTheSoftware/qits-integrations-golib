@@ -408,7 +408,7 @@ type gate struct {
 }
 
 func newGate(max int, log *slog.Logger) *gate {
-	return &gate{peer: qitsPublic.name, max: max, slots: make(chan struct{}, max), log: log}
+	return &gate{peer: ingressPeerName, max: max, slots: make(chan struct{}, max), log: log}
 }
 
 // admit takes a slot for a new stream, or refuses it at once.

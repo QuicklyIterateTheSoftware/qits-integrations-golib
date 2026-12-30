@@ -37,10 +37,9 @@ const (
 	endedCallTimeout = 30 * time.Second
 )
 
-// Issuer makes the service an issuer of download keys at the entry. Give the
-// same *Issuer to Serve and ServeIngress: End reaches the sessions of both.
+// Issuer makes the service an issuer of download keys at the public ingress.
 // The entry accepts the lines only from an application its table marks as an
-// issuer (`issuer: true` in public.yml or endpoints.yml).
+// issuer (`issuer: true` in endpoints.yml).
 type Issuer struct {
 	// PublicKeys are the Ed25519 public keys whose download keys are valid,
 	// 1 to MaxIssuerKeys: the current one, and the one before it while keys it

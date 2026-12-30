@@ -8,7 +8,7 @@ std-lib-first packages.
 | --- | --- | --- |
 | `auth` | The service's own bearer (client credentials, audience `qits-platform`, cached, renewed 30 s before exp). Bearer checks against the idp's JWKS, with roles, as HTTP middleware. The edge's credential checks for a service that is reached directly: `Normalizer`, `DockerRealm`, `SessionGate`. | quarkus-oidc-client, qits-auth-core, `qits-ingress-core` |
 | `tlsserve` | HTTPS on :443 with a certificate per handshake (`CertSource`; `FileSource` reloads the deployer's PEM files), plain :8080 beside it, 421 for a foreign host, a drain on shutdown. | `qits-ingress-core` (TLS) |
-| `publicclaim` | Claims paths of `https://public.qits.<domain>/` at the public name, through the internet, and serves them, with release and drain on shutdown. `ServeIngress` does the same at the public ingress, on the public host of the service's project. | none (yamux over mTLS on the public port) |
+| `publicclaim` | Claims paths on the public host of the service's project at the public ingress (`ServeIngress`), through the internet, and serves them, with release and drain on shutdown. | none (yamux over mTLS on the public port) |
 | `downloadkey` | Issues and reads download keys, the key a request to a public host carries on a path not declared `access: open` (qits-5197): `qk1.<kid>.<payload>.<sig>`, Ed25519. | none (qits-5197) |
 | `publicgrant` | What a service may publish at the public ingress (qits-5263): the type, its rules, its JSON for the idp and the token, its URI names for the workload certificate. | none (qits-5263) |
 | `tlscert` | The platform's public certificate in memory, fetched from qits-certificates and kept current (deadline, events); a `tlsserve.CertSource`. | `qits-certificates-client` |
@@ -362,20 +362,23 @@ on := flags.BoolOr(ctx, "workspaces-go", false)          // the fallback, with a
 
 ## publicclaim
 
-Serves paths of the public origin `https://public.qits.<domain>/`
-(qits-3262, qits-3523; contracts C3 and C5). The service dials qits-public at
-its public name, through the internet, like any outside client. Nothing dials
-the service, and qits-public shares no network with it.
+Serves paths on the public host of the service's project at the public ingress
+(`public-ingress-goservice`, qits-4985, qits-5007; contracts C3 and C5). The
+service dials the public ingress at its public name, through the internet,
+like any outside client. Nothing dials the service, and the public ingress
+shares no network with it.
 
-1. Declare the prefixes in the repository's `public.yml` (contract C1); a
-   claim of a prefix not declared there is refused.
-2. Run it beside the service's own server, with the workload certificate:
+1. Declare the `https` paths in the repository's `.config/qits/endpoints.yml`
+   (a claim is all or nothing, and a path counts only once a person has
+   approved it).
+2. Run `publicclaim.ServeIngress` beside the service's own server, with the
+   workload certificate:
 
    ```go
    workload := &trust.Workload{...} // the service's workload certificate
    go workload.Run(ctx)
    go func() {
-   	err := publicclaim.Serve(ctx, publicclaim.Options{
+   	err := publicclaim.ServeIngress(ctx, publicclaim.Options{
    		Prefixes: []string{"/myapp/public"}, Handler: publicHandler,
    		Workload: workload, Version: version,
    	})
@@ -383,25 +386,36 @@ the service, and qits-public shares no network with it.
    }()
    ```
 
-- The address is `public.qits.<QITS_DOMAIN>:443` (`Options.Address`); without
-  one `Serve` refuses to start. The connection leaves the service's network
-  directly, as any outbound call does; not through qits-egress, which would
-  end the TLS that carries the client certificate.
-- A session is TLS 1.3 on the public port with ALPN `qits-public/1`. The
+- Host and port come from the deployer: `QITS_PUBLIC_ENDPOINT_HOST` and
+  `QITS_PUBLIC_ENDPOINT_PORT`. Without both, `ServeIngress` logs one line and
+  returns nil. With only one it returns an error. The connection leaves the
+  service's network directly, as any outbound call does; not through
+  qits-egress, which would end the TLS that carries the client certificate.
+- A session is TLS 1.3 on the public port with ALPN `public-ingress/1`. The
   server is checked as any public site (the system roots, or `Roots`; name
   the host of the address). The client certificate is the workload
-  certificate: it proves the application without handing qits-public a
+  certificate: it proves the application without handing the ingress a
   bearer. Then yamux with the service as the client. The first stream is the
   JSON-lines control stream (`claim`, `release`; `claimed`, `refused`,
-  `goaway`); every stream qits-public opens is one request for `Handler`.
-- The claim carries `instance`, the task's host name, so qits-public logs a
-  hand-over between tasks apart from a second session of one task. qits-public
+  `goaway`); every stream the ingress opens is one request for `Handler`.
+- The claim carries `instance`, the task's host name, so the ingress logs a
+  hand-over between tasks apart from a second session of one task. The ingress
   accepts only a certificate shaped like a workload certificate (at most
   24 h 10 min, signed by an anchor itself), so use `trust.Workload`.
-- One session at a time. On `goaway` (the qits-public task stops) a new
-  session is dialled after the backoff, and the routing mesh sends it to the
-  task that replaces it; the old session serves until qits-public ends it.
-  At most two sessions live (`MaxSessions`); a third closes the oldest.
+- `Handler` sees the host and port the client named, in `Host` and
+  `X-Forwarded-Host`. Build a redirect or a download URL on the own host from
+  one of them: the ingress drops a redirect to another port, and installed
+  clients refuse a download from another host than the one they asked.
+- The ingress may be hostile, so only a closed list passes:
+  `<project>.public.<domain>`, in lower case, with no port, `:443` (left out
+  for `Handler`) or `:8443`. For any other `Host`, `Handler` sees the host and
+  port of the deployer. `X-Forwarded-Host` from the ingress is never read;
+  `X-Forwarded-Port` and `Forwarded` are dropped. If you set `PublicHost`,
+  `Handler` sees that for every request.
+- One session at a time. On `goaway` (the ingress task stops) a new session is
+  dialled after the backoff, and the routing mesh sends it to the task that
+  replaces it; the old session serves until the ingress ends it. At most two
+  sessions live (`MaxSessions`); a third closes the oldest.
 - Every dial waits the backoff: 0.5 s doubling to 30 s, after a lost
   session, a refused claim and a `goaway` alike. It starts again from 0.5 s
   only after a session that lasted 30 s, so a host that answers every claim
@@ -410,53 +424,27 @@ the service, and qits-public shares no network with it.
   prefix the next deploy declares is taken without a restart.
 - On ctx end each session sends `release`, keeps accepting for `ReleaseGrace`
   (1 s), lets running requests finish (`DrainTimeout`, 20 s), and only then
-  closes; `Serve` returns after that. Give the task a stop grace period longer
-  than both.
+  closes; `ServeIngress` returns after that. Give the task a stop grace period
+  longer than both.
+- No bearer goes to the ingress. `trust.Workload` sends its bearer only to
+  qits-certificates.
 
-### The public ingress
+**End-to-end test.** `e2e_test.go` runs this client against the real
+`public-ingress-goservice`, built from a checkout. It has the build tag `e2e`,
+because this repository alone cannot build it, so CI does not run it:
 
-`publicclaim.ServeIngress` registers at the public ingress (public-ingress-goservice, qits-4985),
-which serves `https://<project>.public.<domain>:8443`. Until qits-public is removed a service runs
-both, one goroutine each:
-
-```go
-go func() { errs <- publicclaim.Serve(ctx, publicclaim.Options{Prefixes: old, Handler: h, Workload: workload}) }()
-go func() { errs <- publicclaim.ServeIngress(ctx, publicclaim.Options{Prefixes: new, Handler: h, Workload: workload}) }()
-```
-
-- `Prefixes` are the `https` paths of the repository's `.config/qits/endpoints.yml`. A claim is all
-  or nothing, and a path counts only once a person has approved it.
-- Host and port come from the deployer: `QITS_PUBLIC_ENDPOINT_HOST` and `QITS_PUBLIC_ENDPOINT_PORT`.
-  Without both, `ServeIngress` logs one line and returns nil. With only one it returns an error.
-- `Handler` sees the host and port the client named, in `Host` and `X-Forwarded-Host`. Build a
-  redirect or a download URL on the own host from one of them: the ingress drops a redirect to
-  another port, and installed clients refuse a download from another host than the one they asked.
-- The ingress may be hostile, so only a closed list passes: `<project>.public.<domain>` and, for
-  the project `qits`, its old name `public.qits.<domain>`, in lower case, with no port, `:443` (left out for
-  `Handler`) or `:8443`. For any other `Host`, `Handler` sees the host and port of the deployer.
-  `X-Forwarded-Host` from the ingress is never read; `X-Forwarded-Port` and `Forwarded` are dropped.
-- If you set `PublicHost`, `Handler` sees that for every request.
-- The protocol name is `public-ingress/1`. All else is as described here for qits-public.
-- The two share nothing but what you pass in. Each has its own sessions, backoff, drain and stream
-  cap, so a service with both can hold twice `MaxStreams`. Set it lower if memory is tight.
-- No bearer goes to either host. `trust.Workload` sends its bearer only to qits-certificates.
-
-**End-to-end test.** `e2e_test.go` runs this client against the real servers, built from checkouts.
-It has the build tag `e2e`, because this repository alone cannot build them, so CI does not run it:
-
-    QITS_E2E_INGRESS=<public-ingress-goservice> QITS_E2E_PUBLIC=<qits-public-service> \
+    QITS_E2E_INGRESS=<public-ingress-goservice> \
       go test -tags e2e -run E2E ./publicclaim
 
-It replaces only the check of the servers' egress lock, which needs a container.
+It replaces only the check of the server's egress lock, which needs a container.
 
 ### An issuer of download keys
 
-A service whose `public.yml` or `endpoints.yml` says `issuer: true` signs download keys
-([downloadkey](#downloadkey)), and tells the entries how to check them, over its sessions:
+A service whose `endpoints.yml` says `issuer: true` signs download keys
+([downloadkey](#downloadkey)), and tells the public ingress how to check them, over its sessions:
 
 ```go
 iss := &publicclaim.Issuer{PublicKeys: []ed25519.PublicKey{current}, Ended: endedFromTheDatabase}
-go func() { errs <- publicclaim.Serve(ctx, publicclaim.Options{..., Issuer: iss}) }()
 go func() { errs <- publicclaim.ServeIngress(ctx, publicclaim.Options{..., Issuer: iss}) }()
 ...
 iss.End(downloadkey.IDText(id), expiry) // a token redeemed or revoked
@@ -465,7 +453,7 @@ iss.End(downloadkey.IDText(id), expiry) // a token redeemed or revoked
 - On each session, after the granted claim: the whole ended backlog first (`Ended`, every key id
   whose until is still ahead, in `ended` lines of at most 256, possibly none), then `issuer-keys`
   last, so a restarted entry knows every ended key before a key of the issuer verifies (desk ruling
-  2026-12-25). Then each `End` as it comes, to every open session of both clients.
+  2026-12-25). Then each `End` as it comes, to every open session.
 - While `Ended` fails, the session tries again with backoff (0.5 s to 30 s) and `issuer-keys`
   waits. `End` never blocks; a session with more than 4096 waiting reads the backlog again.
 - `PublicKeys` holds 1 to 4 keys: the current one, and the one before it while keys it signed live.

@@ -1,44 +1,42 @@
-// Package publicclaim lets a service answer paths of the public origin
-// https://public.qits.<domain>/ (qits-3262, qits-3523; contracts C3 and C5).
-// The service dials qits-public at its public name, through the internet,
-// like any outside client; nothing dials the service, and qits-public shares
-// no network with it.
+// Package publicclaim lets a service answer paths on the public host of its
+// project at the public ingress (public-ingress-goservice, qits-4985,
+// qits-5007; contracts C3 and C5). The service dials the public ingress at
+// its public name, through the internet, like any outside client; nothing
+// dials the service, and the public ingress shares no network with it.
 //
-// Serve holds one session to qits-public at public.qits.<QITS_DOMAIN>:443.
-// A session is TLS 1.3 with ALPN qits-public/1 on the public port, the server
-// checked as any public site is (the system roots, or Options.Roots), the
-// workload certificate as the client certificate, then yamux with the service
-// as the yamux client:
+// ServeIngress holds one session to the public ingress at
+// QITS_PUBLIC_ENDPOINT_HOST:QITS_PUBLIC_ENDPOINT_PORT (ingress.go).
+// A session is TLS 1.3 with ALPN public-ingress/1 on the public port, the
+// server checked as any public site is (the system roots, or Options.Roots),
+// the workload certificate as the client certificate, then yamux with the
+// service as the yamux client:
 //
 //   - The first stream the service opens is the control stream, JSON lines:
-//     the service sends claim and, on shutdown, release; qits-public answers
-//     claimed or refused, and sends goaway when its task stops. An issuer of
-//     download keys (Options.Issuer) also sends ended and issuer-keys after
-//     the claim is granted (issuer.go).
-//   - Every stream qits-public opens is one public request. The client
-//     treats qits-public as hostile: it parses the request, checks it and
-//     hands Options.Handler only a request inside a claimed prefix, with the
-//     headers qits-public could forge replaced, within bounds (guard.go).
+//     the service sends claim and, on shutdown, release; the public ingress
+//     answers claimed or refused, and sends goaway when its task stops. An
+//     issuer of download keys (Options.Issuer) also sends ended and
+//     issuer-keys after the claim is granted (issuer.go).
+//   - Every stream the public ingress opens is one public request. The client
+//     treats the public ingress as hostile: it parses the request, checks it
+//     and hands Options.Handler only a request inside a claimed prefix, with
+//     the headers the ingress could forge replaced, within bounds (guard.go).
 //
-// goaway means: this task is stopping. Serve dials a new session after the
-// backoff, which the routing mesh sends to the task that replaces it, and
-// keeps the old session serving until qits-public ends it. At most
+// goaway means: this task is stopping. ServeIngress dials a new session after
+// the backoff, which the routing mesh sends to the task that replaces it, and
+// keeps the old session serving until the ingress ends it. At most
 // MaxSessions live; a newer one closes the oldest. A lost session is dialled
 // again with backoff (0.5 s doubling to 30 s).
 //
 // When ctx ends, every session sends release, keeps accepting streams for
-// ReleaseGrace (requests qits-public sent before it saw the release), lets
+// ReleaseGrace (requests the ingress sent before it saw the release), lets
 // the running requests finish (at most DrainTimeout), and only then closes:
-// closing a yamux session resets every stream on it. Serve returns after that.
+// closing a yamux session resets every stream on it. ServeIngress returns
+// after that.
 //
-// A refused claim (not declared in public.yml, held by another application,
-// a reserved prefix, a certificate that names no application, or a task that
-// is stopping) closes the session; it is dialled again with backoff, so a
-// claim the next deploy declares is taken without a restart.
-//
-// ServeIngress does the same at the public ingress, on the public host of the
-// service's project (ingress.go). Both can run in one process. What is said
-// here of qits-public holds for the public ingress too.
+// A refused claim (not declared in endpoints.yml, held by another
+// application, a reserved prefix, a certificate that names no application, or
+// a task that is stopping) closes the session; it is dialled again with
+// backoff, so a claim the next deploy declares is taken without a restart.
 package publicclaim
 
 import (
@@ -60,10 +58,6 @@ import (
 
 	"github.com/hashicorp/yamux"
 )
-
-// ALPN is the registration protocol (C3). qits-public serves it on its public
-// port beside h2 and http/1.1.
-const ALPN = "qits-public/1"
 
 // Defaults.
 const (
@@ -92,9 +86,9 @@ type Workload interface {
 	GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 }
 
-// Options configure Serve.
+// Options configure ServeIngress.
 type Options struct {
-	// Prefixes to claim, as declared in public.yml. Required.
+	// Prefixes to claim, as declared in endpoints.yml. Required.
 	Prefixes []string
 	// Handler answers the public requests. Required. It receives only
 	// requests whose path lies inside a claimed prefix, after the checks of
@@ -103,16 +97,16 @@ type Options struct {
 	Handler http.Handler
 	// Workload gives the workload certificate. Required.
 	Workload Workload
-	// Address is host:port of qits-public's public name; default
-	// public.qits.<QITS_DOMAIN>:443. Serve refuses to start without one.
+	// Address is host:port of the public ingress; default
+	// QITS_PUBLIC_ENDPOINT_HOST:QITS_PUBLIC_ENDPOINT_PORT.
 	Address string
-	// ServerName is the name qits-public's certificate must carry; default
-	// the host of Address.
+	// ServerName is the name the ingress's certificate must carry; default
+	// QITS_PUBLIC_ENDPOINT_HOST (or the host of Address).
 	ServerName string
-	// Roots check qits-public's certificate; nil means the system roots, as
+	// Roots check the ingress's certificate; nil means the system roots, as
 	// for any public site.
 	Roots *x509.CertPool
-	// Service and Version are sent in the claim, for qits-public's log.
+	// Service and Version are sent in the claim, for the ingress's log.
 	// Service defaults to OTEL_SERVICE_NAME.
 	Service, Version string
 	// ReleaseGrace is how long a session keeps accepting streams after it
@@ -125,11 +119,10 @@ type Options struct {
 
 	// PublicHost is the Host and X-Forwarded-Host the Handler sees. If it is
 	// set, that holds for every request, whatever host the client named.
-	// Default for Serve: ServerName, for every request. Default for
-	// ServeIngress: the public host and port of the deployer, for a request
-	// whose Host is not one that ServeIngress passes on.
+	// Default: the public host and port of the deployer, for a request whose
+	// Host is not one that ServeIngress passes on.
 	PublicHost string
-	// The bounds on what qits-public sends (guard.go). 0 means the default;
+	// The bounds on what the ingress sends (guard.go). 0 means the default;
 	// a negative value refuses to start: no value turns a bound off.
 	MaxHeaderBytes int
 	MaxBodyBytes   int64
@@ -138,8 +131,7 @@ type Options struct {
 	IdleTimeout    time.Duration
 	WriteTimeout   time.Duration
 	// MaxRequestDuration ends every request this long after it came, the
-	// answer included (event streams too); default 5 minutes, as
-	// qits-public's QITS_PUBLIC_MAX_REQUEST_DURATION.
+	// answer included (event streams too); default 5 minutes.
 	MaxRequestDuration time.Duration
 	MaxStreams         int
 	// ExtraHeaders names request headers, exactly, that reach Handler on
@@ -159,42 +151,18 @@ type Options struct {
 	Issuer *Issuer
 }
 
-// publicHostLabel is the label of the hosts that serve the public internet:
-// public.<domain> and every name under it (qits-5005), and qits-public's
-// public.qits.<domain> (qits-3523). They may be hostile. The same line is in
-// every file that decides whether a host is the platform's (publicHostRule in
-// the root test holds them equal).
-const publicHostLabel = "public"
-
-// DefaultAddress is public.qits.<QITS_DOMAIN>:443, or "" without QITS_DOMAIN.
-func DefaultAddress() string {
-	d := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
-	if d == "" {
-		return ""
-	}
-	return publicHostLabel + ".qits." + d + ":" + DefaultPort
-}
-
-// Serve claims the prefixes on qits-public and serves the requests until ctx
-// ends; then it releases, drains and returns nil. It returns an error at once
-// only when the options are not usable.
-func Serve(ctx context.Context, opts Options) error {
-	c, err := newClaimer(opts)
-	if err != nil {
-		return err
-	}
-	c.run(ctx)
-	return nil
-}
+const (
+	ingressPeerName = "public-ingress"
+	ingressLogKey   = "publicIngress"
+)
 
 type claimer struct {
-	to       target
 	opts     Options
 	instance string
 	addr     string
 	log      *slog.Logger
 	extra    map[string]bool
-	hosts    map[string]string // guard.hosts; nil at qits-public
+	hosts    map[string]string // guard.hosts
 	wg       sync.WaitGroup
 	// gate caps the streams of every session together: a host that sends
 	// goaway and makes the client dial again gets no fresh cap.
@@ -225,7 +193,7 @@ func (c *claimer) track(ys *yamux.Session) func() {
 	}
 	c.mu.Unlock()
 	for _, old := range closing {
-		c.log.Warn("more than two sessions with "+c.to.name+"; the oldest is closed", "maxSessions", MaxSessions)
+		c.log.Warn("more than two sessions with "+ingressPeerName+"; the oldest is closed", "maxSessions", MaxSessions)
 		_ = old.Close()
 	}
 	return func() {
@@ -240,9 +208,7 @@ func (c *claimer) track(ys *yamux.Session) func() {
 	}
 }
 
-func newClaimer(opts Options) (*claimer, error) { return newClaimerAt(qitsPublic, opts) }
-
-func newClaimerAt(to target, opts Options) (*claimer, error) {
+func newClaimer(opts Options) (*claimer, error) {
 	for _, n := range opts.PlatformCookies {
 		if !cookieName(n) {
 			return nil, fmt.Errorf("publicclaim: PlatformCookies may not name %q: a cookie name is [A-Za-z0-9_-]{1,%d}", n, maxCookieName)
@@ -265,10 +231,7 @@ func newClaimerAt(to target, opts Options) (*claimer, error) {
 		}
 	}
 	if opts.Address == "" {
-		opts.Address = DefaultAddress()
-	}
-	if opts.Address == "" {
-		return nil, errors.New("publicclaim: no address: set Options.Address or QITS_DOMAIN")
+		return nil, errors.New("publicclaim: no address: set Options.Address or " + EnvEndpointHost + "/" + EnvEndpointPort)
 	}
 	host, port, err := net.SplitHostPort(opts.Address)
 	if err != nil || host == "" || port == "" {
@@ -297,11 +260,10 @@ func newClaimerAt(to target, opts Options) (*claimer, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), to.key, opts.Address)
+	log = log.With("prefixes", strings.Join(opts.Prefixes, ","), ingressLogKey, opts.Address)
 	instance, _ := os.Hostname()
 	g := newGate(opts.MaxStreams, log)
-	g.peer = to.name
-	return &claimer{to: to, opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g}, nil
+	return &claimer{opts: opts, instance: instance, addr: opts.Address, log: log, extra: extra, gate: g}, nil
 }
 
 // outcome is what a session reports to run: a goaway while it still serves,
@@ -365,22 +327,22 @@ func (c *claimer) run(ctx context.Context) {
 			warned = false
 		}
 		if o.goaway {
-			c.log.Info("the "+c.to.name+" task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
+			c.log.Info("the "+ingressPeerName+" task is stopping; dialling a new session after the backoff, the old one serves until it ends", "backoff", backoff)
 		}
 		switch {
 		case o.claimed && o.err != nil:
 			// A claimed session that dropped: say why, at most once a second.
 			if lastDrop.IsZero() || now.Sub(lastDrop) >= time.Second {
 				lastDrop = now
-				c.log.Info("the session with "+c.to.name+" ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
+				c.log.Info("the session with "+ingressPeerName+" ended; dialling again with backoff", "reason", o.err, "backoff", backoff)
 			}
 		case o.err != nil:
 			if failingSince.IsZero() {
 				failingSince = now
-				c.log.Info("no claim on "+c.to.name+"; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
+				c.log.Info("no claim on "+ingressPeerName+"; dialling again with backoff. Said once until a claim succeeds.", "error", o.err)
 			} else if !warned && now.Sub(failingSince) >= grace {
 				warned = true
-				c.log.Warn("still no claim on "+c.to.name+"; check that "+c.to.name+" is up and declares this service's prefixes in public.yml", "error", o.err, "since", failingSince)
+				c.log.Warn("still no claim on "+ingressPeerName+"; check that "+ingressPeerName+" is up and declares this service's prefixes in endpoints.yml", "error", o.err, "since", failingSince)
 			}
 		}
 		select {
@@ -413,14 +375,14 @@ type Message struct {
 // RefusedError is a refused claim.
 type RefusedError struct {
 	Reason, Prefix string
-	// Server refused it; "" means qits-public.
+	// Server refused it; "" means public-ingress.
 	Server string
 }
 
 func (e *RefusedError) Error() string {
 	name := e.Server
 	if name == "" {
-		name = qitsPublic.name
+		name = ingressPeerName
 	}
 	return fmt.Sprintf("publicclaim: %s refused the claim of %s: %s", name, e.Prefix, e.Reason)
 }
@@ -454,7 +416,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			ServerName:           c.opts.ServerName,
 			RootCAs:              c.opts.Roots,
 			GetClientCertificate: c.opts.Workload.GetClientCertificate,
-			NextProtos:           []string{c.to.alpn},
+			NextProtos:           []string{IngressALPN},
 		},
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -464,9 +426,9 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 		return false, fmt.Errorf("publicclaim: dial: %w", err)
 	}
 	conn := raw.(*tls.Conn)
-	if p := conn.ConnectionState().NegotiatedProtocol; p != c.to.alpn {
+	if p := conn.ConnectionState().NegotiatedProtocol; p != IngressALPN {
 		_ = conn.Close()
-		return false, fmt.Errorf("publicclaim: %s does not speak %s", c.to.name, c.to.alpn)
+		return false, fmt.Errorf("publicclaim: %s does not speak %s", ingressPeerName, IngressALPN)
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
@@ -559,10 +521,10 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 				early = true
 			case "claimed":
 				claimed = true
-				log.Info("claimed public prefixes", c.to.key+"Task", cut(m.Task))
+				log.Info("claimed public prefixes", ingressLogKey+"Task", cut(m.Task))
 			case "refused":
 				stop()
-				return false, &RefusedError{Reason: m.Reason, Prefix: m.Prefix, Server: c.to.name}
+				return false, &RefusedError{Reason: m.Reason, Prefix: m.Prefix, Server: ingressPeerName}
 			}
 		}
 	}
@@ -582,7 +544,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 			c.issue(issuing, ctl, log)
 		}()
 	}
-	revoked := &revokedLog{from: c.to.name}
+	revoked := &revokedLog{from: ingressPeerName}
 	for {
 		select {
 		case <-ctx.Done():
@@ -593,7 +555,7 @@ func (c *claimer) session(ctx context.Context, log *slog.Logger, goaway func()) 
 				stop()
 				why := lc.Err()
 				if why == nil {
-					why = errors.New("the connection to " + c.to.name + " closed")
+					why = errors.New("the connection to " + ingressPeerName + " closed")
 				}
 				return true, fmt.Errorf("publicclaim: the session ended: %w (streams refused over the cap: %d)",
 					why, lc.Refused())

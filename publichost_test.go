@@ -18,7 +18,7 @@ const publicHostRule = `const publicHostLabel = "public"`
 // public host any other way.
 func TestThePublicHostIsNamedOnce(t *testing.T) {
 	want := []string{
-		"auth/origin.go", "cors/origin.go", "publicclaim/publicclaim.go",
+		"auth/origin.go", "cors/origin.go",
 		"httpx/bearerhost.go", "telemetry/bearerhost.go", "trust/bearerhost.go",
 		"tlscert/bearerhost.go", "toggles/bearerhost.go",
 	}
@@ -34,9 +34,6 @@ func TestThePublicHostIsNamedOnce(t *testing.T) {
 	const from, to = "// isPublicHost reports", "\n}\n"
 	rule := ""
 	for _, f := range want {
-		if f == "publicclaim/publicclaim.go" {
-			continue // it dials qits-public and decides nothing
-		}
 		raw, _ := os.ReadFile(f)
 		_, body, _ := strings.Cut(string(raw), from)
 		body, _, ok := strings.Cut(body, to)

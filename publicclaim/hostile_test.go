@@ -62,7 +62,7 @@ func startHostile(t *testing.T, handler http.Handler, tune func(*Options)) *host
 	})
 	opts := Options{Prefixes: []string{"/svc/api/public"}, Handler: counted,
 		Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool,
-		Address: "127.0.0.1:" + port, ServerName: publicName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
+		Address: "127.0.0.1:" + port, ServerName: ingressName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
 		Log: slog.New(slog.NewTextHandler(h.logged, nil))}
 	if tune != nil {
 		tune(&opts)
@@ -317,11 +317,11 @@ func TestHeadersQitsPublicCouldForgeAreReplaced(t *testing.T) {
 		t.Fatalf("answered %d", status(res))
 	}
 	r := h.seen[0]
-	if r.Host != publicName {
+	if r.Host != ingressName {
 		t.Errorf("Host %q", r.Host)
 	}
 	want := map[string][]string{
-		"X-Forwarded-Host":     {publicName},
+		"X-Forwarded-Host":     {ingressName},
 		"X-Forwarded-Proto":    {"https"},
 		"X-Qits-Public-Prefix": {"/svc/api/public"},
 		"Accept":               {"text/html"},
@@ -547,7 +547,7 @@ func TestConcurrentStreamsAreCapped(t *testing.T) {
 		<-release
 	}), func(o *Options) { o.MaxStreams = 2 })
 	defer close(release)
-	warned := h.logged.signalOn("refused streams from qits-public")
+	warned := h.logged.signalOn("refused streams from public-ingress")
 	var held []net.Conn
 	for range 2 {
 		st, _ := h.ys.OpenStream()
@@ -754,7 +754,7 @@ func TestAChunkSizeThatIsNotPlainHexGetsNoBody(t *testing.T) {
 	}
 }
 
-// startShared runs Serve against f with the given caps; the handler holds
+// startShared runs a claimer against f with the given caps; the handler holds
 // every request until the test ends and counts them.
 func startShared(t *testing.T, f *fakePublic, p *pki, maxStreams int, calls *atomic.Int32) {
 	t.Helper()
@@ -762,15 +762,18 @@ func startShared(t *testing.T, f *fakePublic, p *pki, maxStreams int, calls *ato
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		_ = Serve(ctx, Options{Prefixes: []string{"/svc/api/public"},
+		cl, err := newClaimer(Options{Prefixes: []string{"/svc/api/public"},
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				<-release
 			}),
 			Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool,
-			Address: f.addr, ServerName: publicName, MaxStreams: maxStreams,
+			Address: f.addr, ServerName: ingressName, MaxStreams: maxStreams,
 			ReleaseGrace: 10 * time.Millisecond, DrainTimeout: 10 * time.Millisecond,
 			Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		if err == nil {
+			cl.run(ctx)
+		}
 		close(done)
 	}()
 	t.Cleanup(func() {

@@ -67,7 +67,7 @@ func TestDroppedSessionLogsAtInfo(t *testing.T) {
 		Workload:     workload{p.leaf(t, nil, "application:svc")},
 		Roots:        p.pool,
 		Address:      f.addr,
-		ServerName:   publicName,
+		ServerName:   ingressName,
 		ReleaseGrace: 10 * time.Millisecond,
 		DrainTimeout: time.Second,
 		Log:          slog.New(logs),
@@ -96,7 +96,7 @@ func TestDroppedSessionLogsAtInfo(t *testing.T) {
 	f.mu.Unlock()
 	eventually(t, "reclaimed after drop", func() bool { return f.claims.Load() >= 2 && f.live() == 1 })
 	eventually(t, "session ended INFO logged", func() bool {
-		return logs.count(slog.LevelInfo, "the session with qits-public ended; dialling again with backoff") == 1
+		return logs.count(slog.LevelInfo, "the session with public-ingress ended; dialling again with backoff") == 1
 	})
 	if n := logs.count(slog.LevelWarn, ""); n != 0 {
 		t.Fatalf("expected 0 WARNs on transient session drop, got %d:\n%s", n, logs.dump())
@@ -120,7 +120,7 @@ func TestNoClaimGraceEscalatesAfter90sAndResetsOnRecovery(t *testing.T) {
 		mu.Unlock()
 	}
 
-	c, err := newClaimerAt(publicIngress, Options{
+	c, err := newClaimer(Options{
 		Prefixes:     []string{"/svc/api/public"},
 		Handler:      answer("svc", 0),
 		Workload:     workload{p.leaf(t, nil, "application:svc")},
@@ -154,7 +154,7 @@ func TestNoClaimGraceEscalatesAfter90sAndResetsOnRecovery(t *testing.T) {
 
 	const (
 		infoMsg = "no claim on public-ingress; dialling again with backoff. Said once until a claim succeeds."
-		warnMsg = "still no claim on public-ingress; check that public-ingress is up and declares this service's prefixes in public.yml"
+		warnMsg = "still no claim on public-ingress; check that public-ingress is up and declares this service's prefixes in endpoints.yml"
 	)
 
 	// First failure: INFO logged once, no WARN.

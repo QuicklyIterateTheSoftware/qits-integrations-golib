@@ -74,10 +74,7 @@ func (w workload) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certif
 	return &w.c, nil
 }
 
-// publicName is the name qits-public's certificate carries in these tests.
-const publicName = "public.qits.example.test"
-
-// fakePublic is a qits-public task: the public port with the registration
+// fakePublic is a public-ingress task: the public port with the registration
 // protocol (C3) and a front that routes a request round-robin to the sessions
 // holding a claim, with a 503 and Retry-After when none does.
 type fakePublic struct {
@@ -108,9 +105,11 @@ type fakeSession struct {
 	released bool
 }
 
+// newFakePublic starts a fake public-ingress server on host:port with a
+// certificate for ingressName and ALPN IngressALPN.
 func newFakePublic(t *testing.T, p *pki, host string, port string) *fakePublic {
 	t.Helper()
-	return newFakeAt(t, p, host, port, ALPN, publicName)
+	return newFakeAt(t, p, host, port, IngressALPN, ingressName)
 }
 
 // newFakeAt is a fakePublic with the protocol name alpn and a certificate for
@@ -314,12 +313,18 @@ func startClient(t *testing.T, p *pki, addr string, name string, handler http.Ha
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &client{cancel: cancel, done: make(chan error, 1)}
 	go func() {
-		c.done <- Serve(ctx, Options{
+		cl, err := newClaimer(Options{
 			Prefixes: []string{"/svc/api/public"}, Handler: handler,
 			Workload: workload{p.leaf(t, nil, principal)}, Roots: p.pool,
-			Address: addr, ServerName: publicName, Service: name, Version: "1",
+			Address: addr, ServerName: ingressName, Service: name, Version: "1",
 			ReleaseGrace: 50 * time.Millisecond, DrainTimeout: 5 * time.Second,
 		})
+		if err != nil {
+			c.done <- err
+			return
+		}
+		cl.run(ctx)
+		c.done <- nil
 	}()
 	t.Cleanup(func() { c.stop(t) })
 	return c
@@ -511,9 +516,9 @@ func TestAGoawayMovesTheClaimToTheNextTaskAndFailsNoRequest(t *testing.T) {
 	}
 }
 
-// qits-public restarts on the same address (a crash, or a stop-first
+// public-ingress restarts on the same address (a crash, or a stop-first
 // update): the client claims again on the new process.
-func TestTheClaimReturnsAfterQitsPublicRestarts(t *testing.T) {
+func TestTheClaimReturnsAfterIngressRestarts(t *testing.T) {
 	p := newPKI(t)
 	first := newFakePublic(t, p, "127.0.0.1", "0")
 	host, port, _ := net.SplitHostPort(first.addr)
@@ -560,13 +565,21 @@ func TestAServerOutsideTheRootsGetsNoClaim(t *testing.T) {
 	f := newFakePublic(t, p, "127.0.0.1", "0")
 	other := newPKI(t)
 	for name, o := range map[string]Options{
-		"other roots": {Roots: other.pool, ServerName: publicName},
+		"other roots": {Roots: other.pool, ServerName: ingressName},
 		"other name":  {Roots: p.pool, ServerName: "elsewhere.example.test"},
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		o.Prefixes, o.Handler, o.Workload, o.Address = []string{"/svc/api/public"}, answer("x", 0), workload{p.leaf(t, nil, "application:svc")}, f.addr
-		go func() { done <- Serve(ctx, o) }()
+		go func() {
+			cl, err := newClaimer(o)
+			if err != nil {
+				done <- err
+				return
+			}
+			cl.run(ctx)
+			done <- nil
+		}()
 		time.Sleep(300 * time.Millisecond)
 		cancel()
 		if err := <-done; err != nil {
@@ -579,9 +592,8 @@ func TestAServerOutsideTheRootsGetsNoClaim(t *testing.T) {
 }
 
 func TestOptionsAreChecked(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "")
 	p := newPKI(t)
-	base := Options{Prefixes: []string{"/a"}, Handler: answer("x", 0), Workload: workload{p.leaf(t, nil, "application:a")}, Address: "public.qits.example.test:443"}
+	base := Options{Prefixes: []string{"/a"}, Handler: answer("x", 0), Workload: workload{p.leaf(t, nil, "application:a")}, Address: ingressName + ":443"}
 	for name, mutate := range map[string]func(*Options){
 		"no prefixes":     func(o *Options) { o.Prefixes = nil },
 		"relative prefix": func(o *Options) { o.Prefixes = []string{"a"} },
@@ -592,25 +604,9 @@ func TestOptionsAreChecked(t *testing.T) {
 	} {
 		o := base
 		mutate(&o)
-		if err := Serve(context.Background(), o); err == nil {
+		if _, err := newClaimer(o); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
-	}
-}
-
-// The default is the public name, through the internet: no internal address.
-func TestDefaults(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "")
-	if DefaultAddress() != "" {
-		t.Fatal(DefaultAddress())
-	}
-	t.Setenv("QITS_DOMAIN", "example.test")
-	c, err := newClaimer(Options{Prefixes: []string{"/a"}, Handler: answer("x", 0), Workload: workload{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.opts.Address != "public.qits.example.test:443" || c.opts.ServerName != "public.qits.example.test" || c.opts.Roots != nil {
-		t.Fatalf("%s %s %v", c.opts.Address, c.opts.ServerName, c.opts.Roots)
 	}
 }
 

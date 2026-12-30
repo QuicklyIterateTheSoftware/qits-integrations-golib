@@ -81,28 +81,22 @@ func issuerLines(f *fakePublic) []string {
 	return out
 }
 
-func serveIssuer(t *testing.T, p *pki, f *fakePublic, ingress bool, iss *Issuer) {
+func serveIssuer(t *testing.T, p *pki, f *fakePublic, iss *Issuer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	opts := Options{Prefixes: []string{"/svc/api/public"}, Handler: answer("svc", 0),
 		Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool, Address: f.addr,
-		ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Second, Issuer: iss,
+		ServerName: ingressName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Second, Issuer: iss,
 		Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	go func() {
-		if ingress {
-			opts.ServerName = ingressName
-			c, err := newClaimerAt(publicIngress, opts)
-			if err != nil {
-				done <- err
-				return
-			}
-			c.run(ctx)
-			done <- nil
+		c, err := newClaimer(opts)
+		if err != nil {
+			done <- err
 			return
 		}
-		opts.ServerName = publicName
-		done <- Serve(ctx, opts)
+		c.run(ctx)
+		done <- nil
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -119,75 +113,66 @@ func serveIssuer(t *testing.T, p *pki, f *fakePublic, ingress bool, iss *Issuer)
 
 // On each session, after the claim: the whole ended backlog in lines of 256
 // (until passed and malformed ids left out), issuer-keys last, then each key
-// id ended as it ends. Both protocols alike.
+// id ended as it ends.
 func TestAnIssuerSendsTheBacklogThenItsKeysThenEachEnded(t *testing.T) {
-	for _, ingress := range []bool{false, true} {
-		t.Run(fmt.Sprint("ingress=", ingress), func(t *testing.T) {
-			p := newPKI(t)
-			var f *fakePublic
-			if ingress {
-				f = newFakeAt(t, p, "127.0.0.1", "0", IngressALPN, ingressName)
-			} else {
-				f = newFakePublic(t, p, "127.0.0.1", "0")
-			}
-			future := time.Unix(4102444800, 0)
-			var backlog []Ended
-			for n := range 300 {
-				backlog = append(backlog, Ended{ID: keyID(byte(n)), Until: future.Add(time.Duration(n) * time.Second)})
-			}
-			// Left out: passed, and three ids that are not key ids.
-			backlog = append(backlog, Ended{ID: keyID(7), Until: time.Now().Add(-time.Second)},
-				Ended{ID: "short", Until: future}, Ended{ID: keyID(1)[:21] + "x", Until: future},
-				Ended{ID: keyID(1) + "=", Until: future})
-			calls := atomic.Int32{}
-			iss := &Issuer{PublicKeys: testKeys(), Ended: func(context.Context) ([]Ended, error) {
-				calls.Add(1)
-				return backlog, nil
-			}}
-			serveIssuer(t, p, f, ingress, iss)
-			eventually(t, "the backlog and the keys", func() bool { return len(issuerLines(f)) >= 3 })
+	p := newPKI(t)
+	f := newFakePublic(t, p, "127.0.0.1", "0")
+	future := time.Unix(4102444800, 0)
+	var backlog []Ended
+	for n := range 300 {
+		backlog = append(backlog, Ended{ID: keyID(byte(n)), Until: future.Add(time.Duration(n) * time.Second)})
+	}
+	// Left out: passed, and three ids that are not key ids.
+	backlog = append(backlog, Ended{ID: keyID(7), Until: time.Now().Add(-time.Second)},
+		Ended{ID: "short", Until: future}, Ended{ID: keyID(1)[:21] + "x", Until: future},
+		Ended{ID: keyID(1) + "=", Until: future})
+	calls := atomic.Int32{}
+	iss := &Issuer{PublicKeys: testKeys(), Ended: func(context.Context) ([]Ended, error) {
+		calls.Add(1)
+		return backlog, nil
+	}}
+	serveIssuer(t, p, f, iss)
+	eventually(t, "the backlog and the keys", func() bool { return len(issuerLines(f)) >= 3 })
 
-			var first, rest []EndedID
-			for n, e := range backlog[:300] {
-				id := EndedID{ID: e.ID, Until: e.Until.Unix()}
-				if n < 256 {
-					first = append(first, id)
-				} else {
-					rest = append(rest, id)
-				}
-			}
-			line := func(session int, m Message) string {
-				raw, _ := json.Marshal(m)
-				return fmt.Sprintf("%d %s", session, raw)
-			}
-			keys := `{"op":"issuer-keys","keys":["` + vectorPub + `","` + zeroPub + `"]}`
-			want := []string{line(1, Message{Op: "ended", Ended: first}), line(1, Message{Op: "ended", Ended: rest}), "1 " + keys}
-			if got := issuerLines(f); !equal(got, want) {
-				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+	var first, rest []EndedID
+	for n, e := range backlog[:300] {
+		id := EndedID{ID: e.ID, Until: e.Until.Unix()}
+		if n < 256 {
+			first = append(first, id)
+		} else {
+			rest = append(rest, id)
+		}
+	}
+	line := func(session int, m Message) string {
+		raw, _ := json.Marshal(m)
+		return fmt.Sprintf("%d %s", session, raw)
+	}
+	keys := `{"op":"issuer-keys","keys":["` + vectorPub + `","` + zeroPub + `"]}`
+	want := []string{line(1, Message{Op: "ended", Ended: first}), line(1, Message{Op: "ended", Ended: rest}), "1 " + keys}
+	if got := issuerLines(f); !equal(got, want) {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
 
-			// A key ended now, with an until of fractional seconds rounded up;
-			// one already passed is not sent.
-			iss.End(keyID(0x10), time.Unix(4102444800, 1))
-			iss.End(keyID(0x11), time.Now().Add(-time.Minute))
-			want = append(want, `1 {"op":"ended","ended":[{"id":"EBESExQVFhcYGRobHB0eHw","until":4102444801}]}`)
-			eventually(t, "the ended key", func() bool { return len(issuerLines(f)) >= 4 })
-			time.Sleep(50 * time.Millisecond)
-			if got := issuerLines(f); !equal(got, want) {
-				t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+	// A key ended now, with an until of fractional seconds rounded up;
+	// one already passed is not sent.
+	iss.End(keyID(0x10), time.Unix(4102444800, 1))
+	iss.End(keyID(0x11), time.Now().Add(-time.Minute))
+	want = append(want, `1 {"op":"ended","ended":[{"id":"EBESExQVFhcYGRobHB0eHw","until":4102444801}]}`)
+	eventually(t, "the ended key", func() bool { return len(issuerLines(f)) >= 4 })
+	time.Sleep(50 * time.Millisecond)
+	if got := issuerLines(f); !equal(got, want) {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
 
-			// A new session sends it all again, in the same order.
-			f.goawayKeepGranting()
-			eventually(t, "the second session's keys", func() bool { return len(issuerLines(f)) >= 7 })
-			got := issuerLines(f)[4:7]
-			if !strings.HasPrefix(got[0], `2 {"op":"ended"`) || !strings.HasPrefix(got[1], `2 {"op":"ended"`) || got[2] != "2 "+keys {
-				t.Fatalf("second session:\n%s", strings.Join(got, "\n"))
-			}
-			if calls.Load() != 2 {
-				t.Fatalf("Ended called %d times for two sessions", calls.Load())
-			}
-		})
+	// A new session sends it all again, in the same order.
+	f.goawayKeepGranting()
+	eventually(t, "the second session's keys", func() bool { return len(issuerLines(f)) >= 7 })
+	got := issuerLines(f)[4:7]
+	if !strings.HasPrefix(got[0], `2 {"op":"ended"`) || !strings.HasPrefix(got[1], `2 {"op":"ended"`) || got[2] != "2 "+keys {
+		t.Fatalf("second session:\n%s", strings.Join(got, "\n"))
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("Ended called %d times for two sessions", calls.Load())
 	}
 }
 
@@ -220,7 +205,7 @@ func TestIssuerKeysWaitForTheBacklog(t *testing.T) {
 		}
 		return nil, nil
 	}}
-	serveIssuer(t, p, f, false, iss)
+	serveIssuer(t, p, f, iss)
 	<-called
 	iss.End(keyID(0x10), time.Unix(4102444800, 0))
 	eventually(t, "the ended key", func() bool { return len(issuerLines(f)) == 1 })
@@ -238,7 +223,7 @@ func TestIssuerKeysWaitForTheBacklog(t *testing.T) {
 func TestNoIssuerNoIssuerLines(t *testing.T) {
 	p := newPKI(t)
 	f := newFakePublic(t, p, "127.0.0.1", "0")
-	serveIssuer(t, p, f, false, nil)
+	serveIssuer(t, p, f, nil)
 	eventually(t, "the claim", func() bool { return f.live() == 1 })
 	time.Sleep(100 * time.Millisecond)
 	if got := issuerLines(f); len(got) != 0 {

@@ -71,9 +71,9 @@ func scriptedTask(t *testing.T, p *pki, alpn bool, script func(ys *yamux.Session
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.leaf(t, []string{publicName}, "")}}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.leaf(t, []string{ingressName}, "")}}
 	if alpn {
-		cfg.NextProtos = []string{ALPN}
+		cfg.NextProtos = []string{IngressALPN}
 	}
 	go func() {
 		raw, err := ln.Accept()
@@ -114,7 +114,7 @@ func scriptedClaimer(t *testing.T, p *pki, port string, handler http.Handler, lo
 	}
 	c, err := newClaimer(Options{Prefixes: []string{"/svc/api/public"}, Handler: handler,
 		Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool,
-		Address: "127.0.0.1:" + port, ServerName: publicName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
+		Address: "127.0.0.1:" + port, ServerName: ingressName, ReleaseGrace: 10 * time.Millisecond, DrainTimeout: time.Millisecond,
 		Log: slog.New(slog.NewTextHandler(logged, nil))})
 	if err != nil {
 		t.Fatal(err)

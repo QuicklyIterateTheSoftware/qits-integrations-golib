@@ -68,7 +68,7 @@ func TestTheDefaultsAtTheIngress(t *testing.T) {
 		// A browser leaves out 443, and the ingress may move there (qits-4988).
 		{"443", ingressName + ":443", ingressName},
 	} {
-		c, err := newClaimerAt(publicIngress, atEndpoint(base, ingressName, tc.port))
+		c, err := newClaimer(atEndpoint(base, ingressName, tc.port))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,42 +76,28 @@ func TestTheDefaultsAtTheIngress(t *testing.T) {
 			t.Errorf("port %s: %q %q %q", tc.port, c.opts.Address, c.opts.ServerName, c.opts.PublicHost)
 		}
 	}
-	// The deployer's variables change nothing for the client of qits-public.
-	endpointEnv(t, ingressName, "8443")
-	t.Setenv("QITS_DOMAIN", "example.test")
-	c, err := newClaimer(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.to.alpn != "qits-public/1" || c.opts.Address != publicName+":443" || c.opts.ServerName != publicName || c.opts.PublicHost != publicName {
-		t.Errorf("the client of qits-public: %+v", c.opts)
-	}
 }
 
-// both runs the two clients in one process, as a service does, until the test
-// ends: to old at qits-public and to new at the ingress.
-func both(t *testing.T, p *pki, old, new string, h http.Handler, log *slog.Logger) {
+func startIngress(t *testing.T, p *pki, addr string, h http.Handler, log *slog.Logger) {
 	t.Helper()
-	_, port, _ := net.SplitHostPort(new)
+	_, port, _ := net.SplitHostPort(addr)
 	endpointEnv(t, ingressName, port)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 2)
-	opts := Options{Prefixes: []string{"/svc/api/public"}, Handler: h, Workload: workload{p.leaf(t, nil, "application:svc")},
-		Roots: p.pool, Log: log, ReleaseGrace: 50 * time.Millisecond, DrainTimeout: 5 * time.Second}
-	at := func(addr, name string) Options { o := opts; o.Address, o.ServerName = addr, name; return o }
-	go func() { done <- Serve(ctx, at(old, publicName)) }()
-	go func() { done <- ServeIngress(ctx, at(new, "")) }()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeIngress(ctx, Options{Prefixes: []string{"/svc/api/public"}, Handler: h,
+			Workload: workload{p.leaf(t, nil, "application:svc")}, Roots: p.pool, Address: addr,
+			Log: log, ReleaseGrace: 50 * time.Millisecond, DrainTimeout: 5 * time.Second})
+	}()
 	t.Cleanup(func() {
 		cancel()
-		for range 2 {
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Error(err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("a client did not end")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
 			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the client did not end")
 		}
 	})
 }
@@ -127,84 +113,17 @@ func ask(t *testing.T, f *fakePublic) (int, string) {
 	return res.StatusCode, string(raw)
 }
 
-// Both hosts at once, and the handler sees the host each request came for.
-func TestBothClientsServeAndTheHandlerSeesItsHost(t *testing.T) {
+func TestServeIngressServesAndTheHandlerSeesItsHost(t *testing.T) {
 	p := newPKI(t)
-	old := newFakePublic(t, p, "127.0.0.1", "0")
-	new := newFakeAt(t, p, "127.0.0.1", "0", IngressALPN, ingressName)
-	both(t, p, old.addr, new.addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f := newFakePublic(t, p, "127.0.0.1", "0")
+	startIngress(t, p, f.addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.Host+" "+r.Header.Get("X-Forwarded-Host"))
 	}), nil)
-	eventually(t, "both claims", func() bool { return old.live() == 1 && new.live() == 1 })
-	_, port, _ := net.SplitHostPort(new.addr)
-	for f, want := range map[*fakePublic]string{old: publicName, new: ingressName + ":" + port} {
-		if code, body := ask(t, f); code != 200 || body != want+" "+want {
-			t.Errorf("%d %q, want %q twice", code, body, want)
-		}
-	}
-}
-
-// Whatever goes wrong at one of the two, the other holds its one session and
-// answers.
-func TestTroubleAtOneLeavesTheOther(t *testing.T) {
-	trouble := map[string]func(*testing.T, *pki, string, string) string{
-		"nobody listens": func(t *testing.T, _ *pki, _, _ string) string {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = ln.Close()
-			return ln.Addr().String()
-		},
-		"accepts and says nothing": func(t *testing.T, _ *pki, _, _ string) string {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = ln.Close() })
-			return ln.Addr().String()
-		},
-		"speaks the other protocol": func(t *testing.T, p *pki, alpn, name string) string {
-			other := map[string]string{ALPN: IngressALPN, IngressALPN: ALPN}[alpn]
-			return newFakeAt(t, p, "127.0.0.1", "0", other, name).addr
-		},
-		"refuses": func(t *testing.T, p *pki, alpn, name string) string {
-			f := newFakeAt(t, p, "127.0.0.1", "0", alpn, name)
-			f.refuse.Store(true)
-			return f.addr
-		},
-		"says goaway to every claim": func(t *testing.T, p *pki, alpn, name string) string {
-			f := newFakeAt(t, p, "127.0.0.1", "0", alpn, name)
-			f.goawayOnClaim.Store(true)
-			return f.addr
-		},
-	}
-	for what, broken := range trouble {
-		for _, tc := range []struct{ healthy, name, alpn, brokenName, brokenALPN string }{
-			{"qits-public", publicName, ALPN, ingressName, IngressALPN},
-			{"public-ingress", ingressName, IngressALPN, publicName, ALPN},
-		} {
-			t.Run(what+", healthy "+tc.healthy, func(t *testing.T) {
-				p := newPKI(t)
-				healthy := newFakeAt(t, p, "127.0.0.1", "0", tc.alpn, tc.name)
-				bad := broken(t, p, tc.brokenALPN, tc.brokenName)
-				old, new := healthy.addr, bad
-				if tc.alpn == IngressALPN {
-					old, new = bad, healthy.addr
-				}
-				both(t, p, old, new, answer("svc", 0), slog.New(slog.NewTextHandler(io.Discard, nil)))
-				eventually(t, "the healthy claim", func() bool { return healthy.live() == 1 })
-				// Long enough for the other to fail and dial again.
-				for end := time.Now().Add(1200 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-					if code, body := ask(t, healthy); code != 200 {
-						t.Fatalf("%d %s", code, body)
-					}
-				}
-				if n := healthy.claims.Load(); n != 1 {
-					t.Errorf("%d claims at the healthy one, want 1", n)
-				}
-			})
-		}
+	eventually(t, "the claim", func() bool { return f.live() == 1 })
+	_, port, _ := net.SplitHostPort(f.addr)
+	want := ingressName + ":" + port
+	if code, body := ask(t, f); code != 200 || body != want+" "+want {
+		t.Errorf("%d %q, want %q twice", code, body, want)
 	}
 }
 
@@ -228,25 +147,17 @@ func TestTheLogNamesTheIngress(t *testing.T) {
 	}
 }
 
-// oldName is the alias of ingressName.
+// oldName is the retired alias of ingressName (removed in qits-4989).
 const oldName = "public.qits.example.test"
 
-func TestOnlyThePublicHostOfQitsHasAnAlias(t *testing.T) {
-	for host, want := range map[string]string{
-		ingressName:                  oldName,
-		"nodes.public.example.test":  "",
-		"qits.public.test":           "public.qits.test",
-		"qits.public":                "",
-		"public.example.test":        "",
-		"a.qits.public.example.test": "",
-		"qits.publicity.example":     "",
-		"qits.example.test":          "",
-	} {
-		if got := aliasOf(host); got != want {
-			t.Errorf("%s: %q, want %q", host, got, want)
+func TestIngressHostsOnlyPassThePublicHost(t *testing.T) {
+	for _, host := range []string{ingressName, "nodes.public.example.test"} {
+		got := ingressHosts(host)
+		if len(got) != 3 {
+			t.Errorf("%s: %d values pass, want 3", host, len(got))
 		}
-		if n, want := len(ingressHosts(host)), map[bool]int{true: 3, false: 6}[want == ""]; n != want {
-			t.Errorf("%s: %d values pass, want %d", host, n, want)
+		if _, ok := got[oldName]; ok {
+			t.Errorf("%s: retired alias %s still passes", host, oldName)
 		}
 	}
 }
@@ -292,33 +203,30 @@ var passing = map[string]string{
 	ingressName:           ingressName,
 	ingressName + ":443":  ingressName,
 	ingressName + ":8443": ingressName + ":8443",
-	oldName:               oldName,
-	oldName + ":443":      oldName,
-	oldName + ":8443":     oldName + ":8443",
 }
 
-// Through real sessions at both: the ingress passes on the host the client
-// named if it is on the list, and qits-public never does.
+// Through a real session: the ingress passes on the host the client named if
+// it is on the list, and replaces any other Host (including the retired
+// public.qits.<domain> alias) with the deployer's public host.
 func TestTheHandlerSeesTheHostTheClientNamed(t *testing.T) {
 	p := newPKI(t)
-	old := newFakePublic(t, p, "127.0.0.1", "0")
-	new := newFakeAt(t, p, "127.0.0.1", "0", IngressALPN, ingressName)
+	f := newFakePublic(t, p, "127.0.0.1", "0")
 	seen := make(seenHosts, 1)
-	both(t, p, old.addr, new.addr, seen, nil)
-	eventually(t, "both claims", func() bool { return old.live() == 1 && new.live() == 1 })
-	_, port, _ := net.SplitHostPort(new.addr)
+	startIngress(t, p, f.addr, seen, nil)
+	eventually(t, "the claim", func() bool { return f.live() == 1 })
+	_, port, _ := net.SplitHostPort(f.addr)
 	fixed := ingressName + ":" + port
 
 	for host, want := range passing {
-		if got := seen.sees(t, new, from("Host: "+host+"\r\n")); got != want {
+		if got := seen.sees(t, f, from("Host: "+host+"\r\n")); got != want {
 			t.Errorf("Host %q: the handler saw %q, want %q", host, got, want)
-		}
-		if got := seen.sees(t, old, from("Host: "+host+"\r\n")); got != publicName {
-			t.Errorf("Host %q at qits-public: the handler saw %q", host, got)
 		}
 	}
 	for _, host := range []string{
 		"",
+		oldName,
+		oldName + ":443",
+		oldName + ":8443",
 		"evil.example",
 		"evil.example:8443",
 		"nodes.public.example.test",
@@ -338,21 +246,21 @@ func TestTheHandlerSeesTheHostTheClientNamed(t *testing.T) {
 		ingressName + "," + oldName,
 		"[" + ingressName + "]:8443",
 	} {
-		if got := seen.sees(t, new, from("Host: "+host+"\r\n")); got != fixed {
+		if got := seen.sees(t, f, from("Host: "+host+"\r\n")); got != fixed {
 			t.Errorf("Host %q: the handler saw %q, want %q", host, got, fixed)
 		}
 	}
-	if got := seen.sees(t, new, "GET /svc/api/public/x HTTP/1.0\r\n\r\n"); got != fixed {
+	if got := seen.sees(t, f, "GET /svc/api/public/x HTTP/1.0\r\n\r\n"); got != fixed {
 		t.Errorf("no Host: the handler saw %q, want %q", got, fixed)
 	}
-	// These end with a 400 before the handler, as at qits-public.
+	// These end with a 400 before the handler.
 	for what, raw := range map[string]string{
 		"two Host lines":  from("Host: " + ingressName + "\r\nHost: " + oldName + "\r\n"),
 		"absolute target": "GET https://" + oldName + "/svc/api/public/x HTTP/1.1\r\nHost: " + ingressName + "\r\n\r\n",
 		"no Host in 1.1":  from(""),
 		"no host name":    from("Host: x@" + ingressName + "\r\n"),
 	} {
-		if got := seen.sees(t, new, raw); got != "" {
+		if got := seen.sees(t, f, raw); got != "" {
 			t.Errorf("%s: the handler saw %q", what, got)
 		}
 	}
