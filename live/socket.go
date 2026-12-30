@@ -9,9 +9,14 @@ import (
 
 // Socket is a WebSocket that was accepted, for ServeSocket: a small part of what
 // a WebSocket library has, so that this module needs none. Read and Write may run
-// at the same time, and end with their context.
+// at the same time.
+//
+// Many libraries, github.com/coder/websocket too, cut the connection when the
+// context of a Read or Write ends, and then no close code arrives. So the context of
+// Read never ends, and that of Write only when the client does not take the message.
 type Socket interface {
-	// Read returns the next text message.
+	// Read returns the next text message. One Read may still wait when ServeSocket has
+	// returned: closing the socket has to end it with an error.
 	Read(ctx context.Context) ([]byte, error)
 	// Write sends one text message.
 	Write(ctx context.Context, message []byte) error
@@ -41,8 +46,8 @@ const SubscribeWithin = 10 * time.Second
 // those it had that are not in the list any more, then ready. When it asks faster than
 // the state can be read, only its newest message counts.
 //
-// It returns when the stream is over, and leaves the socket for the caller to
-// close: nil when the client is gone or does not read, or Until has come;
+// It returns when the stream is over, and the caller then has to close the socket,
+// with the close code that fits: nil when the client is gone or does not read, or Until has come;
 // ErrClosed when the hub's context has ended; ErrTooMany; ErrNothingAsked; or what
 // Subscribe or State returned.
 func (h *Hub) ServeSocket(ctx context.Context, socket Socket, opts SocketOptions) error {
@@ -55,16 +60,11 @@ func (h *Hub) ServeSocket(ctx context.Context, socket Socket, opts SocketOptions
 	defer cancel()
 	defer context.AfterFunc(h.ctx, cancel)()
 
-	asked, read := make(chan []byte, 1), make(chan struct{})
-	defer func() { // it must not use the socket once this has returned
-		cancel()
-		<-read
-	}()
-	go func() {
-		defer close(read)
+	asked := make(chan []byte, 1)
+	go func() { // until the socket is closed: the client's answer to that is to be read too
 		defer cancel()
 		for {
-			message, err := socket.Read(ctx)
+			message, err := socket.Read(context.WithoutCancel(ctx))
 			if err != nil {
 				return
 			}
@@ -109,23 +109,26 @@ func (h *Hub) ServeSocket(ctx context.Context, socket Socket, opts SocketOptions
 				return err
 			}
 			defer h.unsubscribe(s)
+			s.list = sub.List // nobody else looks at it before load
 		} else {
 			h.mu.Lock()
 			s.again(sub.Sees)
+			s.list = sub.List
 			h.mu.Unlock()
 		}
 		if err := h.load(ctx, s, sub.State); err != nil {
 			return over(err)
 		}
-		if message = h.send(ctx, socket, s, asked); message == nil {
+		var more bool
+		if message, more = h.send(ctx, socket, s, asked); !more {
 			return over(nil)
 		}
 	}
 }
 
 // send writes what s gets until the client asks for something else, and returns
-// that. It is nil when the stream is over.
-func (h *Hub) send(ctx context.Context, socket Socket, s *subscriber, asked <-chan []byte) []byte {
+// that. It answers false when the stream is over.
+func (h *Hub) send(ctx context.Context, socket Socket, s *subscriber, asked <-chan []byte) ([]byte, bool) {
 	ping := time.NewTicker(PingEvery)
 	defer ping.Stop()
 	timer := time.NewTimer(PingEvery)
@@ -133,7 +136,7 @@ func (h *Hub) send(ctx context.Context, socket Socket, s *subscriber, asked <-ch
 	for {
 		select { // a new list comes before the rows of the old one
 		case message := <-asked:
-			return message
+			return message, true
 		default:
 		}
 		now := time.Now()
@@ -142,7 +145,7 @@ func (h *Hub) send(ctx context.Context, socket Socket, s *subscriber, asked <-ch
 		h.mu.Unlock()
 		if len(frames) > 0 {
 			if write(ctx, socket, frames) != nil {
-				return nil
+				return nil, false
 			}
 			continue
 		}
@@ -151,24 +154,36 @@ func (h *Hub) send(ctx context.Context, socket Socket, s *subscriber, asked <-ch
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return nil, false
 		case message := <-asked:
-			return message
+			return message, true
 		case <-s.wake:
 		case <-timer.C:
 		case <-ping.C:
 			if write(ctx, socket, wire(envelope{Kind: kindPing})) != nil {
-				return nil
+				return nil, false
 			}
 		}
 	}
 }
 
-// write sends each of the events in frames as a message.
+// write sends each of the events in frames as a message. When ctx ends, the message
+// that is on its way has a second more, as one that is broken off can cost the close code.
 func write(ctx context.Context, socket Socket, frames []byte) error {
 	for event := range bytes.SplitSeq(bytes.TrimSuffix(frames, []byte("\n\n")), []byte("\n\n")) {
-		one, cancel := context.WithTimeout(ctx, Stall)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		one, cancel := context.WithTimeout(context.WithoutCancel(ctx), Stall)
+		stop := context.AfterFunc(ctx, func() {
+			select {
+			case <-one.Done():
+			case <-time.After(time.Second):
+				cancel()
+			}
+		})
 		err := socket.Write(one, bytes.TrimPrefix(event, []byte("data:")))
+		stop()
 		cancel()
 		if err != nil {
 			return err

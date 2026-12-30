@@ -19,7 +19,8 @@ type subscriber struct {
 	// changes, and what is not seen or gone, so that the state does not bring
 	// back what it read before.
 	loading bool
-	ready   bool // ready was taken
+	ready   bool  // ready was taken
+	list    int64 // what ready says: Subscription.List
 
 	rows  map[key]pending // the newest unsent frame of each row
 	order []key           // the rows in the order they are sent; a key without a row is passed over
@@ -50,12 +51,16 @@ func newSubscriber(sees func(Frame) bool) *subscriber {
 }
 
 // again begins a new list: sees decides from now on, and load has to follow. What the reader holds stays known, so that load
-// sends only what is new to it, and what the new state does not have as gone.
+// sends only what is new to it, and what the new state does not have as gone. The ids of a Touch that were not sent are dropped:
+// the reader may not see them any more, and whatever they are about is read after ready.
 func (s *subscriber) again(sees func(Frame) bool) {
 	for k := range s.rows {
 		s.held[k] = version{} // which version of it the reader has is not known: it was not sent
 	}
-	s.sees, s.loading, s.rows, s.order = sees, true, map[key]pending{}, nil
+	s.sees, s.loading, s.ready, s.rows, s.order = sees, true, false, map[key]pending{}, nil
+	for _, t := range s.touched {
+		t.ids, t.set = nil, nil
+	}
 }
 
 func (s *subscriber) signal() {
@@ -119,6 +124,9 @@ func (s *subscriber) load(state []*entry) {
 		}
 	}
 	for k, p := range s.rows {
+		if !p.gone {
+			there[k] = struct{}{} // published while the state was read
+		}
 		has, holds := s.held[k]
 		switch {
 		case p.gone && holds:
@@ -167,7 +175,7 @@ func (s *subscriber) take(now time.Time) (out []byte, again time.Time) {
 		s.order = s.order[1:]
 		if k == readyKey {
 			s.ready = true
-			out = append(out, wire(envelope{Kind: kindReady})...)
+			out = append(out, wire(envelope{Kind: kindReady, List: s.list})...)
 			continue
 		}
 		p, ok := s.rows[k]

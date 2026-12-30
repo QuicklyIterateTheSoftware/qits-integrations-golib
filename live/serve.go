@@ -24,6 +24,10 @@ type Subscription struct {
 	// Until ends the stream: the expiry of the caller's token. Zero: it goes
 	// on. The reader dials again, with a new token.
 	Until time.Time
+	// List is a number that the client of ServeSocket gave with this list. Its
+	// ready says it again, as "list", so that the client knows which one is
+	// complete. Zero is not sent, and Serve has no use for it.
+	List int64
 }
 
 // Serve answers r with the stream and returns when it is over: the reader is

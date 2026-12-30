@@ -358,6 +358,7 @@ type envelope struct {
 	Row  json.RawMessage `json:"row,omitempty"`
 	Gone bool            `json:"gone,omitempty"`
 	IDs  []string        `json:"ids,omitempty"`
+	List int64           `json:"list,omitempty"`
 }
 
 func (h *Hub) encode(f Frame) (*entry, error) {
