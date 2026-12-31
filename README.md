@@ -1893,7 +1893,8 @@ sent, and everything the operation requires must be there.
 | `negate` | boolean | The switch sends `false`. Its default name is `--no-<name>`, and then `--<name>` sends `true`. |
 | `words` | boolean | The last position takes all remaining words, joined by spaces. |
 | `label` | string | The name of the position in the help (`<lease id>`) and, with hyphens for spaces, as an argument of the MCP tool. Left out, it is made from the key. Set it where the Java CLI has another name. |
-| `completes` | string | A command that lists the values, in its first column. It may belong to another service (`projects list`). An option both commands have, such as `--project`, is passed on; it needs no other argument. |
+| `completes` | string | A command that lists the values, in its first column (or `column`). It may belong to another service (`projects list`). An option both commands have, such as `--project`, is passed on; it needs no other argument. |
+| `column` | string | The heading of the column in `completes`'s table to take values from (such as `SUBJECT` from `users subjects`), when it is not the first column. Needs `completes`. |
 | `values` | map of word to value | Words the caller may give in place of a value, in any case, and what each sends: `{ none: null }` on a number, `{ "on": true, "off": false }` on a boolean. Every other value stays as it was. A boolean with `values` is no switch: it takes one of the words, `true` or `false`. The schema must allow each value, and `null` only goes into a body: `type: [integer, "null"]`. Since version 2. |
 | `blank` | boolean | A blank text is sent as it is. Left out, a blank option counts as not given. For a text that a blank clears. Since version 2. |
 

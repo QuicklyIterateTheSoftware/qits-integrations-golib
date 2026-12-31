@@ -72,6 +72,7 @@ type Arg struct {
 	Words     bool   `json:"words"`
 	Label     string `json:"label"`
 	Completes string `json:"completes"`
+	Column    string `json:"column"`
 	// Values are words the caller may give, in any case, and what each sends.
 	// Blank sends a blank text, which else counts as not given. Both since
 	// version 2.
@@ -423,7 +424,7 @@ func (arg *Arg) find(parameters map[string]map[string]any, body Schema, doc map[
 func (arg *Arg) wrong() string {
 	isSwitch := arg.Switch()
 	switch {
-	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Label != "" || arg.Completes != "" || arg.Values != nil || arg.Blank):
+	case arg.Fixed != nil && (arg.Option != "" || arg.Position != 0 || arg.Default != nil || arg.Required || arg.Negate || arg.Words || arg.Label != "" || arg.Completes != "" || arg.Column != "" || arg.Values != nil || arg.Blank):
 		return "a fixed value is always sent, so it has no other field"
 	case arg.Fixed != nil && !arg.Schema.accepts(arg.Fixed):
 		return fmt.Sprintf("the document does not allow the fixed value %v", arg.Fixed)
@@ -447,6 +448,10 @@ func (arg *Arg) wrong() string {
 		return "only a boolean can be negated"
 	case arg.Label != "" && (arg.Position == 0 || !labelName.MatchString(arg.Label)):
 		return "label is the name of a position, words of letters and digits"
+	case arg.Column != "" && arg.Completes == "":
+		return "column needs completes"
+	case arg.Column != "" && arg.Column != strings.TrimSpace(arg.Column):
+		return fmt.Sprintf("column %q has leading or trailing space", arg.Column)
 	case arg.Words && (arg.Type != "string" || arg.Position == 0):
 		return "words needs a text field and a position"
 	case arg.Blank && (arg.Type != "string" || arg.Required || arg.Default != nil):

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"testing"
 )
 
@@ -346,6 +347,8 @@ func cannotComplete(claimed map[string]*Action, by *Action, arg *Arg) string {
 		return "which is no read"
 	case len(a.Output.Columns) == 0:
 		return "which has no first column to take the values from"
+	case arg.Column != "" && !slices.ContainsFunc(a.Output.Columns, func(c string) bool { return columnHeading(c) == arg.Column }):
+		return fmt.Sprintf("which has no column %q", arg.Column)
 	case a.Stdin != "" || len(a.ExactlyOne) > 0:
 		return "which needs input"
 	}
@@ -371,6 +374,23 @@ func (a *Action) sharesOption(needs, arg *Arg) bool {
 func firstWord(command string) string {
 	word, _, _ := strings.Cut(command, " ")
 	return word
+}
+
+// columnHeading is the table heading a client makes from an output column path
+// (matching qits-platform-access-monorepo/internal/cli.heading).
+func columnHeading(path string) string {
+	var out strings.Builder
+	before := ' '
+	for _, r := range path {
+		if r == '.' {
+			r = ' '
+		} else if unicode.IsUpper(r) && !unicode.IsUpper(before) && before != ' ' {
+			out.WriteByte(' ')
+		}
+		out.WriteRune(unicode.ToUpper(r))
+		before = r
+	}
+	return out.String()
 }
 
 // outputFindings holds the output's fields to the answer's schema.

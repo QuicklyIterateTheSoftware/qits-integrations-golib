@@ -191,6 +191,8 @@ func TestProblems(t *testing.T) {
 		"a required switch":       {"body.hold: { negate: true, default: false }", "body.hold: {}", "body.hold: a switch may be left out, so it needs a default"},
 		"a negated text":          {limit, "          limit: { negate: true }\n", "limit: only a boolean can be negated"},
 		"words without place":     {"body.note.text: {}", "body.note.text: { words: true }", "body.note.text: words needs a text field and a position"},
+		"column without completes": {"body.note.text: {}", "body.note.text: { column: ID }", "body.note.text: column needs completes"},
+		"column with spaces":      {"body.days: { completes: things parts }", `body.days: { completes: things parts, column: " ID " }`, `body.days: column " ID " has leading or trailing space`},
 		"words before the last":   {"thingId: { position: 1 }", "thingId: { position: 1, words: true }", "thingId: words must be the last position"},
 		"stdin without a body":    {"timeout: 150s", "stdin: body", "stdin is body, and the operation has no body"},
 		"stdin elsewhere":         {"summary: Hold a thing", "stdin: json", `stdin "json" is neither body nor body.<field>`},

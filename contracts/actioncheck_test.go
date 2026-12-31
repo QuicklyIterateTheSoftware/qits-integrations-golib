@@ -144,6 +144,7 @@ func TestCompletes(t *testing.T) {
 	for name, c := range map[string]struct{ old, new string }{
 		"another service's command": {"completes: shelves list", "completes: projects list"},
 		"an option both have":       {"author: { position: 1 }", "author: { position: 1, option: --author, completes: books list }"},
+		"a named column":            {"completes: shelves list", "completes: shelves list, column: BOOKS"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := []byte(replaced(t, actionsDoc, c.old, c.new))
@@ -189,6 +190,7 @@ func TestActionFindings(t *testing.T) {
 		"completes a write":           {"completes: shelves list", "completes: books add", "which is no read"},
 		"completes without a column":  {"output: { columns: [name, books] }", "notes: []", "which has no first column to take the values from"},
 		"completes with an argument":  {"completes: shelves list", "completes: books list", "which requires shelf"},
+		"completes missing column":    {"completes: shelves list", "completes: shelves list, column: UNKNOWN", `which has no column "UNKNOWN"`},
 		"completes with a choice":     {"completes: shelves list }, limit: {}, author: { position: 1 }, tag: , all: {} }", "completes: books list }, limit: {}, author: {} }\n        exactlyOne: [limit, author]", "which needs input"},
 	} {
 		t.Run(name, func(t *testing.T) {
