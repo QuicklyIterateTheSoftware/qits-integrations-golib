@@ -1246,3 +1246,295 @@ func TestAConfiguredSessionCookieNeverReachesTheHandler(t *testing.T) {
 		}
 	}
 }
+
+// qits-6155: BodyTimeout must not cancel r.Context() while streaming a
+// response to a bodyless GET longer than BodyTimeout.
+func TestBodylessGetStreamingPastBodyTimeoutCompletes(t *testing.T) {
+	const (
+		bodyTimeout = 150 * time.Millisecond
+		chunks      = 5
+		chunkPause  = 80 * time.Millisecond // total ~400ms > bodyTimeout
+		chunkBody   = "chunk-data\n"
+	)
+	ctxErrCh := make(chan error, 1)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		for range chunks {
+			select {
+			case <-r.Context().Done():
+				ctxErrCh <- r.Context().Err()
+				return
+			case <-time.After(chunkPause):
+			}
+			if _, err := io.WriteString(w, chunkBody); err != nil {
+				ctxErrCh <- err
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		ctxErrCh <- r.Context().Err()
+	}), func(o *Options) { o.BodyTimeout = bodyTimeout })
+
+	st, err := h.ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(st, rawGet("/svc/api/public/download")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(st), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", res.StatusCode)
+	}
+	want := strings.Repeat(chunkBody, chunks)
+	if string(body) != want {
+		t.Fatalf("body %q, want %q", string(body), want)
+	}
+	select {
+	case err := <-ctxErrCh:
+		if err != nil {
+			t.Fatalf("handler context error: %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+}
+
+// qits-6155: A POST whose body is fully read — either by exact Content-Length
+// without a trailing EOF read (e.g. json.NewDecoder / io.ReadFull) or via
+// chunked Transfer-Encoding read to io.EOF — clears the read deadline so a
+// subsequent streaming response longer than BodyTimeout completes HTTP 200.
+func TestPostStreamingPastBodyTimeoutAfterFullReadCompletes(t *testing.T) {
+	const (
+		bodyTimeout = 150 * time.Millisecond
+		chunks      = 5
+		chunkPause  = 80 * time.Millisecond
+		chunkBody   = "reply-chunk\n"
+	)
+	streamReply := func(w http.ResponseWriter, r *http.Request, ctxErrCh chan<- error) {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		for range chunks {
+			select {
+			case <-r.Context().Done():
+				ctxErrCh <- r.Context().Err()
+				return
+			case <-time.After(chunkPause):
+			}
+			if _, err := io.WriteString(w, chunkBody); err != nil {
+				ctxErrCh <- err
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		ctxErrCh <- r.Context().Err()
+	}
+
+	t.Run("ContentLengthExactRead", func(t *testing.T) {
+		ctxErrCh := make(chan error, 1)
+		gotReqBody := make(chan string, 1)
+		h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Exact Content-Length read without a trailing EOF read or Close.
+			buf := make([]byte, r.ContentLength)
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				ctxErrCh <- err
+				return
+			}
+			gotReqBody <- string(buf)
+			streamReply(w, r, ctxErrCh)
+		}), func(o *Options) { o.BodyTimeout = bodyTimeout })
+
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+		payload := `{"action":"stream"}`
+		raw := fmt.Sprintf("POST /svc/api/public/post-cl HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload)
+		if _, err := io.WriteString(st, raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(bufio.NewReader(st), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status %d, want 200", res.StatusCode)
+		}
+		if want := strings.Repeat(chunkBody, chunks); string(body) != want {
+			t.Fatalf("body %q, want %q", string(body), want)
+		}
+		if got := <-gotReqBody; got != payload {
+			t.Fatalf("request body %q, want %q", got, payload)
+		}
+		if err := <-ctxErrCh; err != nil {
+			t.Fatalf("handler context error: %v, want nil", err)
+		}
+	})
+
+	t.Run("ChunkedReadToEOF", func(t *testing.T) {
+		ctxErrCh := make(chan error, 1)
+		gotReqBody := make(chan string, 1)
+		h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				ctxErrCh <- err
+				return
+			}
+			gotReqBody <- string(b)
+			streamReply(w, r, ctxErrCh)
+		}), func(o *Options) { o.BodyTimeout = bodyTimeout })
+
+		st, err := h.ys.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+		raw := "POST /svc/api/public/post-chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+			"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+		if _, err := io.WriteString(st, raw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(bufio.NewReader(st), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status %d, want 200", res.StatusCode)
+		}
+		if want := strings.Repeat(chunkBody, chunks); string(body) != want {
+			t.Fatalf("body %q, want %q", string(body), want)
+		}
+		if got := <-gotReqBody; got != "hello world" {
+			t.Fatalf("request body %q, want %q", got, "hello world")
+		}
+		if err := <-ctxErrCh; err != nil {
+			t.Fatalf("handler context error: %v, want nil", err)
+		}
+	})
+}
+
+// qits-6155: Client disconnect during a bodyless streaming response still
+// cancels r.Context() promptly via net/http's background reader.
+func TestClientDisconnectDuringBodylessStreamingCancelsContext(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan error, 1)
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "first-chunk\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+		cancelled <- r.Context().Err()
+	}), func(o *Options) {
+		o.BodyTimeout = 10 * time.Second
+		o.IdleTimeout = 10 * time.Second
+	})
+
+	st, err := h.ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(st, rawGet("/svc/api/public/stream")); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(st)
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", res.StatusCode)
+	}
+	buf := make([]byte, len("first-chunk\n"))
+	if _, err := io.ReadFull(res.Body, buf); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	<-started
+
+	// Client disconnects abruptly.
+	start := time.Now()
+	_ = st.Close()
+
+	select {
+	case err := <-cancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("context error %v, want context.Canceled", err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("context cancellation took %v, want prompt cancellation", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("r.Context() was not cancelled after client disconnect")
+	}
+}
+
+// qits-6155: A stalled request body ignored by a handler still hits BodyTimeout
+// during net/http cleanup because guard does not clear ReadDeadline in a defer.
+func TestUnreadStalledBodyIgnoredByHandlerStillCutsAtBodyTimeout(t *testing.T) {
+	h := startHostile(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Intentionally ignore r.Body and respond immediately.
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ignored")
+	}), func(o *Options) {
+		o.MaxStreams = 1
+		o.BodyTimeout = 200 * time.Millisecond
+		o.IdleTimeout = 5 * time.Second
+	})
+
+	st, err := h.ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = io.WriteString(st, "POST /svc/api/public/x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nab")
+
+	// Response arrives immediately, while finishRequest() stays blocked in
+	// w.reqBody.Close() draining the remaining 98 bytes. With BodyTimeout still
+	// armed, the server cuts and closes the stream around 200ms rather than
+	// waiting for IdleTimeout (5s).
+	br := bufio.NewReader(st)
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	res, err := http.ReadResponse(br, nil)
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("response: %v %v", res, err)
+	}
+	if _, err := io.ReadAll(res.Body); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	_ = st.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	_, err = io.Copy(io.Discard, br)
+	if err != nil && !errors.Is(err, io.EOF) && isTimeout(err) {
+		t.Fatalf("stream stayed open past BodyTimeout: %v", err)
+	}
+}

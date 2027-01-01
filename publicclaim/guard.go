@@ -1,7 +1,9 @@
 package publicclaim
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -124,11 +126,21 @@ type guard struct {
 }
 
 func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// The headers are read; from now on the body has bodyWait, also the
-	// body net/http discards after a 400 or 404. The answer's deadlines are
-	// the stream's (see stream).
+	// The headers are read. If the request carries a body, arm bodyWait
+	// before any 400/404/413/415 rejection so stalled and discarded bodies
+	// stay bounded; bodyDeadline clears the read deadline once the body is
+	// finished (never in a defer here, so an unread body ignored by next
+	// stays bounded during net/http cleanup). For bodyless requests, clear
+	// any read deadline so net/http's background disconnect reader does not
+	// time out and cancel r.Context() during a streaming response; the
+	// answer's deadlines are the stream's (see stream).
 	rc := http.NewResponseController(w)
-	if rc.SetReadDeadline(time.Now().Add(g.bodyWait)) != nil {
+	hasBody := !bodyless(r)
+	var deadline time.Time
+	if hasBody {
+		deadline = time.Now().Add(g.bodyWait)
+	}
+	if rc.SetReadDeadline(deadline) != nil {
 		http.Error(w, "500 no deadline", http.StatusInternalServerError)
 		return
 	}
@@ -180,6 +192,16 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Trailer = nil
 	out.Trailer = nil
 	out.Body = http.MaxBytesReader(w, r.Body, g.maxBody)
+	if hasBody {
+		clear := sync.OnceFunc(func() {
+			_ = rc.SetReadDeadline(time.Time{})
+		})
+		out.Body = &bodyDeadline{
+			rc:    out.Body,
+			clear: clear,
+			limit: max(r.ContentLength, 0),
+		}
+	}
 	out.Header = http.Header{}
 	for name, v := range r.Header {
 		if headerAllowed(name, g.extra) {
@@ -198,6 +220,49 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Header.Set("X-Forwarded-Host", host)
 	out.Header.Set(PrefixHeader, prefix)
 	g.next.ServeHTTP(w, out)
+}
+
+// bodyless reports whether r carries no request body on the wire. guard serves
+// HTTP/1.x only (r.ProtoMajor != 1 is rejected), where a body exists only when
+// Content-Length > 0 or a Transfer-Encoding is present.
+func bodyless(r *http.Request) bool {
+	return r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0)
+}
+
+// bodyDeadline clears the connection's read deadline once a request body has
+// been fully read or closed cleanly without a prior non-EOF read error.
+type bodyDeadline struct {
+	rc        io.ReadCloser
+	clear     func()
+	limit     int64 // r.ContentLength when > 0, else 0
+	readBytes atomic.Int64
+	readErr   atomic.Bool
+}
+
+func (b *bodyDeadline) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		total := b.readBytes.Add(int64(n))
+		if err == nil && b.limit > 0 && total >= b.limit {
+			b.clear()
+		}
+	}
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			b.clear()
+		} else {
+			b.readErr.Store(true)
+		}
+	}
+	return n, err
+}
+
+func (b *bodyDeadline) Close() error {
+	err := b.rc.Close()
+	if err == nil && !b.readErr.Load() {
+		b.clear()
+	}
+	return err
 }
 
 // identityOnly reports whether every Content-Encoding value is empty or
