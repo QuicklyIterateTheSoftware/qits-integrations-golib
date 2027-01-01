@@ -61,6 +61,105 @@ func TestOriginRuleEdges(t *testing.T) {
 	}
 }
 
+func TestPrivateSubdomainOriginRuleEdges(t *testing.T) {
+	for origin, want := range map[string]bool{
+		// Private sibling project origins (1 or 2 labels under <domain>)
+		"https://acme.example.org":          true,
+		"https://app.acme.example.org":      true,
+		"https://App.Acme.Example.Org":      true,
+		"HTTPS://app-1.acme-2.example.org":  true,
+		"https://notpublic.example.org":     true,
+		"https://public-x.example.org":      true,
+		"https://xpublic.example.org":       true,
+		"https://app.notpublic.example.org": true,
+		"https://nodes-x.example.org":       true,
+		"https://node-x.example.org":        true,
+		"https://qits-x.example.org":        true,
+		"https://qits.acme.example.org":     true,
+		"https://node.acme.example.org":     true,
+		"https://nodes.acme.example.org":    true,
+		// Platform origins (handled by admitsOrigin, not admitsPrivateSubdomainOrigin)
+		"https://qits.example.org":    false,
+		"https://ci.qits.example.org": false,
+		// Deeper than 2 labels under <domain>
+		"https://a.b.acme.example.org": false,
+		"https://a.b.qits.example.org": false,
+		"https://a.b.c.example.org":    false,
+		// Public hosts (never admitted)
+		"https://public.example.org":        false,
+		"https://PUBLIC.example.org":        false,
+		"https://public.example.org.":       false,
+		"https://acme.public.example.org":   false,
+		"https://a.b.public.example.org":    false,
+		"https://public.qits.example.org":   false,
+		"https://x.public.qits.example.org": false,
+		// Nodes / node subtrees (never admitted)
+		"https://nodes.example.org":      false,
+		"https://NODES.example.org":      false,
+		"https://web1.nodes.example.org": false,
+		"https://a.b.nodes.example.org":  false,
+		"https://node.example.org":       false,
+		"https://x.node.example.org":     false,
+		// Apex, null, loopback, non-HTTPS, ports, trailing dots, malformed, foreign
+		"https://example.org":               false,
+		"https://acme.example.org.":         false,
+		"https://app.acme.example.org.":     false,
+		"https://acme.example.org:443":      false,
+		"https://app.acme.example.org:8443": false,
+		"https://app.acme.example.org:":     false,
+		"http://acme.example.org":           false,
+		"http://app.acme.example.org":       false,
+		"http://localhost:4200":             false,
+		"https://localhost":                 false,
+		"null":                              false,
+		"https://null":                      false,
+		"":                                  false,
+		"https://":                          false,
+		"https://.example.org":              false,
+		"https://..example.org":             false,
+		"https://.acme.example.org":         false,
+		"https://acme..example.org":         false,
+		"https://-acme.example.org":         false,
+		"https://acme-.example.org":         false,
+		"https://-app.acme.example.org":     false,
+		"https://app_.acme.example.org":     false,
+		"https://acme.example.org/":         false,
+		"https://acme.example.org?":         false,
+		"https://acme.example.org#":         false,
+		"https://user@acme.example.org":     false,
+		"https://acme.example.org\t":        false,
+		"https://acme.example.org%zz":       false,
+		"https://acme.example.org.evil.tld": false,
+		"https://evil.test":                 false,
+		"https://evilexample.org":           false,
+		"https://ｐublic.example.org":        false,
+		"https://bücher.example.org":        false,
+		"https://acme。example.org":          false,
+	} {
+		if got := admitsPrivateSubdomainOrigin(origin, " .Example.ORG. "); got != want {
+			t.Errorf("admitsPrivateSubdomainOrigin(%q) = %v, want %v", origin, got, want)
+		}
+	}
+	t.Setenv("QITS_DOMAIN", "example.org")
+	if !admitsPrivateSubdomainOrigin("https://app.acme.example.org", "") {
+		t.Error("QITS_DOMAIN is not used when the domain is empty")
+	}
+	t.Setenv("QITS_DOMAIN", "")
+	if admitsPrivateSubdomainOrigin("https://app.acme.example.org", "") {
+		t.Error("an origin was admitted with no domain at all")
+	}
+	// Every public host from the shared parity table must be refused.
+	publicHostCases(t, "host", func(host string) string {
+		if isPublicHost(host, "example.org") {
+			if admitsPrivateSubdomainOrigin("https://"+host, "example.org") {
+				return "admitted"
+			}
+			return "public"
+		}
+		return "other"
+	})
+}
+
 func TestThePublicHostIsKnown(t *testing.T) {
 	for host, want := range map[string]bool{
 		"public.qits.example.org":    true,

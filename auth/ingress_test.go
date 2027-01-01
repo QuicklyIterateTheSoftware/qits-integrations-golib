@@ -416,6 +416,89 @@ func TestTheWebSocketBearerSubprotocol(t *testing.T) {
 	}
 }
 
+func TestTheWebSocketBearerSubprotocolForPrivateSubdomains(t *testing.T) {
+	idp := newMockIdp(t)
+	good := idp.mint(t, []string{RoleAdmin}, time.Hour)
+
+	// Default Normalizer refuses sibling project subdomains.
+	defaultNorm := idp.normalizer()
+	for _, origin := range []string{"https://acme.example.test", "https://app.acme.example.test"} {
+		if rec := do(defaultNorm.Middleware(http.NotFoundHandler()), upgrade(origin, WebSocketBearerMarker+", "+good)); rec.Code != 403 {
+			t.Errorf("default %s: %d, want 403", origin, rec.Code)
+		}
+	}
+
+	// Opt-in Normalizer admits private sibling project subdomains (plus platform and loopback).
+	optIn := idp.normalizer()
+	optIn.AllowPrivateSubdomainsWebSocketBearer = true
+	for _, origin := range []string{
+		"https://acme.example.test",
+		"https://app.acme.example.test",
+		"https://App.Acme.Example.Test",
+		"https://qits.example.test",
+		"https://workspaces.qits.example.test",
+		"http://localhost:4200",
+	} {
+		var s seen
+		rec := do(optIn.Middleware(s.handler()), upgrade(origin, WebSocketBearerMarker+", "+good))
+		if rec.Code != 200 || s.auth != "Bearer "+good || s.subprotcol != WebSocketBearerMarker {
+			t.Errorf("opt-in %s: %d auth=%q offer=%q", origin, rec.Code, s.auth, s.subprotcol)
+		}
+	}
+
+	// Blocked origins still get 403 even when opted in.
+	for _, origin := range []string{
+		"https://public.example.test",
+		"https://app.public.example.test",
+		"https://public.qits.example.test",
+		"https://x.public.qits.example.test",
+		"https://nodes.example.test",
+		"https://web1.nodes.example.test",
+		"https://node.example.test",
+		"https://x.node.example.test",
+		"https://example.test",
+		"https://a.b.acme.example.test",
+		"https://a.b.qits.example.test",
+		"http://app.acme.example.test",
+		"https://app.acme.example.test:8443",
+		"https://app.acme.example.test.",
+		"null",
+		"",
+		"https://evil.test",
+	} {
+		if rec := do(optIn.Middleware(http.NotFoundHandler()), upgrade(origin, WebSocketBearerMarker+", "+good)); rec.Code != 403 {
+			t.Errorf("opt-in blocked %q: %d, want 403", origin, rec.Code)
+		}
+	}
+
+	// SessionGate never accepts cookies from sibling project subdomains even when Normalizer opts in for WS bearer.
+	var s seen
+	gated := idp.gate().Middleware(optIn.Middleware(s.handler()))
+	for _, origin := range []string{"https://acme.example.test", "https://app.acme.example.test"} {
+		post := page("docs.qits.example.test", "/docs/x", "live-session")
+		post.Method = http.MethodPost
+		post.Header.Set("Sec-Fetch-Mode", "cors")
+		post.Header.Set("Origin", origin)
+		if rec := do(gated, post); rec.Code != 403 {
+			t.Errorf("cookie POST from %s: %d, want 403", origin, rec.Code)
+		}
+
+		cookieWS := page("docs.qits.example.test", "/docs/x", "live-session")
+		cookieWS.Header.Set("Sec-Fetch-Mode", "cors")
+		cookieWS.Header.Set("Origin", origin)
+		cookieWS.Header.Set("Upgrade", "websocket")
+		if rec := do(gated, cookieWS); rec.Code != 403 {
+			t.Errorf("cookie WS from %s: %d, want 403", origin, rec.Code)
+		}
+
+		s = seen{}
+		bearerWS := upgrade(origin, WebSocketBearerMarker+", "+good)
+		if rec := do(gated, bearerWS); rec.Code != 200 || s.auth != "Bearer "+good {
+			t.Errorf("bearer WS through SessionGate from %s: %d auth=%q", origin, rec.Code, s.auth)
+		}
+	}
+}
+
 func realmGet(n *Normalizer, authorization string) *httptest.ResponseRecorder {
 	r := request("GET", "/token?service=registry&scope=repository:x:pull", authorization)
 	r.Host = "registry.qits.example.test"

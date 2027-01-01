@@ -8,6 +8,10 @@
 //   - A loopback page (http://localhost[:port], http://127.0.0.1[:port]) is
 //     echoed without credentials: an SPA under ng serve calls with a bearer,
 //     never with the session cookie (owner ruling, epic qits-112).
+//   - When MiddlewareWithOptions is configured with
+//     AllowPrivateSubdomainsBearerOnly, a private sibling project page
+//     (<project>.<domain> or <app>.<project>.<domain>, excluding public, nodes,
+//     node and qits) is likewise echoed without credentials for bearer calls.
 //   - Any other origin gets no Access-Control-Allow-Origin.
 //   - An admitted preflight (OPTIONS with Origin and
 //     Access-Control-Request-Method) is answered 204 here, before any auth.
@@ -46,13 +50,32 @@ const (
 
 const prefix = "access-control-"
 
+// Options configures MiddlewareWithOptions.
+type Options struct {
+	// Domain is the platform root domain (QITS_DOMAIN when empty).
+	Domain string
+	// AllowPrivateSubdomainsBearerOnly admits private sibling project origins
+	// (<project>.<domain> and <app>.<project>.<domain>, excluding public,
+	// nodes, node and qits) without Access-Control-Allow-Credentials, so
+	// bearer-authenticated SPAs on sibling subdomains can call this service
+	// without cookie credentials.
+	AllowPrivateSubdomainsBearerOnly bool
+}
+
 // Middleware applies the rules for domain (QITS_DOMAIN when empty).
 func Middleware(domain string) func(http.Handler) http.Handler {
+	return MiddlewareWithOptions(Options{Domain: domain})
+}
+
+// MiddlewareWithOptions applies the rules configured by opts.
+func MiddlewareWithOptions(opts Options) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
-			credentials := admitsOrigin(origin, domain)
-			if !credentials && !isLoopback(origin) {
+			credentials := admitsOrigin(origin, opts.Domain)
+			admitted := credentials || isLoopback(origin) ||
+				(opts.AllowPrivateSubdomainsBearerOnly && admitsPrivateSubdomainOrigin(origin, opts.Domain))
+			if !admitted {
 				origin = ""
 			}
 			var pre *preflight
@@ -81,8 +104,8 @@ func isPreflight(r *http.Request) bool {
 // applyRule writes the rule onto one response's headers: every Access-Control-*
 // header is dropped, then this package's own are written. origin is the
 // admitted origin, or "" for a foreign or absent one; credentials is true
-// for a private platform page and false for a loopback page; pre is the preflight being
-// answered, or nil.
+// for a private platform page and false for a loopback or bearer-only sibling
+// subdomain page; pre is the preflight being answered, or nil.
 func applyRule(h http.Header, origin string, credentials bool, pre *preflight) {
 	for name := range h {
 		if strings.HasPrefix(strings.ToLower(name), prefix) {

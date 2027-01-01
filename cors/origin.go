@@ -56,6 +56,60 @@ func privateHost(host, domain string) bool {
 	return ok && app != publicHostLabel && hostLabel(app)
 }
 
+// admitsPrivateSubdomainOrigin reports whether origin is a private sibling
+// project page under domain: https, no port, no trailing dot, and a host of
+// <project>.<domain> or <app>.<project>.<domain> (one or two valid DNS
+// labels), never a public host (isPublicHost) and never under the reserved
+// rightmost labels public, nodes, node or qits. Such an origin is admitted
+// only when a service opts in for bearer-only CORS or WebSocket qits.bearer
+// upgrades, and never with cookie credentials. domain is QITS_DOMAIN when empty.
+func admitsPrivateSubdomainOrigin(origin, domain string) bool {
+	if domain == "" {
+		domain = os.Getenv("QITS_DOMAIN")
+	}
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	if origin == "" || domain == "" {
+		return false
+	}
+	const scheme = "https://"
+	if len(origin) <= len(scheme) || !strings.EqualFold(origin[:len(scheme)], scheme) {
+		return false
+	}
+	host := origin[len(scheme):]
+	if strings.ContainsAny(host, ":/?#@[]\\%") || isPublicHost(host, domain) {
+		return false
+	}
+	return privateSubdomainHost(strings.ToLower(host), domain)
+}
+
+// privateSubdomainHost reports whether host is <project>.<domain> or
+// <app>.<project>.<domain> with valid DNS labels and a rightmost label that
+// is not reserved (public, nodes, node, qits).
+func privateSubdomainHost(host, domain string) bool {
+	prefix, ok := strings.CutSuffix(host, "."+domain)
+	if !ok || prefix == "" {
+		return false
+	}
+	first, second, hasSecond := strings.Cut(prefix, ".")
+	var project string
+	if hasSecond {
+		if strings.Contains(second, ".") || !hostLabel(first) || !hostLabel(second) {
+			return false
+		}
+		project = second
+	} else {
+		if !hostLabel(first) {
+			return false
+		}
+		project = first
+	}
+	switch project {
+	case publicHostLabel, "nodes", "node", "qits":
+		return false
+	}
+	return true
+}
+
 // isPublicHost reports whether host (no port) serves the public internet:
 // public.<domain> (the hosts of approved public endpoints, qits-5005),
 // public.qits.<domain> (qits-public, qits-3523), or a name under either. Such

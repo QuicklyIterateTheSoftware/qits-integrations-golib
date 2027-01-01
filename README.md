@@ -161,8 +161,10 @@ These parts do what the edge did, with the same rules (ported from qits-edge's
     `.` or `..` segment, or a trailing slash is never anonymous. A credential
     that is presented is always checked.
   - A browser WebSocket's `['qits.bearer', <token>]` subprotocol offer moves
-    into `Authorization` (403 from a page that is neither on the loopback nor
-    a private platform page, see `cors`).
+    into `Authorization` (403 from a page that is neither on the loopback,
+    a private platform page, nor — when
+    `AllowPrivateSubdomainsWebSocketBearer` is set — a private sibling project
+    subdomain, see `cors`).
   - Every inbound `X-Qits-*` header is removed unless the caller presented a
     JWT bearer with `qits:system`.
 - `DockerRealm` serves the docker token endpoint (`GET|POST /token`): Basic
@@ -676,7 +678,11 @@ and the `SessionGate` login return host (any other host returns to
 `Access-Control-Allow-Origin`. An admitted preflight is answered 204 before any
 auth (max-age 600). The middleware owns every `Access-Control-*` header, sets
 `Vary: Origin` on every response, and exposes `Location, ETag, Retry-After,
-Content-Disposition, Link`.
+Content-Disposition, Link`. `cors.MiddlewareWithOptions` can additionally opt
+in (`AllowPrivateSubdomainsBearerOnly`) to echo private sibling project origins
+(`<project>.<domain>` and `<app>.<project>.<domain>`, excluding `public`,
+`nodes`, `node` and `qits`) without `Access-Control-Allow-Credentials` for
+bearer-authenticated cross-subdomain SPAs.
 
 ## Adopting direct access (qits-3260)
 

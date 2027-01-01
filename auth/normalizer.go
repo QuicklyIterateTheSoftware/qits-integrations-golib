@@ -59,9 +59,10 @@ const (
 // admitted. A path with an encoded slash or a dot segment is never anonymous.
 //
 // It also takes a bearer from a WebSocket's Sec-WebSocket-Protocol offer
-// (['qits.bearer', token]) from a loopback page or a private platform page
-// (403 from any other page), and removes every inbound X-Qits-* header unless
-// the caller presented a JWT bearer with qits:system.
+// (['qits.bearer', token]) from a loopback page, a private platform page, or
+// (when AllowPrivateSubdomainsWebSocketBearer is set) a private sibling
+// project subdomain page (403 from any other page), and removes every inbound
+// X-Qits-* header unless the caller presented a JWT bearer with qits:system.
 //
 // Use one Normalizer per service; its caches are shared by DockerRealm.
 type Normalizer struct {
@@ -75,6 +76,11 @@ type Normalizer struct {
 	IdpURL string
 	// Domain anchors the WebSocket origin check; QITS_DOMAIN when empty.
 	Domain string
+	// AllowPrivateSubdomainsWebSocketBearer admits browser WebSocket upgrades
+	// offering the qits.bearer subprotocol from private sibling project origins
+	// (<project>.<domain> and <app>.<project>.<domain>, excluding public,
+	// nodes, node and qits). Default false.
+	AllowPrivateSubdomainsWebSocketBearer bool
 	// Realm makes a 401 name the docker token realm https://<host>/token.
 	// Set it when the service serves DockerRealm.
 	Realm bool
@@ -166,7 +172,9 @@ func (n *Normalizer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isUpgrade(r) && offersBearer(r.Header) {
 			origin := r.Header.Get("Origin")
-			if !isLoopback(origin) && !admitsOrigin(origin, n.Domain) {
+			admitted := isLoopback(origin) || admitsOrigin(origin, n.Domain) ||
+				(n.AllowPrivateSubdomainsWebSocketBearer && admitsPrivateSubdomainOrigin(origin, n.Domain))
+			if !admitted {
 				http.Error(w, "The "+WebSocketBearerMarker+" subprotocol is accepted from a loopback page or a page under the platform domain only.", http.StatusForbidden)
 				return
 			}
