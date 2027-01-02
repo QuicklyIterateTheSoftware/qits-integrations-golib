@@ -31,7 +31,7 @@ std-lib-first packages.
 | `apicall` | What the code `openapigen` generates runs on: parameters, body, answer, registration. | none (qits-4859) |
 | `apidocs` | Serves the committed OpenAPI document at `<prefix>/q/openapi`, YAML or JSON, each with its own ETag: a repeated read answers 304. | SmallRye OpenAPI's `/q/openapi` |
 | `docker` | The docker CLI as the system runner drives it: argv builders asserted element for element against the Java driver, their belts, the container spec, a process shell-out with a mandatory deadline and a bounded capture, the GC reads and image keep rules, and the driver calls the runner makes. | qits-containers-javalib (the runner's subset) |
-| `workspacefill` | The command that fills a workspace's directory below `/srv/qits/qits-workspaces/node-work/workspaces` from the node's git mirror with hard links (qits-5400, qits-5999). qits-workspaces runs it on a node, the `qits` CLI on a person's machine. | - |
+| `workspacefill` | Commands and embedded scripts that hardlink workspaces (`Workspaces`) and single bare release stores (`Releases`) below `/srv/qits/qits-workspaces/node-work` from the node's git mirror (qits-5400, qits-5999, qits-5405). | - |
 
 Build and test: `go vet ./... && go test ./...` with the ci-slot image's Go. A clone of this
 repository alone must build. `contracts` links libpact_ffi 0.5.x (see
@@ -2202,6 +2202,30 @@ qits-bootstrap-cli or qits-platform-access call come with their own ports.
 - **Reads**: `ReadDiskUsage`, `ReadVolumeUsage`, `ReadImages`,
   `ReadVolumeDetail` and the build-cache readers parse docker's answers;
   `WhyKeep`/`RemovalOf` are the image keep rules.
+
+## workspacefill
+
+Shared paths and embedded scripts for hardlinking git repositories from the
+node's git mirror (`Mirror`, `<Root>/mirror/githost`) under
+`Root` (`/srv/qits/qits-workspaces/node-work`):
+
+- **Workspaces (`qits-5400`, `qits-5999`)**: `Workspaces` (`<Root>/workspaces`),
+  `Directory(workspace)`, and `Command(workspace, gitBase, projects)` (runs
+  `fill.sh` in `bash` as the non-root workspace user, writing `CACHEDIR.TAG`
+  and exiting `NotInMirror` (3) or `Busy` (4)).
+- **Releases (`qits-5405`)**: `Releases` (`<Root>/releases`),
+  `ReleaseDirectory(workKey)`, `BareScript()`, and
+  `BareCommand(project, repo, dest, owner)` (runs POSIX `/bin/sh` `bare.sh`).
+  `bare.sh` resolves the mirror at
+  `${QITS_FILL_MIRROR:-${QITS_FILL_ROOT:-Root}/mirror/githost}`, uses a
+  temporary `GIT_CONFIG_GLOBAL` (`safe.directory = *`, `gc.auto = 0`,
+  `maintenance.auto = false`) removed on exit, verifies `$mirror/$project/$repo.git/objects`
+  and `HEAD^{commit}` (exiting `NotInMirror` (3) when absent, empty, or
+  incomplete so the caller falls back to githost), guards against concurrent
+  mirror repacks with up to 5 retries and `*.lock`/`tmp_*` cleanup under
+  `objects/`, strips `remote.origin` and `objects/info/alternates`, and when
+  `owner` is given chowns only directories, symlinks, and `-links 1` entries
+  so mirror packfile inodes are never mutated.
 
 ## Release
 
